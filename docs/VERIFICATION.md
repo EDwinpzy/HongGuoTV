@@ -952,3 +952,17 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | AAB 产物 | PASS | `hongguotv-1.1.29.aab`，4,430,512 bytes，SHA-256 `F706CD66FE23E7393785E87F808BD7B57B22507F39643A23F891FEE22B108FC8`；`jarsigner -verify` 通过 |
 
 限制：设备输入和截图来自 ADB 注入，不是物理遥控器。DNS 断链无法在不影响 ADB 无线连接的前提下稳定注入，本轮“DNS → 静默重试 → 恢复”链路由单测和代码路径覆盖，未做真机故障注入；封面 3 秒重试也没有在解码器过载现场复现，只验证正式包在正常网络下不影响出图。S621 的媒体解码器高负载来源仍未定位，设备测试结束后系统 `loadavg` 仍偏高；若封面再次整页空白，应先检查 `mediacodec` 客户端和系统负载，而不是清空应用缓存。
+
+## 2026-11-30 推荐重复过滤补强（单测/静态检查）
+
+用户再次反馈“很多视频经常反复推荐”。本轮在 v1.1.29 的 ID + 标题族去重基础上补两处边界：标题族键同时忽略“番外/前传/续集/特别篇”等常见续作后缀；游客推荐混排从只按 ID 去重改为分别按 ID 与标题族过滤，避免同一作品跨短剧/漫剧/AI 分类重复出现。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 定向单测 | PASS | \:core:test --tests RecommendationFeedTest --tests ContentRepositoryTest\，68 项通过；新增续作后缀标题族断言和游客跨分类去重断言 |
+| App 单测与 Kotlin 编译 | PASS | \:app:testDebugUnitTest\、\compileDebugKotlin\、\compileReleaseKotlin\ 通过 |
+| 静态检查 | PASS | \:app:lintVitalRelease\ 通过 |
+| Debug APK 打包 | BLOCKED | \:app:packageDebug\ 因当前 worktree 缺少 delivery 签名配置 \storeFile\ 失败；签名材料不入库，未复制密钥 |
+| S621 实机 | NOT_RUN | 本轮 ADB \devices\ 无在线设备，未安装/未截图/未验证真实遥控器连续滑动 |
+
+限制：标题族依赖剧名文本，改标题、别名或完全不同的同 IP 衍生剧仍可能漏判；本轮没有实机证据，不能替代发布门禁。

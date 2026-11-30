@@ -82,6 +82,7 @@ internal fun recommendationFamilyKey(title: String): String {
         .replace(Regex("[，。！？、；：·•“”‘’\"'（）()\\[\\]【】《》<>—–_\\-]"), "")
     val withoutSeason = compact
         .replace(Regex("第[0-9零〇一二三四五六七八九十百千万两]+[季部]"), "")
+        .replace(Regex("(番外篇|番外|前传|后传|续集|特别篇|特别版|完整版|合集)"), "")
         .ifBlank { compact }
     // Some feeds append a bare season number ("母凭子贵后被皇家宠上天3"); a digit
     // preceded by a digit (years such as 1983) stays part of the title.

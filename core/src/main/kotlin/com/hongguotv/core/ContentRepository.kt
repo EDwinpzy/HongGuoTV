@@ -257,9 +257,14 @@ class ContentRepository(
             home(page, ContentType.AI),
         )
         val size = feeds.maxOfOrNull { it.items.size } ?: 0
+        val seenIds = mutableSetOf<String>()
+        val seenFamilies = mutableSetOf<String>()
         val items = (0 until size).flatMap { index ->
             feeds.mapNotNull { it.items.getOrNull(index) }
-        }.distinctBy { it.id }
+        }.filter { item ->
+            val family = recommendationFamilyKey(item.title)
+            seenIds.add(item.id) && (family.isBlank() || seenFamilies.add(family))
+        }
         return CatalogPage(items, feeds.any { it.hasMore })
     }
 

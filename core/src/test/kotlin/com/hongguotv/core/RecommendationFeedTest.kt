@@ -319,4 +319,12 @@ class RecommendationFeedTest {
         )
         assertEquals("重生1983", recommendationFamilyKey("重生1983"))
     }
+
+    @Test fun familyKeyIgnoresCommonSeasonSuffixes() {
+        val base = recommendationFamilyKey("我在古代当团宠")
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠番外"))
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠·前传"))
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠 续集"))
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠特别篇"))
+    }
 }

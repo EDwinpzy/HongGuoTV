@@ -394,6 +394,24 @@ class ContentRepositoryTest {
         assertTrue(page.hasMore)
     }
 
+    @Test fun guestRecommendationsDeduplicateSameFamilyAcrossTypes() {
+        val repo=repository { request ->
+            val (id,title)=when(request.url.encodedPath) {
+                "/category/real-drama" -> "11" to "同一部剧"
+                "/category/comic-drama" -> "12" to "同一部剧第2季"
+                "/category/ai-drama" -> "13" to "另一部剧"
+                else -> error("unexpected recommendation fallback path: ${request.url}")
+            }
+            """<script>_ROUTER_DATA={"loaderData":{"category_$":{"isSuccess":true,
+                "recommendList":[{"series_id":"$id","series_name":"$title","series_cover":"https:\\u002F\\u002Fexample.com\\u002F$id.jpg","episode_cnt":12}],
+                "pagination":{"total":48,"pageNum":1,"pageSize":24,"totalPages":2}}}};</script>"""
+        }
+
+        val page=repo.recommendations(1,null,"guest")
+
+        assertEquals(listOf("11","13"),page.items.map { it.id })
+    }
+
     @Test fun detailParsesWebsitePage() {
         val repo=repository { request ->
             assertEquals("/detail",request.url.encodedPath)
