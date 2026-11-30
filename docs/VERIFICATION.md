@@ -740,3 +740,215 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 产物：APK SHA-256 `6D1033C6EF095D1B9A7EBFCFBFFEE1FB93D307B7BC2F8084564779D9F86E34F9`；AAB SHA-256 `4C010F0A24C84AD644227DD94BF33BCE2E1BBC7FB0FC01468CC26F9887B80123`。
 
 限制：设备输入与截图均来自 ADB 注入，不能替代投影幕布上的人工长时间观察；未覆盖弱网、备用设备在真实风控下的命中、数小时连播和其他 TV 型号。
+
+## 2026-11-27 播放超时无感重试（Debug 实机）
+
+验证分支为 `codex/playback-silent-timeout-retry`，基于 `v1.1.25 / 80bb3b8`。S621 覆盖安装同签名 Debug `1.1.25 / 10125`，应用数据与观看进度保留；设备输入均为 ADB 注入，不是物理遥控器。
+
+根因：S621 的 `c2.mtk.hevc.decoder` 在 1080P HEVC 中途偶发 `previous call to queue exceeded timeout`，Media3 随后报 `ERROR_CODE_DECODING_FAILED`。旧逻辑先显示完整错误面板，再依赖恢复倒计时；单档 1080P 时也无法自动降档。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 旧版失败基线 | FAIL | 用户实拍 `1.1.25` 显示“电视无法解码当前视频”及 `恢复 0/3 · exo=ERROR_CODE_DECODING_FAILED` |
+| 错误分类 | PASS（单测） | 网络超时、Media3 timeout、解码器错误均归类为瞬时恢复；容器损坏与无可用档位保持确定性失败 |
+| 无感重建 | PASS（实机） | `19:41:34.580` MTK 解码器 `queue exceeded timeout`，`19:41:35.522` 记录 `Silent playback recovery scheduled (attempt 1/3)`，`19:41:36.546` 在 `57501ms` 原地重建播放器并继续出画；未进入错误面板 |
+| 恢复后 HUD | PASS（实机） | 修复静默恢复把进度条设为 `GONE` 后未恢复的问题；播放器回到 `READY` 或重新打开 HUD 时恢复进度条，S621 截图确认 `00:25` / `-00:34` 与进度轨道正常显示 |
+| 自动降档决策 | PASS（单测） | 1080P → 720P、720P → 480P；不修改用户保存的清晰度设置。本轮 1080P 首次重建已恢复，未在实机命中降档分支 |
+| 回归与 Debug 构建 | PASS | `:app:testDebugUnitTest`（32 项）与 `:app:assembleDebug` 通过 |
+
+限制：本轮只安装 Debug 包，未生成 Release；自动降档和连续 3 次恢复耗尽后的兜底只由单测覆盖。设备输入和截图来自 ADB 注入，未覆盖数小时连播、弱网、其他 TV 型号。
+
+## 2026-11-27 弹幕空页恢复（Debug 实机）
+
+用户反馈播放中的弹幕消失。排查确认不是弹幕层被关闭：`1.1.25` 实机日志显示，当前集请求 HTTP 成功后返回 `items=0 next=60s more=false`，旧逻辑立即把该集判定为已到片尾，后续不再请求。
+
+同一集 60 秒窗口的 JVM 签名探测出现完全相同的空页：解析结果为 `items=0 total=0 more=false`；紧接着对同一地址重新签名请求，返回了真实弹幕。服务端的 `common_list_info.cursor` 仍包含 `danmaku_window_count`（如 `0:1`、`30000:9`），说明“本页空”是瞬时响应，而不是该集没有评论。
+
+修复为：
+
+- `DanmakuPage` 同时保留 `total` 和服务端 cursor 中当前窗口的 `danmaku_window_count`。
+- 当本页为空但服务端声明该窗口有评论时，不推进时间游标，原地重试同一窗口 3 次（1/2/4 秒退避）；成功拿到数据后恢复正常分页。
+- 增加空页判定和 cursor 计数解析单测，保留真正无评论时的终页行为。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 瞬时空页复现 | PASS（接口） | 当前集 60 秒窗口首次请求 `items=0 total=0 more=false`；立即重试收到真实评论，证明旧逻辑会提前结束 |
+| 空页重试判定 | PASS（单测） | `total=0` 但 cursor 的当前窗口计数大于 0 时判定为可重试；无 cursor、无计数时保持终页 |
+| S621 真实弹幕 | PASS（实机） | 覆盖安装最新 Debug 后，日志出现 `Danmaku window=0s items=35 next=30s cursor=true more=true duration=123s`，后续窗口继续取到 19、24 条；截图可见多条滚动弹幕 |
+| 回归与 Debug 构建 | PASS | `:core:test` 相关测试、`:app:testDebugUnitTest`、`:app:assembleDebug` 通过 |
+
+限制：空页重试的实机分支受服务端瞬时响应影响，当前实机样本主要证明正常分页和可见弹幕；1/2/4 秒重试循环由代码与单测覆盖。设备输入为 ADB 注入，未覆盖数小时连播、弱网及其他 TV 型号。
+
+## 2026-11-27 v1.1.26 无感恢复正式发布（Release 实机）
+
+版本为 `1.1.26 / 10126`，基于任务分支 `codex/playback-silent-timeout-retry` 的发布构建；本轮未合并 `main`。正式包使用原有签名，覆盖安装到 JMGO S621，应用数据与观看记录保留。
+
+本次发布包含：
+
+- 瞬时播放超时、网络错误和解码器失败不再先弹出错误面板，改为原地静默重建播放器并恢复失败位置。
+- 连续解码失败时临时降档，用户保存的清晰度设置不被修改；恢复稳定 20 秒后重置重试预算。
+- 静默恢复后进度条在播放器 `READY` 或重新打开 HUD 时恢复。
+- 弹幕服务端返回“HTTP 200 + 空 data_list”时，按服务端 cursor 的窗口计数原地重试同一窗口，避免整集弹幕被提前结束。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 完整门禁 | PASS | `:core:test`、`:app:testDebugUnitTest`、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 通过 |
+| 版本与签名 | PASS | `aapt2` 读取 `versionCode=10126 / versionName=1.1.26`；证书 SHA-256 `403BDDBE570501BB7B1081DF340D92F4750F8CDA69231C563B1D1BD07A3F13A5`，与已发布版本一致 |
+| S621 覆盖安装 | PASS | `adb install -r` 返回 Success；应用数据与观看记录保留 |
+| Release 播放冒烟 | PASS | S621 画面显示第 20 集、进度条和滚动弹幕；未出现 FATAL EXCEPTION / ANR |
+| APK 产物 | PASS | `hongguotv-1.1.26.apk`，SHA-256 `8CBCBFFE85FDAC08C4A4B5429A132F82CC73C23435E13C6C091D9D5879F4C2AE` |
+| AAB 产物 | PASS | `hongguotv-1.1.26.aab`，SHA-256 `DA8163CCD06E37CBBCF4B8182B8035E01C993CA9F8706B3808C7E794F308EADC` |
+
+限制：设备输入和截图来自 ADB 注入，不是物理遥控器；本次只验证 S621 和当前播放样本，未覆盖弱网、数小时连播和其他 TV 型号。空页重试仍受服务端实际可返回评论限制，某些集数没有可展示评论时不会伪造弹幕。
+
+## 2026-11-27 播放控制层自动隐藏（Debug 实机）
+
+验证分支为 `codex/playback-silent-timeout-retry`，S621 覆盖安装同签名 Debug `1.1.26 / 10126`，应用数据与观看进度保留；设备输入均为 ADB 注入，不是物理遥控器。
+
+根因：正常播放器的 `showPanel()` 只负责显示 HUD，没有任何自动收起计时；控制层会一直保留，只有返回键、快进/后退或切集才会隐藏。
+
+修复为：播放中的控制层在最后一次呼出或按键后 4 秒自动收起；暂停、缓冲、播放错误、播放器侧栏、设置弹层和 Activity 失焦时取消或延后收起。恢复播放后重新计时，`STATE_READY` 只恢复进度条可见性，不重新打开已收起的 HUD。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 播放中呼出 | PASS（实机） | `21:14:21` 通过遥控 OK 呼出控制层，截图确认片名、集数、播放按钮、时间和完整进度条出现 |
+| 自动收起 | PASS（实机） | 同一轮 `21:14:25` 自动收起，截图仅保留视频与弹幕，顶部和底部控制层均消失；Debug 日志记录 `Playback controls auto-hidden` |
+| 再次呼出 | PASS（实机） | 收起后再次按 OK，控制层与进度条重新出现，4 秒后再次自动收起 |
+| 暂停保持 | PASS（实机） | `21:16:21` 显示控制层并暂停，等待超过 4 秒后进度条、时间和播放按钮仍保持可见 |
+| 最终构建复测 | PASS（实机） | 最终 Debug 包 `21:21:02` 再次记录自动收起；随后暂停 5 秒，控制层保持可见 |
+| 回归 | PASS | `:app:testDebugUnitTest` 与 `:app:assembleDebug` 通过，无 `FATAL EXCEPTION` / ANR |
+
+限制：只验证 S621 与当前播放样本；设备输入和截图来自 ADB 注入。弹层延后收起由代码路径与实机暂停场景覆盖，未逐一测试所有设置弹层。
+
+## 2026-11-27 v1.1.27 自动隐藏与静默上传正式发布（Release 实机）
+
+版本为 `1.1.27 / 10127`，基于任务分支 `codex/playback-silent-timeout-retry` 的发布构建；本轮未合并 `main`。正式包使用原有签名，覆盖安装到 JMGO S621，首次安装时间仍为 `2026-11-22 15:03:54`，应用数据与账号登录态保留。
+
+本次发布包含：
+
+- 正常播放器控制层在播放中最后一次呼出或按键后 4 秒自动收起；暂停、缓冲、错误和弹层打开时不隐藏。
+- 自动播放进度与批量观看记录上传失败不再弹悬浮 Toast，只保留账号页状态和日志；后台重试逻辑不变。
+- 同步更新 README 中的播放器控制与账号同步行为说明。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 完整门禁 | PASS | `:core:test`、`:app:testDebugUnitTest`、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 通过 |
+| 版本与签名 | PASS | `aapt2` 读取 `versionCode=10127 / versionName=1.1.27`；证书 SHA-256 `403BDDBE570501BB7B1081DF340D92F4750F8CDA69231C563B1D1BD07A3F13A5`，与已发布版本一致 |
+| S621 覆盖安装 | PASS | `adb install -r` 返回 Success；版本升级到 `1.1.27`，首次安装时间与应用数据保留 |
+| Release 播放冒烟 | PASS | 预取切集连续出画，日志记录 `Playback first frame episode=54`；账号播放进度上传返回成功 |
+| 控制层自动收起 | PASS（实机） | `21:43:18` 记录 `Playback controls auto-hidden`；截图仅保留视频与弹幕 |
+| 上传失败悬浮提示 | PASS（代码路径） | 自动进度与批量观看记录失败路径不再调用 Toast；失败只更新账号状态并写日志，后续同步继续重试 |
+| APK 产物 | PASS | `hongguotv-1.1.27.apk`，SHA-256 `6BE466864F84BA901D04A0FD94922D016F07141CD070FFA30AD2DAC70146726D` |
+| AAB 产物 | PASS | `hongguotv-1.1.27.aab`，SHA-256 `753F11BBB95BDEFDCDDDA1B48F361AD394686319ECD766EFD6A4B3C18537F3E4` |
+
+限制：设备输入和截图来自 ADB 注入，不是物理遥控器；上传失败提示移除由源码路径和构建门禁验证，未在实机人为切断账号接口模拟真实失败。未覆盖弱网、数小时连播和其他 TV 型号。
+
+## 2026-11-28 v1.1.28 播放页系列剧选集正式发布（Release 实机）
+
+版本为 `1.1.28 / 10128`，基于任务分支 `codex/player-series-episodes` 的发布构建；本轮未合并 `main`。正式包使用原有签名，覆盖安装到 JMGO S621，首次安装时间仍为 `2026-11-22 15:03:54`，应用数据与账号登录态保留。
+
+本次发布包含：
+
+- 播放页“选集”侧栏通过官方相关作品接口读取同剧系列季，仅在同名系列超过一季时显示“系列剧”横栏；当前季标“本剧”，待上线季标“待上线”并给出提示。
+- 可直接切换可播放的其他季；切换后使用目标季详情重新进入播放器并继续播放，不会把不同季的集数混在当前季里。
+- 系列剧按季号去重，过滤同 IP 衍生剧，优先采用官方“第 N 季”条目；相关作品请求轮换接口域名并缓存结果。
+- 侧栏焦点顺序固定为“系列剧 → 集数分页 → 集数”，系列剧异步加载不阻塞详情和播放请求；刷新后保留当前分页、滚动位置和焦点。
+- 同步更新 README 中的播放页选集与系列剧切换说明。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 完整门禁 | PASS | `:core:test`、`:app:testDebugUnitTest`、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 通过 |
+| 版本与签名 | PASS | `aapt2` 读取 `versionCode=10128 / versionName=1.1.28`；证书 SHA-256 `403BDDBE570501BB7B1081DF340D92F4750F8CDA69231C563B1D1BD07A3F13A5`，与已发布版本一致 |
+| S621 覆盖安装 | PASS | 版本升级到 `1.1.28 / 10128`，首次安装时间 `2026-11-22 15:03:54` 与应用数据保留，最后更新时间 `2026-11-28 01:24:33` |
+| Release 侧栏展示 | PASS（实机） | 《持械入宋：第二季》显示“系列剧 共 12 季”，第 2 季选中并标“本剧”，下方同时显示当前第 3 集、分页和集数网格 |
+| 遥控焦点 | PASS（实机） | 从集数区向上移动可进入系列剧横栏，白色焦点框落在第 3 季；系列剧、分页和集数三行均可正常导航 |
+| 跨季切换与播放 | PASS（实机） | 选中第 3 季后标题和简介切换为《持械入宋：第三季》，视频重新出画；再次打开侧栏时第 3 季标“本剧”，当前集回到第 1 集 |
+| 崩溃与 ANR | PASS | 切换与播放后检查 crash buffer 和 `dumpsys activity lastanr`，没有目标应用的 `FATAL EXCEPTION` / ANR 记录 |
+| APK 产物 | PASS | `hongguotv-1.1.28.apk`，3,002,095 bytes，SHA-256 `552158E22420F6B2BB09EAD8F1B409ACE7A6CA7374F12F9736532A543E16E1D9` |
+| AAB 产物 | PASS | `hongguotv-1.1.28.aab`，4,426,056 bytes，SHA-256 `14A246EB6493DD89572ED621DDA8BD816C88E363246128AB4872F4534F28C79F` |
+
+限制：设备输入和截图来自 ADB 注入，不是物理遥控器；Release 实机样本只覆盖《持械入宋》12 季及 S621，未覆盖其他 TV 型号。原反馈截图中的《狩妖传》官方相关作品接口返回零个同系列季，因此不会伪造系列剧条目；同 IP 衍生剧过滤、待上线分支和接口失败缓存仍由单测及代码路径覆盖。
+
+## 2026-11-28 推荐页同剧多季去重（Debug 实机）
+
+反馈“推荐页重复太多”。实测官方推荐流会把同一部剧按季拆成不同 `series_id`，例如 `7643706500782771224`《大明，李景隆的别样人生第二季》和 `7677979299084782616`《大明，李景隆的别样人生第六季》；旧逻辑只按 `series_id` 去重，且去重记录仅存进程内存，重启后同一批剧会再次出现。
+
+本次修改：
+
+- 新增季号与标点无关的标题族键：忽略空格、标点、“第 N 季/部”和纯数字季后缀（如《母凭子贵后被皇家宠上天3》），`1983` 这类年份数字不误删。
+- 去重同时匹配 `series_id` 和标题族，单批响应里同族的其他季直接丢弃。
+- 已展示的 ID 和标题族写入 `native-recommendation-v1` 偏好，重启后继续生效；保留 7 天后过期，避免长期使用后推荐池被永久掏空。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 完整门禁 | PASS | `:core:test`、`:app:testDebugUnitTest`、`:app:assembleDebug` 通过 |
+| 单测覆盖 | PASS | `sameSeriesAcrossSeasonsWithDifferentIdsIsDeduplicated`、`persistedSeenIdsAndFamiliesSurviveANewFeedInstance`、`familyKeyIgnoresSeasonSuffixSpacingAndPunctuation`、`familyKeyIgnoresTrailingSeasonNumberOnly` |
+| 跨页不重复 | PASS（实机） | S621 日志 `Recommendation page=2 raw=4 fresh=4 duplicates=`，第二页 4 条全部为新剧集 |
+| 重启后不重放 | PASS（实机） | 首轮记录 16 个 ID/16 个标题族后强制停止并重启，再进推荐日志 `Recommendation start items=8 fresh=true`，8 条全部是未出现过的新剧集 |
+| 去重记录持久化 | PASS（实机） | `run-as` 读取 `native-recommendation-v1` 可见 `seenIds`、`seenFamilies`（含去季后的“我家仙妻不太正经”“系统催人恶状元也疯狂”“我的小团子徒弟”）和 `seenSavedAt` |
+| 播放与稳定性 | PASS | 最终 Debug 包覆盖安装后进入推荐自动出画；`crash` buffer 与 `lastanr` 无目标应用 `FATAL EXCEPTION` / ANR |
+
+限制：设备输入为 ADB 注入而非物理遥控器，只覆盖 S621；标题族按名称合并，同名但实际无关的两部剧可能被误判为同族；7 天过期窗口为经验值，长时间连播耗尽推荐池的边界未做小时级压测。
+
+## 2026-11-28 播放 DNS 解析失败不再直接弹失败面板（Debug 实机冒烟）
+
+用户反馈推荐播放出现“播放失败，可重试或切换清晰度”，诊断行为 `S621 · Android 13 · v1.1.28 · 恢复 0/3 · UnknownHostException`。根因是 `UnknownHostException` 没有列入 `isTransientPlaybackFailure`：它不匹配任何超时/重置关键字，恢复预算一次都没有消耗，失败面板直接出现。
+
+本次修改：
+
+- `UnknownHostException` 归入可自动恢复的网络故障，沿用现有 1s / 2.5s / 5s 三次静默重试；重试期间不抢占画面。
+- 三次仍失败时面板改为“网络域名解析失败，请检查网络或 DNS 后重试。”，不再使用笼统的“播放失败”。
+- 断网场景仍由网络回调等待联网后自动续播，不消耗恢复次数。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 单测 | PASS | `PlaybackSelectionTest` 新增 `UnknownHostException` 断言，18 项全部通过 |
+| 构建 | PASS | `:app:testDebugUnitTest`、`:app:assembleDebug` 通过 |
+| S621 覆盖安装 | PASS | Debug 包覆盖安装成功，应用数据与账号登录态保留 |
+| 推荐播放冒烟 | PASS | 安装后进入推荐自动出画（《反派魔君太疯狂，整治女频靠装糖》），无 `FATAL EXCEPTION` |
+
+限制：DNS 故障无法在不影响 S621 的 ADB 无线连接的前提下稳定注入，本轮的“DNS → 静默重试 → 恢复”链路由单测和代码路径验证，未做真机 DNS 断链复现；重试 3 次仍失败时失败面板仍会出现（这是最后兜底，不再代表首错即弹）。
+
+## 2026-11-28 封面整页空白：设备解码器泄漏导致过载（Debug 实机）
+
+用户反馈 AI 剧、短剧页全部没有封面，只剩标题和集数。排查确认不是接口或解析问题：
+
+- 本地缓存的 `home-ai` / `home-comic` 快照里 `cover` 字段完整，PC 用同一 User-Agent 抓取分类页也返回 `p3-novel.byteimg.com` 的 JPEG。
+- 设备侧 DNS 正常，`toybox nc` 连接三个封面/接口域名的 443 端口均成功（139–422 ms）。
+- `top` 显示 load average 54、内存 1.7G/1.9G，`android.hardware.media.c2@1.1-mediatek` 累计占用 818 分钟 CPU 且持续 100%+，`logd` 也被拖到 40%+。App 的封面请求在资源耗尽时被静默丢弃，`ArtworkLoader` 又把失败标记为终态，所以整页一直是空框。
+
+处理与验证：
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 重启 S621 | PASS | 重启后首页“接着看”、短剧货架封面全部恢复，AI 剧同样正常 |
+| 构建与单测 | PASS | `:app:assembleDebug`、`:app:testDebugUnitTest` 通过 |
+| 自动重试 | 代码路径 | 每个封面绑定失败后 3 秒自动重试一次，仍失败才保持空框 |
+| 失败可观测 | PASS（代码） | 下载失败、非 2xx、解码失败、慢于 1.5 秒的封面都会写 `HongguoTV` WARN 日志 |
+
+限制：解码器泄漏的客户端没有定位（重启后 `mediacodec` 计数清零）；若再次出现封面全空，先看 `top` 里的 `mediacodec` 和 `dumpsys media.codec` 客户端，而不是重复清缓存。图片重试逻辑未在故障现场复现，只验证了正常网络下不影响出图。
+
+## 2026-11-28 v1.1.29 推荐去重、DNS 自动恢复与封面重试正式发布（Release 实机）
+
+版本为 `1.1.29 / 10129`，基于任务分支 `codex/release-v1.1.29` 的发布构建，包含 `v1.1.28`、推荐标题族去重、DNS 失败静默重试和封面加载失败重试；本轮未合并 `main`。正式包使用原有签名覆盖安装到 JMGO S621，首次安装时间仍为 `2026-11-22 15:03:54`，应用数据与账号登录态保留。
+
+本次发布包含：
+
+- 推荐流同时按 `series_id` 与去季号/标点后的标题族去重，官方以不同 ID 返回的同一剧不同季不会再连续出现；已展示记录本地保留 7 天，应用重启后不重放。
+- `UnknownHostException` 纳入瞬时播放故障，先按 1s / 2.5s / 5s 静默重试；只有三次恢复耗尽后才显示失败面板，并明确提示检查网络或 DNS。
+- 封面下载或解码失败后 3 秒自动重试一次；非 2xx、下载异常、解码失败和慢请求写入 `HongguoTV` WARN 日志，便于继续定位设备过载。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 完整干净门禁 | PASS | `clean :core:test :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease --no-build-cache` 通过；313 项测试、0 失败、0 错误、12 跳过（显式联网探针） |
+| 版本与签名 | PASS | `aapt2` 读取 `versionCode=10129 / versionName=1.1.29`；APK v2 签名通过，证书 SHA-256 `403BDDBE570501BB7B1081DF340D92F4750F8CDA69231C563B1D1BD07A3F13A5`，与已发布版本一致 |
+| S621 覆盖安装 | PASS | `adb install -r` 返回 Success；版本升级到 `1.1.29 / 10129`，首次安装时间与应用数据保留，最后更新时间 `2026-11-28 06:34:35` |
+| 首页与 AI 剧封面 | PASS（实机） | Release 首页“接着看”和短剧货架封面正常；AI 剧页两排 14 张封面全部显示，不再只剩标题和集数 |
+| 推荐第二页去重 | PASS（实机） | 连续下移到批次尾并自动续页，日志为 `Recommendation page=2 raw=6 fresh=6 duplicates=`，第二页 6 条全部为新剧集 |
+| 重启后不重放 | PASS（实机） | 强制停止并冷启动后再次进入推荐，首批 `items=5 fresh=true first=7671288964023602238`；与重启前首批 `first=7706577334110784537` 不同，未重放旧内容 |
+| 推荐播放 | PASS（实机） | 首批自动选择 `1080P/bytevc1/1920x1080`，`Playback first frame episode=1`；重启后再次自动出画，未进入失败面板 |
+| 崩溃与 ANR | PASS | `crash` buffer 与 `dumpsys activity lastanr` 均无目标应用记录；冷启动约 625 ms，进程保持前台 |
+| APK 产物 | PASS | `hongguotv-1.1.29.apk`，3,003,669 bytes，SHA-256 `508BF402324968CB3F1D55247C01CB9EC94A2E84FD9060B3F9186A6F0AD430CE` |
+| AAB 产物 | PASS | `hongguotv-1.1.29.aab`，4,430,512 bytes，SHA-256 `F706CD66FE23E7393785E87F808BD7B57B22507F39643A23F891FEE22B108FC8`；`jarsigner -verify` 通过 |
+
+限制：设备输入和截图来自 ADB 注入，不是物理遥控器。DNS 断链无法在不影响 ADB 无线连接的前提下稳定注入，本轮“DNS → 静默重试 → 恢复”链路由单测和代码路径覆盖，未做真机故障注入；封面 3 秒重试也没有在解码器过载现场复现，只验证正式包在正常网络下不影响出图。S621 的媒体解码器高负载来源仍未定位，设备测试结束后系统 `loadavg` 仍偏高；若封面再次整页空白，应先检查 `mediacodec` 客户端和系统负载，而不是清空应用缓存。
