@@ -966,3 +966,26 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | S621 实机 | NOT_RUN | 本轮 ADB \devices\ 无在线设备，未安装/未截图/未验证真实遥控器连续滑动 |
 
 限制：标题族依赖剧名文本，改标题、别名或完全不同的同 IP 衍生剧仍可能漏判；本轮没有实机证据，不能替代发布门禁。
+
+## 2026-11-30 v1.1.30 推荐重复过滤补强正式发布（Release 实机）
+
+版本为 1.1.30 / 10130，基于任务分支 codex/recommend-dedupe 的发布构建；本轮未合并 main。正式包使用原有签名覆盖安装到 JMGO S621，应用数据与账号登录态保留，设备输入均为 ADB 注入，不是物理遥控器。
+
+本次发布包含：
+
+- 推荐标题族去重扩展到“番外/前传/后传/续集/特别篇/特别版/完整版/合集”等常见续作后缀；账号推荐按 ID + 标题族过滤。
+- 未登录三类热门混排不再只按 ID 去重，改为分别按 ID 与标题族过滤，避免同一作品跨分类重复出现。
+- 版本从 1.1.29 / 10129 提升到 1.1.30 / 10130。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 完整干净门禁 | PASS | \clean :core:test :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease --no-build-cache\ 通过；core 283 项、app 32 项，共 315 项测试、0 失败、0 错误、12 跳过 |
+| 版本与签名 | PASS | \apt2\ 读取 \ersionCode=10130 / versionName=1.1.30\；APK v2 签名通过，证书 SHA-256 \403BDDBE570501BB7B1081DF340D92F4750F8CDA69231C563B1D1BD07A3F13A5\，与已发布版本一致 |
+| S621 覆盖安装 | PASS | \db install -r\ 返回 Success；版本升级到 \1.1.30 / 10130\，应用数据与账号登录态保留，最后更新时间 \2026-11-30 20:59:08\ |
+| 推荐首屏与播放 | PASS（实机） | 强制停止并冷启动后进入推荐，日志 \Recommendation start items=7 fresh=true first=7698671972049243161 elapsedMs=4685\，随后 \Playback first frame episode=1 ... elapsedMs=2046\ |
+| 推荐续页去重 | PASS（实机） | 连续向下切 16 次，日志 \Recommendation page=2 raw=4 fresh=4 duplicates=\、\page=3 raw=6 fresh=6 duplicates=\、\page=4 raw=4 fresh=4 duplicates=\，续页无重复条目 |
+| 播放与稳定性 | PASS（实机） | 多次切片均出现 \Playback first frame\，耗时 873–2081 ms；\HongguoTV\ 与 crash buffer 无 \FATAL EXCEPTION\ / \ANR\ / \Danmaku worker failed\ |
+| APK 产物 | PASS | \pp-release.apk\，3,003,863 bytes，SHA-256 \9264680E0AB6261216D96A9D799D391FF0AD5CA1FFF2F2C4BAC83E4D5F368CDE\ |
+| AAB 产物 | PASS | \pp-release.aab\，4,430,612 bytes，SHA-256 \CED5A075F8FF1DD6CA4FA998A1223A3E763EED17AF7B5D5E0F9E954F4772E2DA\ |
+
+限制：设备输入为 ADB 注入而非物理遥控器；标题族依赖剧名文本，改标题、别名或完全不同的同 IP 衍生剧仍可能漏判；未覆盖数小时连续滑动、弱网和更多 TV 型号。自动合并所需的 \git-workflow\ Skill 文件在本机不存在，本轮按项目 Quick Card 手工执行。
