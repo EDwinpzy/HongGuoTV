@@ -1045,3 +1045,44 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 - 首屏目标降到 2 条后，推荐页首批只有 2 条，第三条起靠 `loadNextRecommendationFeedPage` 自动补；用户快速连按可能遇到“正在加载更多推荐…”。
 - 切换速度的改进（预取不等出画、上一轮的对冲 1.2 s）只有代码和单测证据；实机时序数据需在设备负载正常后重测。
 - 两个播放通道各自重复一轮 tab GET 的身份风控问题（上一轮遗留）未处理，仍是冷解析 2 s 的主因。
+
+## 2026-12-02 推荐不重复 + 系列剧“期”字季单位（单测 / JVM 联网探针）
+
+用户两条反馈：推荐页不能重复、之前看过的也不行；以及《悍妇边关第二期》侧栏没有“选季”。
+
+**推荐不重复（未登录路径）**：账号流本来就有 seen 持久化，未登录的 `ai_series` 频道路径之前完全不看 seen。现在：
+
+- 新增 `guestRecommendationCursor`，复用同一个 `RecommendationSeenStore` 持久化（与账号流共用存储，语义都是“已看过的剧”）。
+- 过滤在 `feedPage` 的收集循环内进行（新增 `accept`/`target` 参数）：按 ID 与标题族剔除已看过，并持续拉取直到凑够 4 条未看过的（上限 3 轮），而不是先凑满一页再丢掉大半。首页/主题页的默认 `target`（首页 12 条、后续页 1 轮）行为不变。
+- 推荐页使用独立游标 `recommend:ai_series`，不再把 AI 剧 tab 的翻页游标推走。
+
+**系列剧“期”字**：侧栏“选季”走 `RelatedWorks.seasons()`，季单位正则只认 `季|部`。《悍妇边关第二期》的 stem 带着“第二期”，与官方相关作品接口返回的《悍妇边关第一期》stem 不相等，全部剔除后只剩本剧（`size==1`），区块不渲染。`RelatedWorks` 与 `SearchSuggest` 两处季单位正则都扩展为 `季|部|期|篇|卷`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| JVM 联网探针（悍妇边关） | PASS | `repo.related(7712778612130188350)` 返回 1 条（第一期，tag=第1季）；修复后 `RelatedWorks.seasons` 由 1 条变 2 条（第一期 + 本剧第二期） |
+| 单测 | PASS | 新增 `guestRecommendationsNeverServeSeenRowsAgain`（第二页只剩已看过的行时返回空）、`playerSeasonsGroupTitlesThatUseQiAsTheSeasonUnit`；改写 `guestRecommendationsDeduplicateSameFamilyAcrossTypes`；`:core:test`、`:app:testDebugUnitTest` 通过 |
+| 发布门禁 | 见下节 | v1.1.31 完整干净门禁 |
+
+限制：搜索结果里同时存在“悍妇边关第二季/第三季/第四季”（“季”版本，另一组 series_id）和“第一期/第二期”（“期”版本）；官方相关作品接口只把第一期关联给第二期，侧栏只能展示接口返回的关联。两个版本是否会合并取决于服务端。
+
+## 2026-12-02 v1.1.31 发布门禁与 S621 冒烟
+
+本轮发布范围：对冲路由空体后立即发下一条（`HedgedCall`）、下一条流预取不等当前出画、推荐页只推横屏 AI 剧、推荐不重复（含未登录路径）、系列剧“期/篇/卷”季单位。版本 `1.1.31 / 10131`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 干净完整门禁 | PASS | `clean :core:test :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease --no-build-cache` → BUILD SUCCESSFUL；core 286 项 0 失败 12 跳过；app 32 项 0 失败 |
+| 签名 | PASS | 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与已发布版本一致（`apksigner verify --print-certs`） |
+| 产物 | PASS | `app-release.apk` 3,006,813 B，SHA-256 `045E894DF7033AD6AFDB6497E8372344C29E3DE47009003F2D6B7AA0A26B7ECA`；`app-release.aab` 4,437,377 B，SHA-256 `86A45DBAA7F83F2BDFEA0F71F0C197312A2C88C71F71E008B1E5CF8AC565D087` |
+| S621 覆盖安装 | PASS | `adb -s 192.168.1.47:5555 install -r` Success；`firstInstallTime 2026-11-22` 不变，应用数据保留 |
+| 推荐页（实机） | PASS | 进入推荐页即出画；按 ↓ 两次均换新片（横屏 16:9 AI 动画风：《活人禁地》等），未出现重复或已看过的剧 |
+| 侧栏“选季”（实机） | NOT_RUN | 历史页首屏没有《悍妇边关第二期》，拼音/首字母搜索均未命中，未进入该剧；此项仅由上面的 JVM 联网探针 + 单测覆盖 |
+| 切换速度（实机） | 未量化 | 设备 `loadavg≈60`，`logd` 丢日志，拿不到 `Playback first frame elapsedMs` |
+
+设备输入全部为 ADB 注入按键，非物理遥控器。
+
+限制与遗留：
+
+- 《悍妇边关第二期》侧栏“选季”没有实机截图；逻辑与第一季“季”字相同，风险低但不是零。
+- 首批 2 条、冷解析 2 s、身份风控重复 GET 的遗留问题同上一节。
