@@ -119,6 +119,20 @@ internal object HedgedCall {
                         }
                     }
                 }
+                // An EMPTY or FAILED answer is final for that route: it is not
+                // "still thinking", so waiting for the next stagger slot only adds
+                // the whole hedge delay to a path that is already known to be
+                // dead. Launch the next route at once (S621 cold start: host 0
+                // answered empty in ~100ms, then the old loop sat 1.2s before
+                // even sending host 1). Only a route that has NOT answered yet
+                // keeps the stagger.
+                if (launched < routes.size) {
+                    val answered = empties + failures
+                    if (answered >= launched) {
+                        launch(launched)
+                        nextSlot = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(hedgeDelayMs)
+                    }
+                }
                 // Every route has answered and none was usable.
                 if (empties + failures >= launched && launched >= routes.size) {
                     cancelAll()

@@ -168,6 +168,7 @@ private fun openStreamWithinBudget(
     retryLearned: Boolean,
     seriesId: String = "",
 ): OpenedStream? {
+    val resolveStartedAt=android.os.SystemClock.elapsedRealtime()
     val ladder = repository.playbackTiers(
         id,
         maxQuality,
@@ -178,7 +179,7 @@ private fun openStreamWithinBudget(
     )
     Log.i(
         "HongguoTV",
-        "Playback ladder: " + ladder.joinToString {
+        "Playback ladder(${android.os.SystemClock.elapsedRealtime()-resolveStartedAt}ms): " + ladder.joinToString {
             "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps"
         },
     )
@@ -230,7 +231,8 @@ private fun openStreamWithinBudget(
                 if (forced || supportsTrack(track)) {
                     Log.i(
                         "HongguoTV",
-                        "Playback selected: ${tier.quality}/${tier.codec}/${track?.width}x${track?.height}" +
+                        "Playback selected(${android.os.SystemClock.elapsedRealtime()-resolveStartedAt}ms): " +
+                            "${tier.quality}/${tier.codec}/${track?.width}x${track?.height}" +
                             "/${tier.bitrate}bps" +
                             if (forced) " (forced best effort)" else "",
                     )
