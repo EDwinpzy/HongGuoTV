@@ -318,9 +318,11 @@ class RecommendationFeed(
     }
 
     companion object {
-        // The TV feed only needs a few entries to start playing. Keeping the first
-        // batch small avoids spending the whole tab-switch window aggregating 14 rows.
-        private const val PAGE_TARGET = 4
+        // The TV feed only needs a couple of entries to start playing. With the
+        // landscape-AI filter one 6-row server round usually yields 2-4 eligible
+        // items, so a target of 4 meant 3-4 serial rounds (11s on S621) before
+        // the first frame; 2 plays after one round and the next page fills in.
+        private const val PAGE_TARGET = 2
         private const val MAX_ROUNDS = 4
         private const val FEED_UA =
             "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"

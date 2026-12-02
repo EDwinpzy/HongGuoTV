@@ -1017,3 +1017,31 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 - `VideoDataSource slow read 262144 bytes elapsedMs=850–2267`：CDN 吞吐实测 1–2.5 Mbps，接近 1080P 码率（0.5–1.3 Mbps）。这会拉长首帧缓冲，但本次未处理。
 - 设备 `logd` 在 `loadavg≈60` 下会丢日志（ring buffer 256 KiB），本轮部分时间线靠设备侧 `grep` 即时抓取；设备输入来自 ADB 注入，不是物理遥控器。
 - 本次只构建 Debug 包并推送分支 `codex/cold-start-prefetch`，未开 PR、未合并、未发 Release。
+
+## 2026-12-02 推荐页只推横屏 AI 剧 + 下一条预取不再等当前出画（Debug 实机）
+
+用户要求推荐页只推荐横屏 AI 剧，并继续优化切换速度。
+
+数据源判定（JVM 联网探针，未登录 unsigned 路径，一次请求 6 行）：账号推荐流的 raw row 带 `ai_usage_type`（AI 剧 = 1，真人剧“初见玫瑰”= 0）和 `video_list[0].vertical`（横屏 = false）。`category_schema.genreType=130` 不可靠（真人剧也有），`video_platform=3` 两者皆有，均不采用。
+
+本次修改：
+
+- `RecommendationFeed.parse()`：只保留 `ai_usage_type==1 && vertical==false`；竖屏、真人剧、无方向标记的行都剔除，但仍记入 seen/seenFamilies，避免服务器反复推同一批。
+- 未登录 `popularRecommendations`：改为 App `ai_series` landpage 频道（`feedPage`），不再混排三个网站分类页；同样只留横屏。
+- `Series` 新增可空 `landscape`；`card()` 从 `video_list[].vertical` 填；`MainActivity` 推荐页再过滤一次，持久化恢复的旧行没标记也进不来。
+- 下一条流预取去掉 `playbackReady` 前置条件：冷解析和预取各要 2–4 s，等当前出画再预取永远赶不上用户按 ↓。保留 `STATE_BUFFERING` 时不抢带宽的保护。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 单测 | PASS | `:core:test` 282 项，0 失败；新增/改写 `portraitAndUnknownOrientationAreDroppedWhileLandscapeAiStays`、`guestRecommendationsServeLandscapeAiDramasOnly` |
+| 构建 | PASS | `:app:assembleDebug`，证书与已发布版一致 |
+| S621 覆盖安装 | PASS | `install -r` Success，v1.1.31，首次安装时间不变 |
+| 推荐内容（实机） | PASS | 进入推荐第一条《全民领主抽到人族但来自战锤》，按 ↓ 第二条《末世躺赢指南：到末世十年后第一季》；两条均为 AI 动画风、16:9 横屏，截图确认 |
+| 切换速度（实机） | 未量化 | 设备 `loadavg≈60`，`logd` 丢弃应用日志，`Playback first frame elapsedMs` 拿不到；只能从截图看到按 ↓ 后 6 s 内已换片播放 |
+| 推荐流首屏耗时 | 已修，未量化 | 过滤后每轮 6 行只剩 2–4 条合格，`PAGE_TARGET=4` 要跑 3–4 轮：实测 `elapsedMs=11261`。改为 `PAGE_TARGET=2`（一轮即可出画，下一页后台补）；改后设备 logd 丢日志，无法重测耗时 |
+
+限制与遗留：
+
+- 首屏目标降到 2 条后，推荐页首批只有 2 条，第三条起靠 `loadNextRecommendationFeedPage` 自动补；用户快速连按可能遇到“正在加载更多推荐…”。
+- 切换速度的改进（预取不等出画、上一轮的对冲 1.2 s）只有代码和单测证据；实机时序数据需在设备负载正常后重测。
+- 两个播放通道各自重复一轮 tab GET 的身份风控问题（上一轮遗留）未处理，仍是冷解析 2 s 的主因。
