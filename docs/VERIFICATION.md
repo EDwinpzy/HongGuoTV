@@ -989,3 +989,31 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | AAB 产物 | PASS | \pp-release.aab\，4,430,612 bytes，SHA-256 \CED5A075F8FF1DD6CA4FA998A1223A3E763EED17AF7B5D5E0F9E954F4772E2DA\ |
 
 限制：设备输入为 ADB 注入而非物理遥控器；标题族依赖剧名文本，改标题、别名或完全不同的同 IP 衍生剧仍可能漏判；未覆盖数小时连续滑动、弱网和更多 TV 型号。自动合并所需的 \git-workflow\ Skill 文件在本机不存在，本轮按项目 Quick Card 手工执行。
+
+## 2026-12-02 推荐页冷启动首帧慢：对冲路由在空体后白等 1.2s（Debug 实机）
+
+用户反馈投影仪上“视频加载很慢”。在 S621（v1.1.30，`loadavg≈51–62`，Wi‑Fi 5G RSSI ‑61 / 链路 585 Mbps，公网 28 ms 零丢包）上实机抓取日志，结论分两层：
+
+- 预加载命中时首帧 0.27–0.40 s；未命中时 4.6–8.6 s。差距全在“解析播放地址”，解码与首帧缓冲只占 0.3–0.5 s。
+- 给 OkHttp 加 `EventListener` 后看到每次 API 调用 HTTP 本身只有 100–320 ms，时间花在调用之间：`HedgedCall` 收到路由 0 的 `Verdict.Empty`（风控空体）后只 `empties++`，然后回到 `poll()` 等 `nextSlot`，整段 1.2 s 的 stagger 延迟过去才发路由 1。实机 `sinfonlineb → sinfonlinec` 间隔正是 1.2 s。
+
+本次修改：
+
+- `HedgedCall`：`Empty`/`Failed` 是该路由的最终答案，不是“还在想”，立刻启动下一条路由；只有尚未回答的路由才保留 stagger。新增单测 `emptyFirstRouteLaunchesTheNextRouteWithoutWaitingForTheHedgeDelay`（stagger 设 5 s，整次读取必须远小于 5 s）。
+- 推荐页流预取去掉 1.5 s 空闲 + 5 s 已缓冲门槛，切台当下即触发；普通播放器预取去掉 2 s 空闲等待。保留缓冲门槛与 `STATE_BUFFERING` 时停止预取的保护。
+- `Playback ladder(Xms)` / `Playback selected(Yms)` 带累计耗时；慢 API 调用（>500 ms）打一行 `Http host/path dns/tcp/tls/ttfb/total`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 对冲时序（实机） | PASS | 修复后 `sinfonlineb`（空体）→ `sinfonlinec` 间隔 0.14 s，修复前 1.2 s |
+| 单测 | PASS | `:core:test --rerun-tasks` 282 项，0 失败，12 跳过（显式联网探针）；`:app:testDebugUnitTest` 通过 |
+| 构建 | PASS | `:app:assembleDebug` 通过，证书 `403bddbe…` 与已发布版本一致 |
+| S621 覆盖安装 | PASS | `install -r` Success，v1.1.31/10131，首次安装时间 `2026-11-22 15:03:54` 不变 |
+| 推荐页播放 | PASS | 冷启动进入推荐自动出画，↓ 切台正常换片 |
+
+限制与遗留：
+
+- 一次冷解析在 S621 上仍要 2.1 s，且最终由网页兜底拿到单档 1080P。时间线显示主身份和 spare 身份的 tab GET 对两个 host 都返回空体，之后 `MultiVideoModelStreamSource` 又独立重复一轮 tab GET 才轮到网页兜底。这是服务端对该设备身份的风控，不是客户端时序；两个通道各自实现 tab GET + 身份轮转导致的重复请求属于跨通道协议行为，本次未改。
+- `VideoDataSource slow read 262144 bytes elapsedMs=850–2267`：CDN 吞吐实测 1–2.5 Mbps，接近 1080P 码率（0.5–1.3 Mbps）。这会拉长首帧缓冲，但本次未处理。
+- 设备 `logd` 在 `loadavg≈60` 下会丢日志（ring buffer 256 KiB），本轮部分时间线靠设备侧 `grep` 即时抓取；设备输入来自 ADB 注入，不是物理遥控器。
+- 本次只构建 Debug 包并推送分支 `codex/cold-start-prefetch`，未开 PR、未合并、未发 Release。
