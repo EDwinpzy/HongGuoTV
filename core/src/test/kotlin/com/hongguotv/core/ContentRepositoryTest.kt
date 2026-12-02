@@ -369,29 +369,31 @@ class ContentRepositoryTest {
         assertTrue(repo.home(1,ContentType.SHORT).items.isEmpty())
     }
 
-    @Test fun guestRecommendationsMixAllThreeDramaTypes() {
+    @Test fun guestRecommendationsServeLandscapeAiDramasOnly() {
         val requests=mutableListOf<Request>()
         val repo=repository { request ->
             requests+=request
-            val (id,title)=when(request.url.encodedPath) {
-                "/category/real-drama" -> "101" to "真人剧"
-                "/category/comic-drama" -> "202" to "漫剧"
-                "/category/ai-drama" -> "303" to "AI剧"
-                else -> error("unexpected recommendation fallback path: ${request.url}")
-            }
-            """<script>_ROUTER_DATA={"loaderData":{"category_$":{"isSuccess":true,
-                "recommendList":[{"series_id":"$id","series_name":"$title","series_cover":"https:\\u002F\\u002Fexample.com\\u002F$id.jpg","episode_cnt":12}],
-                "pagination":{"total":48,"pageNum":1,"pageSize":24,"totalPages":2}}}};</script>"""
+            assertEquals("/reading/distribution/category/landpage/v/",request.url.encodedPath)
+            fun row(id: String, ai: Int, vertical: Boolean?) = JSONObject()
+                .put("series_id",id).put("series_title","剧$id").put("episode_cnt",12)
+                .put("ai_usage_type",ai)
+                .also { row ->
+                    if(vertical!=null) row.put("video_list",JSONArray().put(JSONObject().put("vertical",vertical)))
+                }
+            val rows=JSONArray()
+                .put(row("401",1,false))   // landscape AI (kept)
+                .put(row("402",1,true))    // portrait AI
+                .put(row("403",1,false))   // landscape AI (kept)
+                .put(row("404",1,null))    // AI with no orientation flag
+            JSONObject().put("code",0).put("data",JSONObject()
+                .put("has_more",false).put("next_offset",4).put("video_data",rows)).toString()
         }
 
         val page=repo.recommendations(1,null,"guest")
 
-        assertEquals(listOf("101","202","303"),page.items.map { it.id })
-        assertEquals(
-            listOf("/category/real-drama","/category/comic-drama","/category/ai-drama"),
-            requests.map { it.url.encodedPath },
-        )
-        assertTrue(page.hasMore)
+        // 402 (portrait) and 404 (no orientation flag) are dropped.
+        assertEquals(listOf("401","403"),page.items.map { it.id })
+        assertTrue(requests.isNotEmpty())
     }
 
     @Test fun guestRecommendationsDeduplicateSameFamilyAcrossTypes() {

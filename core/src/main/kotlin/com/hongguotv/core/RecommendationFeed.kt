@@ -424,18 +424,30 @@ class RecommendationFeed(
                         coverUrl(row.str("series_cover").ifBlank { row.str("cover") }),
                         row.str("series_intro").ifBlank { row.str("video_desc") },
                         if (count > 0) "共 $count 集" else "",
+                        landscape = vertical(row)?.let { !it },
                     )
                 }
             }.distinctBy { it.second.id }
             if (entries.isEmpty()) throw IOException("推荐未返回可播放的剧集，请刷新重试")
             return RecommendationPage(
-                items = entries.filterNot { (row, _) -> vertical(row) == true }.map { it.second },
+                // TV feed = landscape AI dramas only: ai_usage_type==1 is the
+                // server's own flag (real dramas answer 0, novels answer null);
+                // vertical==true is dropped and unknown orientation is dropped
+                // too, because a portrait row without the flag must not leak in.
+                items = entries.filter { (row, series) -> aiDrama(row) && series.landscape == true }.map { it.second },
                 session = session,
                 seenIds = entries.map { it.second.id },
                 seenFamilies = entries.map { recommendationFamilyKey(it.second.title) }
                     .filter { it.isNotBlank() }
                     .distinct(),
             )
+        }
+
+        /** `ai_usage_type==1` marks an AI drama; 0 is a live-action drama. */
+        private fun aiDrama(row: JSONObject): Boolean = when (val value = row.opt("ai_usage_type")) {
+            is Number -> value.toInt() == 1
+            is String -> value.trim() == "1"
+            else -> false
         }
 
         /**

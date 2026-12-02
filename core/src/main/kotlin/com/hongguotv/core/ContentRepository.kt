@@ -41,9 +41,9 @@ internal fun coverUrl(s: String): String {
     if (!hash.matches(Regex("[0-9a-f]{16,64}"))) return url
     return "https://p3-novel.byteimg.com/novel-pic/$hash~tplv-shrink:640:0.image"
 }
-data class Series(val id: String, val title: String, val cover: String = "", val description: String = "", val badge: String = "", val tags: String = "") {
-    fun toJson() = JSONObject().put("id",id).put("title",title).put("cover",cover).put("description",description).put("badge",badge).put("tags",tags)
-    companion object { fun fromJson(o: JSONObject) = Series(o.str("id"),o.str("title"),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags")) }
+data class Series(val id: String, val title: String, val cover: String = "", val description: String = "", val badge: String = "", val tags: String = "", val landscape: Boolean? = null) {
+    fun toJson() = JSONObject().put("id",id).put("title",title).put("cover",cover).put("description",description).put("badge",badge).put("tags",tags).put("landscape",landscape ?: JSONObject.NULL)
+    companion object { fun fromJson(o: JSONObject) = Series(o.str("id"),o.str("title"),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags"),if(o.has("landscape")&&!o.isNull("landscape")) o.optBoolean("landscape") else null) }
 }
 data class Detail(val series: Series, val episodes: List<String>, val contentType: ContentType = ContentType.SHORT)
 data class RankPosition(val rank: Int?, val heat: String)
@@ -181,7 +181,32 @@ class ContentRepository(
             coverUrl(o.str("series_cover").ifEmpty { o.str("cover") }),
             o.str("series_intro").ifEmpty { o.str("description") },
             o.str("episode_right_text").ifEmpty { if(count>0) "全 $count 集" else "" },
-            (0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) })
+            (0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) },
+            portraitFlag(o)?.let { !it },
+        )
+    }
+
+    /**
+     * Portrait flag of a series row: the feed marks it on the first video
+     * (`video_list[].vertical`), falling back to the row itself. Null when the
+     * server omits it, so a TV-only feed can keep "unknown" apart from "portrait".
+     */
+    private fun portraitFlag(row: JSONObject): Boolean? {
+        row.optJSONArray("video_list")?.objects()?.forEach { video ->
+            orientationValue(video.opt("vertical"))?.let { return it }
+        }
+        return orientationValue(row.opt("vertical"))
+    }
+
+    private fun orientationValue(value: Any?): Boolean? = when (value) {
+        is Boolean -> value
+        is Number -> value.toInt() != 0
+        is String -> when (value.trim().lowercase()) {
+            "true", "1", "vertical", "portrait" -> true
+            "false", "0", "horizontal", "landscape" -> false
+            else -> null
+        }
+        else -> null
     }
 
     private fun valid(rows: List<Series>) = rows.filter { it.id.matches(Regex("[0-9]{1,30}")) && it.title.isNotBlank() }.distinctBy { it.id }
@@ -250,23 +275,18 @@ class ContentRepository(
         recommendationIdentity = ""
     }
 
+    /** Guest feed: landscape AI dramas only, from the App's own ai_series channel. */
     private fun popularRecommendations(page: Int): CatalogPage {
-        val feeds = listOf(
-            home(page, ContentType.SHORT),
-            home(page, ContentType.COMIC),
-            home(page, ContentType.AI),
-        )
-        val size = feeds.maxOfOrNull { it.items.size } ?: 0
+        val feed = feedPage(page, feedGenre(ContentType.AI), feedScene(ContentType.AI), emptyList())
+        // Same ID + title-family dedupe as v1.1.30: the ai_series channel also lists
+        // each season of one series as its own row.
         val seenIds = mutableSetOf<String>()
         val seenFamilies = mutableSetOf<String>()
-        val items = (0 until size).flatMap { index ->
-            feeds.mapNotNull { it.items.getOrNull(index) }
-        }.filter { item ->
+        val items = feed.items.filter { it.landscape == true }.filter { item ->
             val family = recommendationFamilyKey(item.title)
             seenIds.add(item.id) && (family.isBlank() || seenFamilies.add(family))
         }
-        return CatalogPage(items, feeds.any { it.hasMore })
-    }
+        return CatalogPage(items, feed.hasMore)    }
 
     /** One landpage feed page.
      *  [themeIds] carries a numeric category_dim_theme filter (e.g. "37" for 穿越) —

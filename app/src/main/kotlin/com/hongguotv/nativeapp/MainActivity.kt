@@ -931,9 +931,9 @@ class MainActivity: Activity() {
                 enterRecommendationFeed(fresh=true)
                 return@work
             }
-            val items=page.items.distinctBy { it.id }
+            val items=page.items.filter { it.landscape==true }.distinctBy { it.id }
             if(items.isEmpty()) {
-                showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐"))
+                showRecommendationFeedError(java.io.IOException("暂时没有可播放的横屏 AI 剧，请稍后刷新"))
                 return@work
             }
             recommendationFeedItems=items
@@ -965,7 +965,7 @@ class MainActivity: Activity() {
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
                     val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
-                    val fresh=page.items.filter { known.add(it.id) }
+                    val fresh=page.items.filter { it.landscape==true && known.add(it.id) }
                     val freshIds=fresh.mapTo(mutableSetOf()) { it.id }
                     val duplicates=page.items.filterNot { it.id in freshIds }
                     android.util.Log.i(
@@ -1101,15 +1101,16 @@ class MainActivity: Activity() {
      * as a normal play, and playEpisode() claims it by episode id when DOWN is pressed.
      */
     private fun prefetchRecommendationFeedStream() {
-        if(!recommendationFeedMode || screen!="player" || !foreground || playError || sleepStopped || !playbackReady) return
+        if(!recommendationFeedMode || screen!="player" || !foreground || playError || sleepStopped) return
+        // Do not wait for playbackReady: a cold resolve on S621 costs 2-4s and
+        // the next item's probe costs about the same, so a preload that only
+        // starts once the current episode is on screen never finishes before the
+        // user presses DOWN. The speculative read is one MP4 header + 256KB; the
+        // buffering guard below is what actually protects the current stream.
         val p=player ?: return
         if(p.playbackState==Player.STATE_BUFFERING) return
         if(recommendationStreamJob?.isDone==false) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
-        // No idle/buffer gate here: openStream() reads only the MP4 header plus the
-        // first block, which is far smaller than the current episode's buffer. The
-        // old 1.5s + 5s-buffered gate delayed the probe past the moment the user
-        // typically pressed DOWN, so the preload never won the race.
         val nextIndex=recommendationFeedIndex+1
         val item=recommendationFeedItems.getOrNull(nextIndex) ?: return
         val data=recommendationFeedDetails[item.id]
