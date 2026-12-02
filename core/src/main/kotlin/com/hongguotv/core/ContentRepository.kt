@@ -166,6 +166,8 @@ class ContentRepository(
     private val catalogCursors = linkedMapOf<String, Pair<Int,String>>() // genre key -> (offset, session)
     private var recommendationFeed: RecommendationFeed? = null
     private var recommendationIdentity = ""
+    /** Guest feed's own seen set: the ai_series channel repeats rows across calls. */
+    private val guestRecommendationCursor = RecommendationCursor()
     @Volatile var recommendationSeenStore: RecommendationSeenStore = IgnoreRecommendationSeenStore
 
     private fun card(item: JSONObject): Series {
@@ -275,26 +277,59 @@ class ContentRepository(
         recommendationIdentity = ""
     }
 
-    /** Guest feed: landscape AI dramas only, from the App's own ai_series channel. */
+    /**
+     * Guest feed: landscape AI dramas only, from the App's own ai_series channel.
+     * Rows already served (by id or by title family) are never served again: the
+     * seen set is persisted through [recommendationSeenStore], so it survives a
+     * restart exactly like the account feed. One server round usually yields only
+     * a couple of eligible rows, so the first page keeps pulling (bounded) until
+     * the guest batch has enough unseen items.
+     */
     private fun popularRecommendations(page: Int): CatalogPage {
-        val feed = feedPage(page, feedGenre(ContentType.AI), feedScene(ContentType.AI), emptyList())
-        // Same ID + title-family dedupe as v1.1.30: the ai_series channel also lists
-        // each season of one series as its own row.
-        val seenIds = mutableSetOf<String>()
-        val seenFamilies = mutableSetOf<String>()
-        val items = feed.items.filter { it.landscape == true }.filter { item ->
-            val family = recommendationFamilyKey(item.title)
-            seenIds.add(item.id) && (family.isBlank() || seenFamilies.add(family))
+        runCatching { recommendationSeenStore.load() }.getOrNull()?.let { remembered ->
+            guestRecommendationCursor.remember(remembered.ids)
+            guestRecommendationCursor.rememberFamilies(remembered.families)
         }
-        return CatalogPage(items, feed.hasMore)    }
+        // Decided inside feedPage's collection loop so it keeps pulling until
+        // enough UNSEEN rows are gathered, instead of filling a page and then
+        // dropping most of it.
+        val seenIds = guestRecommendationCursor.seenIds().toMutableSet()
+        val seenFamilies = guestRecommendationCursor.seenFamilyKeys().toMutableSet()
+        val fresh = feedPage(
+            page,
+            feedGenre(ContentType.AI),
+            feedScene(ContentType.AI),
+            emptyList(),
+            "recommend:ai_series",
+            target = if (page == 1) 4 else 1,
+        ) { item ->
+            val family = recommendationFamilyKey(item.title)
+            val freshRow = item.landscape == true && seenIds.add(item.id) &&
+                (family.isBlank() || seenFamilies.add(family))
+            if (freshRow) {
+                guestRecommendationCursor.markSeen(item.id)
+                if (family.isNotBlank()) guestRecommendationCursor.rememberFamilies(listOf(family))
+            }
+            freshRow
+        }
+        runCatching { recommendationSeenStore.save(guestRecommendationCursor.snapshot()) }
+        return fresh
+    }
 
     /** One landpage feed page.
      *  [themeIds] carries a numeric category_dim_theme filter (e.g. "37" for 穿越) —
      *  honoured on the short_play and comic_series channels. (The ai_series channel
      *  ignores the theme filter; the AI tab's 穿越 moved to its website category
      *  page on 2026-11-02, so no locally-filtered feed route remains.) */
-    private fun feedPage(page: Int, genre: String, scene: String, themeIds: List<String>): CatalogPage {
-        val cursorKey = "category:$genre${if(themeIds.isEmpty()) "" else ":theme${themeIds.joinToString(",")}"}"
+    private fun feedPage(
+        page: Int,
+        genre: String,
+        scene: String,
+        themeIds: List<String>,
+        cursorKey: String = "category:$genre${if(themeIds.isEmpty()) "" else ":theme${themeIds.joinToString(",")}"}",
+        target: Int = if (page == 1) 12 else 1,
+        accept: (Series) -> Boolean = { true },
+    ): CatalogPage {
         // The App feed is cursor-based: the server returns next_offset + session_id and
         // may return ANY number of items per call (5, 14, 23… — it used to be a fixed 18).
         // Page 1 keeps fetching forward until a full shelf (12+) is collected, so the home
@@ -332,15 +367,17 @@ class ContentRepository(
             }
             val rows = data.optJSONObject("data")?.optJSONArray("video_data")
                 ?: if (round == 0) throw IOException("首页数据暂不可用") else { hasMore = false; break }
-            all += valid(rows.objects().map(::card))
+            all += valid(rows.objects().map(::card)).filter(accept)
             hasMore = data.optJSONObject("data")?.optBoolean("has_more", false) ?: false
             offset = data.optJSONObject("data")?.optInt("next_offset", offset + 18) ?: offset + 18
             sessionId = data.optJSONObject("data")?.str("session_id") ?: sessionId
             synchronized(catalogCursors) { catalogCursors[cursorKey] = offset to sessionId }
             round++
             // Enough content, nothing more, or a safety cap on follow-up rounds.
-            val target = 12
-            if ((page != 1) || all.size >= target || !hasMore || round >= 3) break
+            // Catalog grids: page 1 fills a 12-row shelf, later pages take one
+            // round. The guest recommendation feed passes target 4/1 so it keeps
+            // pulling past rounds that only contain seen rows.
+            if (all.size >= target || !hasMore || round >= 3) break
         }
         return CatalogPage(all, hasMore && page < 100)
     }
