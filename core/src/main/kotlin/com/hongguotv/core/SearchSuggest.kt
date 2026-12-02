@@ -17,7 +17,8 @@ internal object SearchSuggest {
     /** (name, word_type, video_data) record from the suggestion endpoint. */
     data class Record(val name: String, val wordType: String, val videoData: JSONObject)
     private val numericId = Regex("[0-9]{1,30}")
-    private val seasonSuffix = Regex("第\\s*([0-9零〇一二两兩三四五六七八九十百]+)\\s*([季部])[\\p{P}\\s]*$")
+    // 期/篇/卷 are season units on some titles ("悍妇边关第二期"), not only 季/部.
+    private val seasonSuffix = Regex("第\\s*([0-9零〇一二两兩三四五六七八九十百]+)\\s*([季部期篇卷])[\\p{P}\\s]*$")
 
     /** Mirrors hongguoSearchKeyword: NFKC normalize + length/control validation. */
     fun normalizeKeyword(raw: String): String {
@@ -120,7 +121,7 @@ internal object SearchSuggest {
 
     // ---------- season handling (provider_hongguo_search_seasons.go) ----------
 
-    /** Returns (base, season, unit, label) or null when the title has no 第N季/部 suffix. */
+    /** Returns (base, season, unit, label) or null when the title has no 第N季/部/期/篇/卷 suffix. */
     fun parseSeason(title: String): SeasonInfo? {
         val normalized = Normalizer.normalize(title.trim(), Normalizer.Form.NFKC)
         val match = seasonSuffix.find(normalized) ?: return null

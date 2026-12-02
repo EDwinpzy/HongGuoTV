@@ -18,7 +18,10 @@ data class RelatedWork(val series: Series, val season: String, val upcoming: Boo
  * are actionable; novels/audio are intentionally excluded.
  */
 object RelatedWorks {
-    private val seasonSuffix = Regex("第?([0-9零〇一二两三四五六七八九十百]+)季[\\p{P}\\p{Z}\\s]*$")
+    // Season unit: the catalogue uses 季/部 for most series but some titles use
+    // 期/篇/卷 ("悍妇边关第二期"). Without them the stem keeps the unit and the
+    // sibling seasons no longer share a stem, so the sidebar shows no 选季.
+    private val seasonSuffix = Regex("第?([0-9零〇一二两三四五六七八九十百]+)\\s*[季部期篇卷][\\p{P}\\p{Z}\\s]*$")
     private val seasonTag = Regex("第\\s*([0-9零〇一二两三四五六七八九十百]+)\\s*季")
 
     private fun seasonNumber(value: String): Int? {
