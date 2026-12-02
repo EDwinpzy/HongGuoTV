@@ -18,8 +18,9 @@ class RecommendationFeedTest {
     private fun feedBody(
         ids: List<String>,
         session: String = "recommend-session",
-        vertical: Map<String, Boolean> = emptyMap(),
+        vertical: Map<String, Boolean?> = emptyMap(),
         titles: Map<String, String> = emptyMap(),
+        aiUsage: Map<String, Int> = emptyMap(),
     ) = JSONObject()
         .put("code",0)
         .put("data",JSONObject().put("tab_item",JSONArray().put(
@@ -35,9 +36,14 @@ class RecommendationFeedTest {
                                     .put("series_title",titles[id] ?: "推荐$id")
                                     .put("series_cover","https://example.com/$id.jpg")
                                     .put("episode_cnt",index+10)
-                                vertical[id]?.let { value ->
+                                    .put("ai_usage_type",aiUsage[id] ?: 1)
+                                if(vertical.containsKey(id) && vertical[id]==null) {
+                                    // explicit "unknown": no orientation flag at all
+                                } else {
+                                    // Every row is landscape unless the test marks it
+                                    // otherwise: the TV feed drops unknown orientation.
                                     row.put("video_list",JSONArray().put(
-                                        JSONObject().put("vertical",value)
+                                        JSONObject().put("vertical",vertical[id] ?: false)
                                     ))
                                 }
                                 put(row)
@@ -157,11 +163,12 @@ class RecommendationFeedTest {
         assertNull(requests.last().url.queryParameter("session_id"))
     }
 
-    @Test fun portraitEntriesAreDroppedWhileUnknownOrientationStaysEligible() {
+    @Test fun portraitAndUnknownOrientationAreDroppedWhileLandscapeAiStays() {
         val http=OkHttpClient.Builder().addInterceptor { chain ->
             val body=feedBody(
-                listOf("401","402","403"),
-                vertical=mapOf("401" to false,"402" to true),
+                listOf("401","402","403","404"),
+                vertical=mapOf("401" to false,"402" to true,"404" to null),
+                aiUsage=mapOf("403" to 0),
             )
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                 .code(200).message("OK").body(body.toResponseBody()).build()
@@ -179,8 +186,12 @@ class RecommendationFeedTest {
 
         val result=feed.page(1)
 
-        assertEquals(listOf("401","403"),result.items.map { it.id })
+        // 401 landscape AI stays; 402 portrait AI, 403 live-action and 404
+        // AI with no orientation flag are all dropped, but all stay "seen".
+        assertEquals(listOf("401"),result.items.map { it.id })
         assertTrue(feed.cursor.seenIds().contains("402"))
+        assertTrue(feed.cursor.seenIds().contains("403"))
+        assertTrue(feed.cursor.seenIds().contains("404"))
     }
 
     @Test fun pagingContinuesPastPortraitOnlyRoundsUntilEnoughLandscapeItems() {
@@ -318,5 +329,13 @@ class RecommendationFeedTest {
             recommendationFamilyKey("母凭子贵后被皇家宠上天"),
         )
         assertEquals("重生1983", recommendationFamilyKey("重生1983"))
+    }
+
+    @Test fun familyKeyIgnoresCommonSeasonSuffixes() {
+        val base = recommendationFamilyKey("我在古代当团宠")
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠番外"))
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠·前传"))
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠 续集"))
+        assertEquals(base, recommendationFamilyKey("我在古代当团宠特别篇"))
     }
 }

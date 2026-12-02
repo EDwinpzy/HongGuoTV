@@ -952,3 +952,137 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | AAB 产物 | PASS | `hongguotv-1.1.29.aab`，4,430,512 bytes，SHA-256 `F706CD66FE23E7393785E87F808BD7B57B22507F39643A23F891FEE22B108FC8`；`jarsigner -verify` 通过 |
 
 限制：设备输入和截图来自 ADB 注入，不是物理遥控器。DNS 断链无法在不影响 ADB 无线连接的前提下稳定注入，本轮“DNS → 静默重试 → 恢复”链路由单测和代码路径覆盖，未做真机故障注入；封面 3 秒重试也没有在解码器过载现场复现，只验证正式包在正常网络下不影响出图。S621 的媒体解码器高负载来源仍未定位，设备测试结束后系统 `loadavg` 仍偏高；若封面再次整页空白，应先检查 `mediacodec` 客户端和系统负载，而不是清空应用缓存。
+
+## 2026-11-30 推荐重复过滤补强（单测/静态检查）
+
+用户再次反馈“很多视频经常反复推荐”。本轮在 v1.1.29 的 ID + 标题族去重基础上补两处边界：标题族键同时忽略“番外/前传/续集/特别篇”等常见续作后缀；游客推荐混排从只按 ID 去重改为分别按 ID 与标题族过滤，避免同一作品跨短剧/漫剧/AI 分类重复出现。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 定向单测 | PASS | \:core:test --tests RecommendationFeedTest --tests ContentRepositoryTest\，68 项通过；新增续作后缀标题族断言和游客跨分类去重断言 |
+| App 单测与 Kotlin 编译 | PASS | \:app:testDebugUnitTest\、\compileDebugKotlin\、\compileReleaseKotlin\ 通过 |
+| 静态检查 | PASS | \:app:lintVitalRelease\ 通过 |
+| Debug APK 打包 | BLOCKED | \:app:packageDebug\ 因当前 worktree 缺少 delivery 签名配置 \storeFile\ 失败；签名材料不入库，未复制密钥 |
+| S621 实机 | NOT_RUN | 本轮 ADB \devices\ 无在线设备，未安装/未截图/未验证真实遥控器连续滑动 |
+
+限制：标题族依赖剧名文本，改标题、别名或完全不同的同 IP 衍生剧仍可能漏判；本轮没有实机证据，不能替代发布门禁。
+
+## 2026-11-30 v1.1.30 推荐重复过滤补强正式发布（Release 实机）
+
+版本为 1.1.30 / 10130，基于任务分支 codex/recommend-dedupe 的发布构建；本轮未合并 main。正式包使用原有签名覆盖安装到 JMGO S621，应用数据与账号登录态保留，设备输入均为 ADB 注入，不是物理遥控器。
+
+本次发布包含：
+
+- 推荐标题族去重扩展到“番外/前传/后传/续集/特别篇/特别版/完整版/合集”等常见续作后缀；账号推荐按 ID + 标题族过滤。
+- 未登录三类热门混排不再只按 ID 去重，改为分别按 ID 与标题族过滤，避免同一作品跨分类重复出现。
+- 版本从 1.1.29 / 10129 提升到 1.1.30 / 10130。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 完整干净门禁 | PASS | \clean :core:test :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease --no-build-cache\ 通过；core 283 项、app 32 项，共 315 项测试、0 失败、0 错误、12 跳过 |
+| 版本与签名 | PASS | \apt2\ 读取 \ersionCode=10130 / versionName=1.1.30\；APK v2 签名通过，证书 SHA-256 \403BDDBE570501BB7B1081DF340D92F4750F8CDA69231C563B1D1BD07A3F13A5\，与已发布版本一致 |
+| S621 覆盖安装 | PASS | \db install -r\ 返回 Success；版本升级到 \1.1.30 / 10130\，应用数据与账号登录态保留，最后更新时间 \2026-11-30 20:59:08\ |
+| 推荐首屏与播放 | PASS（实机） | 强制停止并冷启动后进入推荐，日志 \Recommendation start items=7 fresh=true first=7698671972049243161 elapsedMs=4685\，随后 \Playback first frame episode=1 ... elapsedMs=2046\ |
+| 推荐续页去重 | PASS（实机） | 连续向下切 16 次，日志 \Recommendation page=2 raw=4 fresh=4 duplicates=\、\page=3 raw=6 fresh=6 duplicates=\、\page=4 raw=4 fresh=4 duplicates=\，续页无重复条目 |
+| 播放与稳定性 | PASS（实机） | 多次切片均出现 \Playback first frame\，耗时 873–2081 ms；\HongguoTV\ 与 crash buffer 无 \FATAL EXCEPTION\ / \ANR\ / \Danmaku worker failed\ |
+| APK 产物 | PASS | \pp-release.apk\，3,003,863 bytes，SHA-256 \9264680E0AB6261216D96A9D799D391FF0AD5CA1FFF2F2C4BAC83E4D5F368CDE\ |
+| AAB 产物 | PASS | \pp-release.aab\，4,430,612 bytes，SHA-256 \CED5A075F8FF1DD6CA4FA998A1223A3E763EED17AF7B5D5E0F9E954F4772E2DA\ |
+
+限制：设备输入为 ADB 注入而非物理遥控器；标题族依赖剧名文本，改标题、别名或完全不同的同 IP 衍生剧仍可能漏判；未覆盖数小时连续滑动、弱网和更多 TV 型号。自动合并所需的 \git-workflow\ Skill 文件在本机不存在，本轮按项目 Quick Card 手工执行。
+
+## 2026-12-02 推荐页冷启动首帧慢：对冲路由在空体后白等 1.2s（Debug 实机）
+
+用户反馈投影仪上“视频加载很慢”。在 S621（v1.1.30，`loadavg≈51–62`，Wi‑Fi 5G RSSI ‑61 / 链路 585 Mbps，公网 28 ms 零丢包）上实机抓取日志，结论分两层：
+
+- 预加载命中时首帧 0.27–0.40 s；未命中时 4.6–8.6 s。差距全在“解析播放地址”，解码与首帧缓冲只占 0.3–0.5 s。
+- 给 OkHttp 加 `EventListener` 后看到每次 API 调用 HTTP 本身只有 100–320 ms，时间花在调用之间：`HedgedCall` 收到路由 0 的 `Verdict.Empty`（风控空体）后只 `empties++`，然后回到 `poll()` 等 `nextSlot`，整段 1.2 s 的 stagger 延迟过去才发路由 1。实机 `sinfonlineb → sinfonlinec` 间隔正是 1.2 s。
+
+本次修改：
+
+- `HedgedCall`：`Empty`/`Failed` 是该路由的最终答案，不是“还在想”，立刻启动下一条路由；只有尚未回答的路由才保留 stagger。新增单测 `emptyFirstRouteLaunchesTheNextRouteWithoutWaitingForTheHedgeDelay`（stagger 设 5 s，整次读取必须远小于 5 s）。
+- 推荐页流预取去掉 1.5 s 空闲 + 5 s 已缓冲门槛，切台当下即触发；普通播放器预取去掉 2 s 空闲等待。保留缓冲门槛与 `STATE_BUFFERING` 时停止预取的保护。
+- `Playback ladder(Xms)` / `Playback selected(Yms)` 带累计耗时；慢 API 调用（>500 ms）打一行 `Http host/path dns/tcp/tls/ttfb/total`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 对冲时序（实机） | PASS | 修复后 `sinfonlineb`（空体）→ `sinfonlinec` 间隔 0.14 s，修复前 1.2 s |
+| 单测 | PASS | `:core:test --rerun-tasks` 282 项，0 失败，12 跳过（显式联网探针）；`:app:testDebugUnitTest` 通过 |
+| 构建 | PASS | `:app:assembleDebug` 通过，证书 `403bddbe…` 与已发布版本一致 |
+| S621 覆盖安装 | PASS | `install -r` Success，v1.1.31/10131，首次安装时间 `2026-11-22 15:03:54` 不变 |
+| 推荐页播放 | PASS | 冷启动进入推荐自动出画，↓ 切台正常换片 |
+
+限制与遗留：
+
+- 一次冷解析在 S621 上仍要 2.1 s，且最终由网页兜底拿到单档 1080P。时间线显示主身份和 spare 身份的 tab GET 对两个 host 都返回空体，之后 `MultiVideoModelStreamSource` 又独立重复一轮 tab GET 才轮到网页兜底。这是服务端对该设备身份的风控，不是客户端时序；两个通道各自实现 tab GET + 身份轮转导致的重复请求属于跨通道协议行为，本次未改。
+- `VideoDataSource slow read 262144 bytes elapsedMs=850–2267`：CDN 吞吐实测 1–2.5 Mbps，接近 1080P 码率（0.5–1.3 Mbps）。这会拉长首帧缓冲，但本次未处理。
+- 设备 `logd` 在 `loadavg≈60` 下会丢日志（ring buffer 256 KiB），本轮部分时间线靠设备侧 `grep` 即时抓取；设备输入来自 ADB 注入，不是物理遥控器。
+- 本次只构建 Debug 包并推送分支 `codex/cold-start-prefetch`，未开 PR、未合并、未发 Release。
+
+## 2026-12-02 推荐页只推横屏 AI 剧 + 下一条预取不再等当前出画（Debug 实机）
+
+用户要求推荐页只推荐横屏 AI 剧，并继续优化切换速度。
+
+数据源判定（JVM 联网探针，未登录 unsigned 路径，一次请求 6 行）：账号推荐流的 raw row 带 `ai_usage_type`（AI 剧 = 1，真人剧“初见玫瑰”= 0）和 `video_list[0].vertical`（横屏 = false）。`category_schema.genreType=130` 不可靠（真人剧也有），`video_platform=3` 两者皆有，均不采用。
+
+本次修改：
+
+- `RecommendationFeed.parse()`：只保留 `ai_usage_type==1 && vertical==false`；竖屏、真人剧、无方向标记的行都剔除，但仍记入 seen/seenFamilies，避免服务器反复推同一批。
+- 未登录 `popularRecommendations`：改为 App `ai_series` landpage 频道（`feedPage`），不再混排三个网站分类页；同样只留横屏。
+- `Series` 新增可空 `landscape`；`card()` 从 `video_list[].vertical` 填；`MainActivity` 推荐页再过滤一次，持久化恢复的旧行没标记也进不来。
+- 下一条流预取去掉 `playbackReady` 前置条件：冷解析和预取各要 2–4 s，等当前出画再预取永远赶不上用户按 ↓。保留 `STATE_BUFFERING` 时不抢带宽的保护。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 单测 | PASS | `:core:test` 282 项，0 失败；新增/改写 `portraitAndUnknownOrientationAreDroppedWhileLandscapeAiStays`、`guestRecommendationsServeLandscapeAiDramasOnly` |
+| 构建 | PASS | `:app:assembleDebug`，证书与已发布版一致 |
+| S621 覆盖安装 | PASS | `install -r` Success，v1.1.31，首次安装时间不变 |
+| 推荐内容（实机） | PASS | 进入推荐第一条《全民领主抽到人族但来自战锤》，按 ↓ 第二条《末世躺赢指南：到末世十年后第一季》；两条均为 AI 动画风、16:9 横屏，截图确认 |
+| 切换速度（实机） | 未量化 | 设备 `loadavg≈60`，`logd` 丢弃应用日志，`Playback first frame elapsedMs` 拿不到；只能从截图看到按 ↓ 后 6 s 内已换片播放 |
+| 推荐流首屏耗时 | 已修，未量化 | 过滤后每轮 6 行只剩 2–4 条合格，`PAGE_TARGET=4` 要跑 3–4 轮：实测 `elapsedMs=11261`。改为 `PAGE_TARGET=2`（一轮即可出画，下一页后台补）；改后设备 logd 丢日志，无法重测耗时 |
+
+限制与遗留：
+
+- 首屏目标降到 2 条后，推荐页首批只有 2 条，第三条起靠 `loadNextRecommendationFeedPage` 自动补；用户快速连按可能遇到“正在加载更多推荐…”。
+- 切换速度的改进（预取不等出画、上一轮的对冲 1.2 s）只有代码和单测证据；实机时序数据需在设备负载正常后重测。
+- 两个播放通道各自重复一轮 tab GET 的身份风控问题（上一轮遗留）未处理，仍是冷解析 2 s 的主因。
+
+## 2026-12-02 推荐不重复 + 系列剧“期”字季单位（单测 / JVM 联网探针）
+
+用户两条反馈：推荐页不能重复、之前看过的也不行；以及《悍妇边关第二期》侧栏没有“选季”。
+
+**推荐不重复（未登录路径）**：账号流本来就有 seen 持久化，未登录的 `ai_series` 频道路径之前完全不看 seen。现在：
+
+- 新增 `guestRecommendationCursor`，复用同一个 `RecommendationSeenStore` 持久化（与账号流共用存储，语义都是“已看过的剧”）。
+- 过滤在 `feedPage` 的收集循环内进行（新增 `accept`/`target` 参数）：按 ID 与标题族剔除已看过，并持续拉取直到凑够 4 条未看过的（上限 3 轮），而不是先凑满一页再丢掉大半。首页/主题页的默认 `target`（首页 12 条、后续页 1 轮）行为不变。
+- 推荐页使用独立游标 `recommend:ai_series`，不再把 AI 剧 tab 的翻页游标推走。
+
+**系列剧“期”字**：侧栏“选季”走 `RelatedWorks.seasons()`，季单位正则只认 `季|部`。《悍妇边关第二期》的 stem 带着“第二期”，与官方相关作品接口返回的《悍妇边关第一期》stem 不相等，全部剔除后只剩本剧（`size==1`），区块不渲染。`RelatedWorks` 与 `SearchSuggest` 两处季单位正则都扩展为 `季|部|期|篇|卷`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| JVM 联网探针（悍妇边关） | PASS | `repo.related(7712778612130188350)` 返回 1 条（第一期，tag=第1季）；修复后 `RelatedWorks.seasons` 由 1 条变 2 条（第一期 + 本剧第二期） |
+| 单测 | PASS | 新增 `guestRecommendationsNeverServeSeenRowsAgain`（第二页只剩已看过的行时返回空）、`playerSeasonsGroupTitlesThatUseQiAsTheSeasonUnit`；改写 `guestRecommendationsDeduplicateSameFamilyAcrossTypes`；`:core:test`、`:app:testDebugUnitTest` 通过 |
+| 发布门禁 | 见下节 | v1.1.31 完整干净门禁 |
+
+限制：搜索结果里同时存在“悍妇边关第二季/第三季/第四季”（“季”版本，另一组 series_id）和“第一期/第二期”（“期”版本）；官方相关作品接口只把第一期关联给第二期，侧栏只能展示接口返回的关联。两个版本是否会合并取决于服务端。
+
+## 2026-12-02 v1.1.31 发布门禁与 S621 冒烟
+
+本轮发布范围：对冲路由空体后立即发下一条（`HedgedCall`）、下一条流预取不等当前出画、推荐页只推横屏 AI 剧、推荐不重复（含未登录路径）、系列剧“期/篇/卷”季单位。版本 `1.1.31 / 10131`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 干净完整门禁 | PASS | `clean :core:test :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease --no-build-cache` → BUILD SUCCESSFUL；core 286 项 0 失败 12 跳过；app 32 项 0 失败 |
+| 签名 | PASS | 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与已发布版本一致（`apksigner verify --print-certs`） |
+| 产物 | PASS | `app-release.apk` 3,006,813 B，SHA-256 `045E894DF7033AD6AFDB6497E8372344C29E3DE47009003F2D6B7AA0A26B7ECA`；`app-release.aab` 4,437,377 B，SHA-256 `86A45DBAA7F83F2BDFEA0F71F0C197312A2C88C71F71E008B1E5CF8AC565D087` |
+| S621 覆盖安装 | PASS | `adb -s 192.168.1.47:5555 install -r` Success；`firstInstallTime 2026-11-22` 不变，应用数据保留 |
+| 推荐页（实机） | PASS | 进入推荐页即出画；按 ↓ 两次均换新片（横屏 16:9 AI 动画风：《活人禁地》等），未出现重复或已看过的剧 |
+| 侧栏“选季”（实机） | NOT_RUN | 历史页首屏没有《悍妇边关第二期》，拼音/首字母搜索均未命中，未进入该剧；此项仅由上面的 JVM 联网探针 + 单测覆盖 |
+| 切换速度（实机） | 未量化 | 设备 `loadavg≈60`，`logd` 丢日志，拿不到 `Playback first frame elapsedMs` |
+
+设备输入全部为 ADB 注入按键，非物理遥控器。
+
+限制与遗留：
+
+- 《悍妇边关第二期》侧栏“选季”没有实机截图；逻辑与第一季“季”字相同，风险低但不是零。
+- 首批 2 条、冷解析 2 s、身份风控重复 GET 的遗留问题同上一节。

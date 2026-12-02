@@ -117,6 +117,24 @@ class RelatedWorksTest {
     }
 
     @Test
+    fun playerSeasonsGroupTitlesThatUseQiAsTheSeasonUnit() {
+        // "悍妇边关第二期" (S621 report 2026-12-02): 期 was not a season unit, so the
+        // stem kept "第二期" and no sibling shared it - the sidebar hid 选季.
+        val current = Series("20", "悍妇边关第二期")
+        val rows = listOf(
+            RelatedWork(Series("21", "悍妇边关第一期"), "同IP", false, 1),
+            RelatedWork(Series("22", "悍妇边关第三期"), "同IP", false, 3),
+            RelatedWork(Series("23", "悍妇边关之番外篇"), "同IP", false, 1),
+            RelatedWork(Series("24", "悍妇边关第二部"), "第2部", false, 2),
+        )
+        val seasons = RelatedWorks.seasons(current, rows, includeCurrent = true)
+        assertEquals((1..3).map { "第${it}季" }, seasons.map { it.season })
+        assertEquals(listOf("21", "20", "22"), seasons.map { it.series.id })
+        assertEquals(2, SearchSuggest.parseSeason("悍妇边关第二期")?.season)
+        assertEquals("悍妇边关", SearchSuggest.parseSeason("悍妇边关第二期")?.base)
+    }
+
+    @Test
     fun playerSeasonsAcceptUnmarkedSeasonOneAndIgnoreSameIpSpinoffs() {
         val current = Series("100", "全球死考：刚下刑场你让我去考试一季")
         val rows = listOf(

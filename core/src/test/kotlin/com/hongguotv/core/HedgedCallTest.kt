@@ -97,6 +97,20 @@ class HedgedCallTest {
     }
 
     @Test
+    fun emptyFirstRouteLaunchesTheNextRouteWithoutWaitingForTheHedgeDelay() {
+        val http = client { path -> if (path == "/a") "" else "fresh" }
+        val started = System.nanoTime()
+        val result = HedgedCall.run(routes("/a", "/b", http = http), 5_000, { null }, probe)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        // Risk-control empties are final answers, not slow routes: the old loop
+        // parked until the 5s stagger before sending /b. The whole read must now
+        // finish far inside that delay.
+        assertEquals("fresh", result)
+        assertTrue("empty route must not park for the hedge delay, took ${elapsedMs}ms", elapsedMs < 1_500)
+        assertEquals(2, hits.get())
+    }
+
+    @Test
     fun allRoutesEmptyReturnsNullSoTheCallerKeepsItsEmptySemantics() {
         val http = client { "" }
         val result = HedgedCall.run(routes("/a", "/b", http = http), 10, { null }, probe)

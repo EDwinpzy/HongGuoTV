@@ -46,7 +46,48 @@ class MainActivity: Activity() {
     private val io=Executors.newFixedThreadPool(3)
     /** One slow related-work lookup must never occupy the detail/playback IO pool. */
     private val relatedWorker=Executors.newSingleThreadExecutor()
-    private val repository=ContentRepository()
+    /**
+     * Timing probe for the playback chain. The 4-5s cold resolve on S621 was
+     * invisible because StreamScheduler logs through java.util.logging (not
+     * logcat). This records DNS / TCP / TLS / TTFB per API call so a slow
+     * ladder can be attributed to the network or to the server.
+     */
+    private val repository=ContentRepository(http=okhttp3.OkHttpClient.Builder()
+        .connectTimeout(15,java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(30,java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(45,java.util.concurrent.TimeUnit.SECONDS)
+        .eventListenerFactory { call ->
+            object: okhttp3.EventListener() {
+                private val start=android.os.SystemClock.elapsedRealtime()
+                private var dnsAt=0L; private var tcpAt=0L; private var tlsAt=0L
+                private val host=call.request().url.host
+                override fun dnsEnd(call: okhttp3.Call,domain: String,results: List<java.net.InetAddress>) {
+                    dnsAt=android.os.SystemClock.elapsedRealtime()
+                }
+                override fun secureConnectStart(call: okhttp3.Call) {
+                    tcpAt=android.os.SystemClock.elapsedRealtime()
+                }
+                override fun secureConnectEnd(call: okhttp3.Call,handshake: okhttp3.Handshake?) {
+                    tlsAt=android.os.SystemClock.elapsedRealtime()
+                }
+                override fun responseHeadersEnd(call: okhttp3.Call,response: okhttp3.Response) {
+                    val now=android.os.SystemClock.elapsedRealtime()
+                    val path=call.request().url.encodedPath
+                    val total=now-start
+                    // Only slow API calls: healthy ones (100-300ms) are noise on a TV
+                    // whose logd ring buffer is already under pressure.
+                    if(total>500 && !host.contains("byteimg")&&!host.contains("bytecdn")&&!host.contains("zjcdn")) {
+                        android.util.Log.i(
+                            "HongguoTV",
+                            "Http $host$path dns=${if(dnsAt>0) dnsAt-start else -1} " +
+                                "tcp=${if(tcpAt>0) tcpAt-dnsAt else -1} tls=${if(tlsAt>0) tlsAt-tcpAt else -1} " +
+                                "ttfb=${now-(if(tlsAt>0) tlsAt else if(tcpAt>0) tcpAt else start)} total=$total",
+                        )
+                    }
+                }
+            }
+        }
+        .build())
     private val networkCleanup=Executors.newSingleThreadExecutor()
     private val prefetchWorker=Executors.newSingleThreadExecutor()
     private val catalogPrefetchWorker=Executors.newSingleThreadExecutor()
@@ -890,9 +931,9 @@ class MainActivity: Activity() {
                 enterRecommendationFeed(fresh=true)
                 return@work
             }
-            val items=page.items.distinctBy { it.id }
+            val items=page.items.filter { it.landscape==true }.distinctBy { it.id }
             if(items.isEmpty()) {
-                showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐"))
+                showRecommendationFeedError(java.io.IOException("暂时没有可播放的横屏 AI 剧，请稍后刷新"))
                 return@work
             }
             recommendationFeedItems=items
@@ -924,7 +965,7 @@ class MainActivity: Activity() {
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
                     val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
-                    val fresh=page.items.filter { known.add(it.id) }
+                    val fresh=page.items.filter { it.landscape==true && known.add(it.id) }
                     val freshIds=fresh.mapTo(mutableSetOf()) { it.id }
                     val duplicates=page.items.filterNot { it.id in freshIds }
                     android.util.Log.i(
@@ -1028,6 +1069,10 @@ class MainActivity: Activity() {
         playEpisode(target.index,target.position,autoplay=true,saveCurrent=false)
         prefetchRecommendationFeedItem(index+1)
         maybeLoadNextRecommendationFeedPage(index)
+        // Start warming the next item's stream now instead of waiting for the
+        // 1.5s idle tick: a cold resolve costs 4-5s on S621, so the earlier the
+        // probe starts the more likely DOWN lands on a prepared episode.
+        main.post { prefetchRecommendationFeedStream() }
     }
     private fun prefetchRecommendationFeedItem(index: Int) {
         if(!recommendationFeedMode) return
@@ -1056,13 +1101,16 @@ class MainActivity: Activity() {
      * as a normal play, and playEpisode() claims it by episode id when DOWN is pressed.
      */
     private fun prefetchRecommendationFeedStream() {
-        if(!recommendationFeedMode || screen!="player" || !foreground || playError || sleepStopped || !playbackReady) return
+        if(!recommendationFeedMode || screen!="player" || !foreground || playError || sleepStopped) return
+        // Do not wait for playbackReady: a cold resolve on S621 costs 2-4s and
+        // the next item's probe costs about the same, so a preload that only
+        // starts once the current episode is on screen never finishes before the
+        // user presses DOWN. The speculative read is one MP4 header + 256KB; the
+        // buffering guard below is what actually protects the current stream.
         val p=player ?: return
         if(p.playbackState==Player.STATE_BUFFERING) return
         if(recommendationStreamJob?.isDone==false) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
-        val now=android.os.SystemClock.elapsedRealtime()
-        if(readySince==0L || now-readySince<1500 || p.bufferedPosition-p.currentPosition<5000) return
         val nextIndex=recommendationFeedIndex+1
         val item=recommendationFeedItems.getOrNull(nextIndex) ?: return
         val data=recommendationFeedDetails[item.id]
@@ -1081,6 +1129,7 @@ class MainActivity: Activity() {
         }
         prunePreparedEpisodes(setOf(key))
         val plan="$nextIndex:$key"
+        val now=android.os.SystemClock.elapsedRealtime()
         if(plan==recommendationStreamPlan && recommendationStreamRetryAt>now) return
         val epoch=++recommendationStreamEpoch
         val scope=RequestScope(); recommendationStreamScope=scope
@@ -3089,7 +3138,10 @@ class MainActivity: Activity() {
         if(prefetchJob?.isDone==false) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
         val now=android.os.SystemClock.elapsedRealtime()
-        if(now<prefetchNextAt || readySince==0L || now-readySince<2000) return
+        // Drop the 2s idle wait: the first speculative stream only reads the MP4
+        // header plus one block, and the 10s/25s buffer gate below already keeps
+        // it from competing with a still-filling current episode.
+        if(now<prefetchNextAt || readySince==0L) return
         val quality=library.maxQuality
         val targets=prefetchTargets(data,episodeIndex,quality)
         if(targets.isEmpty()) { prefetchRetryAt=0; return }

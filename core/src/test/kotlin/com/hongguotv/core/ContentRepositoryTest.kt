@@ -369,29 +369,83 @@ class ContentRepositoryTest {
         assertTrue(repo.home(1,ContentType.SHORT).items.isEmpty())
     }
 
-    @Test fun guestRecommendationsMixAllThreeDramaTypes() {
+    @Test fun guestRecommendationsServeLandscapeAiDramasOnly() {
         val requests=mutableListOf<Request>()
         val repo=repository { request ->
             requests+=request
-            val (id,title)=when(request.url.encodedPath) {
-                "/category/real-drama" -> "101" to "真人剧"
-                "/category/comic-drama" -> "202" to "漫剧"
-                "/category/ai-drama" -> "303" to "AI剧"
-                else -> error("unexpected recommendation fallback path: ${request.url}")
-            }
-            """<script>_ROUTER_DATA={"loaderData":{"category_$":{"isSuccess":true,
-                "recommendList":[{"series_id":"$id","series_name":"$title","series_cover":"https:\\u002F\\u002Fexample.com\\u002F$id.jpg","episode_cnt":12}],
-                "pagination":{"total":48,"pageNum":1,"pageSize":24,"totalPages":2}}}};</script>"""
+            assertEquals("/reading/distribution/category/landpage/v/",request.url.encodedPath)
+            fun row(id: String, ai: Int, vertical: Boolean?) = JSONObject()
+                .put("series_id",id).put("series_title","剧$id").put("episode_cnt",12)
+                .put("ai_usage_type",ai)
+                .also { row ->
+                    if(vertical!=null) row.put("video_list",JSONArray().put(JSONObject().put("vertical",vertical)))
+                }
+            val rows=JSONArray()
+                .put(row("401",1,false))   // landscape AI (kept)
+                .put(row("402",1,true))    // portrait AI
+                .put(row("403",1,false))   // landscape AI (kept)
+                .put(row("404",1,null))    // AI with no orientation flag
+            JSONObject().put("code",0).put("data",JSONObject()
+                .put("has_more",false).put("next_offset",4).put("video_data",rows)).toString()
         }
 
         val page=repo.recommendations(1,null,"guest")
 
-        assertEquals(listOf("101","202","303"),page.items.map { it.id })
-        assertEquals(
-            listOf("/category/real-drama","/category/comic-drama","/category/ai-drama"),
-            requests.map { it.url.encodedPath },
-        )
-        assertTrue(page.hasMore)
+        // 402 (portrait) and 404 (no orientation flag) are dropped.
+        assertEquals(listOf("401","403"),page.items.map { it.id })
+        assertTrue(requests.isNotEmpty())
+    }
+
+    @Test fun guestRecommendationsNeverServeSeenRowsAgain() {
+        fun aiRow(id: String,title: String)=JSONObject()
+            .put("series_id",id).put("series_title",title).put("episode_cnt",12).put("ai_usage_type",1)
+            .put("video_list",JSONArray().put(JSONObject().put("vertical",false)))
+        var call=0
+        val repo=repository { _ ->
+            val rows=when(call++) {
+                // page 1 keeps pulling until 4 unseen rows: rounds 1-2 yield
+                // 501/502/503. Page 2 then gets the same rows plus one new drama.
+                0 -> JSONArray().put(aiRow("501","看过的剧一")).put(aiRow("502","看过的剧二"))
+                1 -> JSONArray().put(aiRow("502","看过的剧二")).put(aiRow("503","新剧"))
+                else -> JSONArray().put(aiRow("503","新剧")).put(aiRow("504","更新剧"))
+            }
+            JSONObject().put("code",0).put("data",JSONObject()
+                .put("has_more",true).put("next_offset",call*18).put("session_id","s$call")
+                .put("video_data",rows)).toString()
+        }
+        var seen=RecommendationSeen()
+        repo.recommendationSeenStore=object : RecommendationSeenStore {
+            override fun load()=seen
+            override fun save(s: RecommendationSeen) { seen=s }
+        }
+
+        assertEquals(listOf("501","502","503","504"),repo.recommendations(1,null,"guest").items.map { it.id })
+        // Page 2 only gets rows that page 1 already served: nothing repeats.
+        assertTrue(repo.recommendations(2,null,"guest").items.isEmpty())
+    }
+
+    @Test fun guestRecommendationsDeduplicateSameFamilyAcrossTypes() {
+        fun aiRow(id: String,title: String)=JSONObject()
+            .put("series_id",id).put("series_title",title).put("episode_cnt",12).put("ai_usage_type",1)
+            .put("video_list",JSONArray().put(JSONObject().put("vertical",false)))
+        var call=0
+        val repo=repository { request ->
+            assertEquals("/reading/distribution/category/landpage/v/",request.url.encodedPath)
+            val rows=when(call++) {
+                0 -> JSONArray().put(aiRow("11","同一部剧")).put(aiRow("12","同一部剧第2季番外")).put(aiRow("13","另一部剧"))
+                else -> JSONArray().put(aiRow("13","另一部剧")).put(aiRow("14","全新剧"))
+            }
+            JSONObject().put("code",0).put("data",JSONObject()
+                .put("has_more",call<2).put("next_offset",call*18).put("session_id","s$call")
+                .put("video_data",rows)).toString()
+        }
+
+        val page=repo.recommendations(1,null,"guest")
+
+        // Same title family (11 / 12) collapses to one row; the first round only
+        // yields 2 fresh items so the page pulls a second round, where 13 is now
+        // already seen and only 14 is new.
+        assertEquals(listOf("11","13","14"),page.items.map { it.id })
     }
 
     @Test fun detailParsesWebsitePage() {

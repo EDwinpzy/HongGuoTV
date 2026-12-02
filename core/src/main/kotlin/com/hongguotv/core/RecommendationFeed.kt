@@ -82,6 +82,7 @@ internal fun recommendationFamilyKey(title: String): String {
         .replace(Regex("[，。！？、；：·•“”‘’\"'（）()\\[\\]【】《》<>—–_\\-]"), "")
     val withoutSeason = compact
         .replace(Regex("第[0-9零〇一二三四五六七八九十百千万两]+[季部]"), "")
+        .replace(Regex("(番外篇|番外|前传|后传|续集|特别篇|特别版|完整版|合集)"), "")
         .ifBlank { compact }
     // Some feeds append a bare season number ("母凭子贵后被皇家宠上天3"); a digit
     // preceded by a digit (years such as 1983) stays part of the title.
@@ -317,9 +318,11 @@ class RecommendationFeed(
     }
 
     companion object {
-        // The TV feed only needs a few entries to start playing. Keeping the first
-        // batch small avoids spending the whole tab-switch window aggregating 14 rows.
-        private const val PAGE_TARGET = 4
+        // The TV feed only needs a couple of entries to start playing. With the
+        // landscape-AI filter one 6-row server round usually yields 2-4 eligible
+        // items, so a target of 4 meant 3-4 serial rounds (11s on S621) before
+        // the first frame; 2 plays after one round and the next page fills in.
+        private const val PAGE_TARGET = 2
         private const val MAX_ROUNDS = 4
         private const val FEED_UA =
             "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
@@ -423,18 +426,30 @@ class RecommendationFeed(
                         coverUrl(row.str("series_cover").ifBlank { row.str("cover") }),
                         row.str("series_intro").ifBlank { row.str("video_desc") },
                         if (count > 0) "共 $count 集" else "",
+                        landscape = vertical(row)?.let { !it },
                     )
                 }
             }.distinctBy { it.second.id }
             if (entries.isEmpty()) throw IOException("推荐未返回可播放的剧集，请刷新重试")
             return RecommendationPage(
-                items = entries.filterNot { (row, _) -> vertical(row) == true }.map { it.second },
+                // TV feed = landscape AI dramas only: ai_usage_type==1 is the
+                // server's own flag (real dramas answer 0, novels answer null);
+                // vertical==true is dropped and unknown orientation is dropped
+                // too, because a portrait row without the flag must not leak in.
+                items = entries.filter { (row, series) -> aiDrama(row) && series.landscape == true }.map { it.second },
                 session = session,
                 seenIds = entries.map { it.second.id },
                 seenFamilies = entries.map { recommendationFamilyKey(it.second.title) }
                     .filter { it.isNotBlank() }
                     .distinct(),
             )
+        }
+
+        /** `ai_usage_type==1` marks an AI drama; 0 is a live-action drama. */
+        private fun aiDrama(row: JSONObject): Boolean = when (val value = row.opt("ai_usage_type")) {
+            is Number -> value.toInt() == 1
+            is String -> value.trim() == "1"
+            else -> false
         }
 
         /**
