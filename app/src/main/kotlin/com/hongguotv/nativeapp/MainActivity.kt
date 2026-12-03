@@ -1154,8 +1154,10 @@ class MainActivity: Activity() {
                         seriesId=data.series.id)
                         ?: throw java.io.IOException("推荐预加载没有可用清晰度")
                 }
-                // openStream() already prepared the header and first 256KB. Warming
-                // another 768KB competes with the video that is currently playing.
+                // Same as prefetchAhead(): warm to 2MB so the next feed item starts
+                // from memory. The current stream's buffering guard above is what
+                // protects the playing video, not a tiny prefix.
+                runCatching { opened?.video?.warmForPlayback() }
                 val ready=opened
                 opened=null
                 succeeded=true
@@ -3006,7 +3008,7 @@ class MainActivity: Activity() {
                         firstFrame=false
                         playbackSpinner?.visibility=View.GONE
                         revealPlaybackVideo()
-                        android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
+                        android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=${prefetched!=null} warmed=${prefetched?.warmed==true} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
                         if(!panel) hidePlaybackOverlay()
                     }
                 }
@@ -3026,8 +3028,11 @@ class MainActivity: Activity() {
             }
             playerListener=listener; p.addListener(listener)
             val source=playbackSource(remote,requestedId)
-            p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0)); p.prepare()
+            // Set playWhenReady BEFORE prepare(): when the source is a prepared
+            // episode the first frame can land within the same main-loop pass, and
+            // the old order (prepare then set playWhenReady) cost one extra frame.
             p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && playerSidebar==null
+            p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0)); p.prepare()
             // The new source owns the surface now. Only then detach the previous
             // stream; until this point its decoded frame stayed visible on screen.
             previousVideo?.close()
@@ -3182,8 +3187,13 @@ class MainActivity: Activity() {
                             seriesId=data.series.id)
                             ?: throw java.io.IOException("预加载没有可用清晰度")
                     }
-                    // Header + first block are already cached by openStream(). Keep
-                    // speculative traffic small so playback reads stay ahead.
+                    // openStream() only caches the MP4 header + 256KB, which is not
+                    // enough for the decoder to reach its first frame: every 256KB
+                    // block beyond that is one more CDN round trip on the switch
+                    // path. Warm to 2MB in the background instead so a prepared
+                    // episode starts from memory. A warm failure is not fatal: the
+                    // header is still prepared and the stream remains playable.
+                    runCatching { opened?.video?.warmForPlayback() }
                     val ready=opened
                     opened=null
                     val scheduled=main.post {

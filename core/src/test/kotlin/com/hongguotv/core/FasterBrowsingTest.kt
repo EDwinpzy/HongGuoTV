@@ -106,4 +106,58 @@ class FasterBrowsingTest {
             remote.close()
         } finally { server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
     }
+
+    @Test fun warmForPlaybackFetchesInBoundedChunksAndServesFromCache() {
+        fun box(type: String,body: ByteArray)=be32(body.size+8)+type.toByteArray()+body
+        val head=box("ftyp","isom0000".toByteArray())+box("moov",byteArrayOf())
+        val data=head+ByteArray(3*1024*1024-head.size) { (it%251).toByte() }
+        val ranges=java.util.Collections.synchronizedList(mutableListOf<String>())
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/video") { exchange ->
+            val range=exchange.requestHeaders.getFirst("Range"); ranges+=range
+            val (start,requested)=range.removePrefix("bytes=").split('-').map(String::toInt)
+            val end=minOf(data.lastIndex,requested); val bytes=data.copyOfRange(start,end+1)
+            exchange.responseHeaders.add("Content-Range","bytes $start-$end/${data.size}")
+            exchange.sendResponseHeaders(206,bytes.size.toLong()); exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            val remote=RemoteVideo(client,StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"720P"))
+            assertFalse(remote.warmed)
+            remote.warmForPlayback()
+            assertTrue(remote.warmed)
+            // prepare() reads the first 256KB; the warm-up then fills up to 2MB in <=1MB reads.
+            assertEquals(listOf("bytes=0-262143","bytes=262144-1310719","bytes=1310720-2097151"),ranges.toList())
+            // read() caps a single call at 1MB; both halves must come from the cache.
+            assertArrayEquals(data.copyOfRange(0,1024*1024),remote.read(0,1024*1024))
+            assertArrayEquals(data.copyOfRange(1024*1024,2*1024*1024),remote.read(1024*1024,1024*1024))
+            assertEquals(3,ranges.size)
+            assertArrayEquals(data.copyOfRange(2*1024*1024,2*1024*1024+100),remote.read(2*1024*1024,100))
+            assertEquals(4,ranges.size)
+            assertEquals("bytes=2097152-2097251",ranges.last())
+            remote.close(); assertThrows(java.io.IOException::class.java) { remote.read(0,1) }
+        } finally { server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
+    }
+
+    @Test fun warmDoesNotMarkTheStreamWarmedForPlayback() {
+        fun box(type: String,body: ByteArray)=be32(body.size+8)+type.toByteArray()+body
+        val head=box("ftyp","isom0000".toByteArray())+box("moov",byteArrayOf())
+        val data=head+ByteArray(2*1024*1024-head.size) { (it%241).toByte() }
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/video") { exchange ->
+            val (start,requested)=exchange.requestHeaders.getFirst("Range").removePrefix("bytes=").split('-').map(String::toInt)
+            val end=minOf(data.lastIndex,requested); val bytes=data.copyOfRange(start,end+1)
+            exchange.responseHeaders.add("Content-Range","bytes $start-$end/${data.size}")
+            exchange.sendResponseHeaders(206,bytes.size.toLong()); exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            val remote=RemoteVideo(client,StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"720P")).warm()
+            assertFalse("warm() must not claim playback readiness",remote.warmed)
+            remote.warmForPlayback()
+            assertTrue(remote.warmed)
+        } finally { server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
+    }
 }

@@ -23,6 +23,8 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
     var total: Long=0; private set
     private lateinit var prepared: MediaCrypto.Prepared
     @Volatile private var prefix=byteArrayOf()
+    /** True only after [warmForPlayback] finished; the plain [warm] does not set it. */
+    @Volatile var warmed: Boolean=false; private set
     private class RetryableRangeException(message: String,cause: Throwable?=null): IOException(message,cause)
     private fun rangeOnce(start: Long,end: Long,deadline: Long): Range {
         if(closed) throw InterruptedIOException("播放请求已取消")
@@ -176,6 +178,22 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
         if(prefix.size<size) prefix=prefix+range(prefix.size.toLong(),size-1L).bytes
         return this
     }
+    /**
+     * Extend the cached prefix to [maxBytes] so a prepared episode can start decoding
+     * without further Range round trips. Each fetch is bounded to the single-read
+     * limit; a failure leaves whatever was already cached in place and [warmed] false.
+     */
+    @Synchronized fun warmForPlayback(maxBytes: Long=DEFAULT_WARM_BYTES): RemoteVideo {
+        require(maxBytes>0) { "maxBytes must be positive" }
+        prepare()
+        val size=minOf(total,maxBytes)
+        while(prefix.size<size) {
+            val end=minOf(size,prefix.size+1024*1024L)
+            prefix=prefix+range(prefix.size.toLong(),end-1L).bytes
+        }
+        warmed=true
+        return this
+    }
     fun read(start: Long,length: Int): ByteArray {
         require(length in 1..1024*1024 && start>=0)
         if(closed) throw IOException("播放请求已取消")
@@ -197,5 +215,6 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
         const val MEDIA_BUDGET_MS=12_000L
         const val REQUEST_TIMEOUT_MS=6_000L
         const val MAX_REQUESTS=32
+        const val DEFAULT_WARM_BYTES=2L*1024*1024
     }
 }

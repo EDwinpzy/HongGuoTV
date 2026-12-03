@@ -29,6 +29,8 @@ internal class OpenedStream(
     val track: VideoTracks.Track?,
 ) : Closeable {
     override fun close() = video.close()
+    /** True once the background prefetch warmed the first megabytes for a fast start. */
+    val warmed: Boolean get() = video.warmed
 }
 
 /**
