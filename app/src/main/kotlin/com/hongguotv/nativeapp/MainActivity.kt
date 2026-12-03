@@ -2546,7 +2546,8 @@ class MainActivity: Activity() {
         val info=column(); hero.addView(info,lp(0,-2).apply { weight=1f })
         info.addView(text(data.series.title,28f).apply { typeface=TvStyle.titleTypeface(); letterSpacing=(-.02f); maxLines=2; ellipsize=TextUtils.TruncateAt.END })
         val metaLine=row().apply { setPadding(0,dp(6),0,dp(6)) }
-        metaLine.addView(text("全 ${data.episodes.size} 集",11.5f,TvStyle.accent).apply {
+        val previewOnly=data.episodes.all { it.startsWith("v1_") }
+        metaLine.addView(text(if(previewOnly) "可播放 ${data.episodes.size} 集" else "全 ${data.episodes.size} 集",11.5f,TvStyle.accent).apply {
             setPadding(dp(10),dp(4),dp(10),dp(4)); background=TvStyle.shape(this@MainActivity,TvStyle.accent,Color.TRANSPARENT,10)
             this.background.alpha=36
         })
@@ -2587,6 +2588,7 @@ class MainActivity: Activity() {
         }
         content.addView(hero,lp(-1,-2).apply { bottomMargin=dp(10) })
         content.addView(text("选集",20f).apply { typeface=TvStyle.titleTypeface(); setPadding(dp(2),0,0,dp(5)) })
+        if(previewOnly) content.addView(text("完整目录正在后台重试，当前可直接播放前 ${data.episodes.size} 集",12f,muted).apply { setPadding(dp(2),0,0,dp(6)) })
         val sections=data.episodes.indices.toList().chunked(20)
         episodeSection=episodeSection.coerceIn(0,sections.lastIndex)
         val sectionRow=row()

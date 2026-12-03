@@ -1201,3 +1201,40 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | S621 Release 自动重试 | PASS | 《我是修仙界大救星》进剧 12 秒内自动重试至第 3 次（`artifacts/hg11.png`），上游仍挂 |
 
 **限制**：详情缓存首次需要一次成功加载才能建立——今天全新安装或从未打开过的剧，在上游恢复前仍会停在自动重试页（但会一直重试直到成功）。
+
+## 2026-12-03 完整分集目录 + v1_ 可播兜底（v1.1.34）
+
+用户反馈 v1.1.33 后“还是不行”。复核确认 App 详情 POST 仍是 **HTTP 200 + 0 字节**，而网站 `/detail` 只给 5 个 `v1_` 预览令牌；上一版没有可用的完整分集来源，所以照旧停在“分集数据异常”。
+
+### 根因与修复
+
+| 通道 | 探针结果 | 处理 |
+| --- | --- | --- |
+| `POST /novel/player/multi_video_detail/preload/v1` | 全身份 200 空体 | 不再作为主路径；详情改为网站优先，App 详情仅兜底 |
+| 网站 `/detail?series_id=` | `vid_list` 仅 5 个 `v1_` token | 元数据仍用；分集改取完整目录 |
+| `GET /reading/bookapi/directory/all_items/v/` | **OK**，四部样本 78/60/126/71 集，全数字且顺序一致 | 新增 `EpisodeDirectory` + `ContentRepository.directoryEpisodes`，两域名回退 |
+| `POST /api/video/protected/fallback-play-info` | 数字 id → HTTP 400；`v1_` → 200 + 完整 MP4 | `WebFallbackStreamSource` 放宽接受 `v1_`，目录失败时仍可播前 5 集 |
+| `GET video_tab/multi_video_model/v1/` | OK，1080P/720P/540P/480P/360P（HEVC） | 数字分集继续走现有播放链，S621 实测可解码 |
+
+配套：详情不再调用 `playbackRotate`（打开详情不再注册新播放身份，避免把设备注册抖动带进播放风控）；`DetailSnapshot` 接受 `v1_` 令牌；网站目录不足时 UI 显示“可播放 N 集”和“完整目录正在后台重试”，后台刷新成功后自动替换为全量数字分集。
+
+### 发布门禁
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 非探针全量 | PASS | 44 个测试类 275 项，0 失败 0 错误；新增 `EpisodeDirectoryTest` 5 项，`DetailSnapshotTest` 3 项 |
+| app 单测 + lintVitalRelease + assembleRelease + bundleRelease | PASS | `clean ... --no-build-cache` → BUILD SUCCESSFUL；app 32 项 0 失败 |
+| 签名 | PASS | 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5` |
+| 产物 | PASS | `app-release.apk` 3,010,037 B SHA-256 `53A0089FFB26193BC5D51EAD02177C0643CF03549BA64619C509A70A4CD26724`；`app-release.aab` 4,448,071 B SHA-256 `0E62EDAAFFAC172D69873EA5695A123F1C784F830061F048B16C289A02BDB497` |
+
+### S621 实机（Release 1.1.34 / 10134，ADB 注入按键）
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| 覆盖安装 | PASS | v1.1.33 → v1.1.34 `install -r` Success，`firstInstallTime 2026-11-22 15:03:54` 不变 |
+| 详情加载 | PASS | 《我是修仙界大救星》详情显示“全 60 集”，选集 1–40 正常展开（`artifacts/` 本轮截图） |
+| 播放出画 | PASS | 第 27 集进入播放器后正常出画，含字幕与弹幕；1080P HEVC 解码正常 |
+| 切集 | PASS | `KEYCODE_MEDIA_NEXT` 后约 1 秒截图已是下一集新画面，无黑屏、无错误面板 |
+| JVM 全链路探针 | PASS | `ContentRepository.detail()` 四部剧分别 1256/574/988/853ms，返回 78/60/126/71 个全数字分集；`playbackTiers` 第 1 集 5 档，`v1_` 令牌返回 360P H264 网页兜底 |
+
+**限制**：数字 id 的网页兜底明确返回 HTTP 400，因此完整数字分集仍依赖 `video_tab` GET；若该通道再次被上游关闭，客户端只能保证网站公开的 5 个 `v1_` 令牌可播，并会在后台继续重试完整目录。

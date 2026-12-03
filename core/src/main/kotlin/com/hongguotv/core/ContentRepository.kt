@@ -716,40 +716,43 @@ class ContentRepository(
 
     fun detail(id: String, type: ContentType = ContentType.SHORT): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
-        // 2026-11-27: the website /detail page stopped exposing numeric vids
-        // (only 5 "v1_" tokens for the first episodes), so the App API is the
-        // primary detail source (upstream v1.2.33 SeriesDetails →
-        // /novel/player/multi_video_detail/preload/v1). The website stays as
-        // the fallback for the few episodes it still serves.
-        // The empty-body shield is keyed to the device identity (same as the
-        // stream path, 2026-11-01 incident): one fresh anonymous registration
-        // recovers at once. Only this signal is recoverable - every other App
-        // API failure still falls through to the website as before.
+        // The website page + App directory is the primary source: it does not
+        // touch the playback identity and returns the complete ordered
+        // directory. The App detail POST has answered 200 + empty for every
+        // identity since 2026-12-03; keep it only as a fallback for the day it
+        // recovers, and never rotate the shared playback identity here (the
+        // registration churn was itself a risk-control signal for playback).
+        var webFailure: Exception? = null
+        try {
+            return webDetail(id, type)
+        } catch (problem: Exception) {
+            if (Thread.currentThread().isInterrupted) throw problem
+            webFailure = problem
+        }
         try {
             return appDetail(id, type)
-        } catch (error: DetailIdentityShieldedException) {
-            // Only the empty-body shield is recoverable: rotate once and
-            // retry. Any other outcome (transport, HTTP, parse) falls through
-            // to the website exactly as before.
-            if (playbackSession.playbackRotate(http)) {
-                try {
-                    return appDetail(id, type)
-                } catch (_: Exception) {
-                    // fall through to the website
-                }
-            }
-        } catch (_: Exception) {
-            // Every other App API failure falls through to the website as before.
+        } catch (problem: Exception) {
+            if (Thread.currentThread().isInterrupted) throw problem
+            throw IOException("剧集详情暂不可用", webFailure ?: problem)
         }
+    }
+
+    private fun webDetail(id: String, type: ContentType): Detail {
         val data = extractRouter(webText("$site/detail?series_id=$id"))
         val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
         val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
             .firstOrNull { it.length() > 0 && it.optJSONObject("seriesDetail") != null })
             ?: throw IOException("剧集详情暂不可用")
         val o = page.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
-        val raw = o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
-        val episodes = (0 until raw.length()).map { raw.getString(it) }
-        if (episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } || episodes.distinct().size != episodes.size) throw IOException("分集数据异常")
+        // The website now exposes only the first few episodes (and only as
+        // opaque v1_ tokens). Fetch the complete ordered directory from the App
+        // API; if that also fails, keep the playable website tokens so the page
+        // still opens instead of ending on a dead error panel.
+        val expectedCount = EpisodeDirectory.expectedCount(o)
+        val episodes = EpisodeDirectory.fromWeb(o)
+            ?: runCatching { directoryEpisodes(id, expectedCount) }.getOrNull()
+            ?: EpisodeDirectory.playableFromWeb(o)
+            ?: throw IOException("分集暂不可用")
         val count = o.optInt("episode_cnt", episodes.size)
         val tags = o.optJSONArray("tags") ?: JSONArray()
         val series = Series(
@@ -825,6 +828,9 @@ class ContentRepository(
         if (episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } ||
             episodes.distinct().size != episodes.size) throw IOException("分集数据异常")
         val count = vd.optInt("episode_cnt", episodes.size)
+        val complete = if (episodes.size < count) {
+            runCatching { directoryEpisodes(id, count) }.getOrNull() ?: episodes
+        } else episodes
         val tagInfo = vd.optJSONObject("video_tag_info")
         val tags = listOfNotNull(tagInfo?.str("text")).filter { it.isNotBlank() }
         val series = Series(
@@ -835,7 +841,57 @@ class ContentRepository(
             vd.str("episode_right_text").ifEmpty { if (count > 0) "全 $count 集" else "" },
             tags.take(5).joinToString(" · "),
         )
-        return Detail(series, episodes, type)
+        return Detail(series, complete, type)
+    }
+
+    /**
+     * Full ordered episode directory. The website's `/detail` page now carries
+     * only a few preview tokens, so this signed browsing GET is the only source
+     * of every episode ID. Both hosts answer with the same `item_data_list`.
+     */
+    private fun directoryEpisodes(id: String, expectedCount: Int): List<String> {
+        val transport = http.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+        var failure: IOException? = null
+        for (host in listOf(
+            "api5-normal-sinfonlinea.fqnovel.com",
+            "api5-normal-sinfonlineb.fqnovel.com",
+        )) {
+            val signed = Signer.shared { clock() }.sign(
+                "https://$host/reading/bookapi/directory/all_items/v/",
+                VendorConstants.device + mapOf("book_id" to id, "need_version" to "true"),
+            )
+            try {
+                val body = signedText(signed, transport)
+                if (body.isBlank()) {
+                    failure = IOException("完整分集接口暂无响应")
+                    continue
+                }
+                return EpisodeDirectory.parse(body, expectedCount)
+            } catch (problem: IOException) {
+                if (Thread.currentThread().isInterrupted) throw problem
+                failure = problem
+            }
+        }
+        throw IOException("完整分集暂不可用，请稍后重试", failure)
+    }
+
+    private fun signedText(signed: Signer.Request, client: OkHttpClient): String {
+        val builder = Request.Builder().url(signed.url)
+        for ((key, value) in signed.headers) builder.header(key, value)
+        signed.body?.let { builder.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
+        return RequestScope.execute(client.newCall(builder.build())) { response ->
+            if (!response.isSuccessful) throw IOException("完整分集请求失败（HTTP ${response.code}）")
+            val body = response.body ?: throw IOException("完整分集响应为空")
+            if (body.contentLength() > DIRECTORY_MAX_BYTES) throw IOException("完整分集响应过大")
+            val source = body.source()
+            source.request(DIRECTORY_MAX_BYTES + 1)
+            if (source.buffer.size > DIRECTORY_MAX_BYTES) throw IOException("完整分集响应过大")
+            source.readUtf8()
+        }
     }
 
     private fun currentQuery(profile: PlaybackDeviceSession.Profile): LinkedHashMap<String, String> =
@@ -883,8 +939,11 @@ class ContentRepository(
         speculative: Boolean = false,
         seriesId: String = "",
     ): StreamInfo {
-        require(id.matches(Regex("[0-9]{1,30}")))
-        require(metadataAhead.size <= 2 && metadataAhead.all { it.matches(Regex("[0-9]{1,30}")) })
+        require(EpisodeDirectory.isEpisodeId(id))
+        require(metadataAhead.size <= 2 && metadataAhead.all(EpisodeDirectory::isEpisodeId))
+        if (!EpisodeDirectory.isNumeric(id)) {
+            return webFallback.stream(id, maxQuality, type, emptyList(), speculative, seriesId)
+        }
         // Channels live in StreamSource implementations; when an endpoint changes,
         // fix the affected channel (or add a new one to StreamSource.default) - this
         // method and the app never change.
@@ -909,8 +968,13 @@ class ContentRepository(
         speculative: Boolean = false,
         seriesId: String = "",
     ): List<StreamInfo> {
-        require(id.matches(Regex("[0-9]{1,30}")))
-        require(metadataAhead.size <= 2 && metadataAhead.all { it.matches(Regex("[0-9]{1,30}")) })
+        require(EpisodeDirectory.isEpisodeId(id))
+        require(metadataAhead.size <= 2 && metadataAhead.all(EpisodeDirectory::isEpisodeId))
+        if (!EpisodeDirectory.isNumeric(id)) {
+            return PlaybackRequestBudget.run(if (speculative) 6_000 else 10_000) {
+                listOf(webFallback.stream(id, maxQuality, type, emptyList(), speculative, seriesId))
+            }
+        }
         return PlaybackRequestBudget.run(if (speculative) 6_000 else 10_000) {
             val tiers = streams.ladder(id, maxQuality, type, metadataAhead, speculative, seriesId)
             logger.info("ladder $id: " + tiers.joinToString {
@@ -949,6 +1013,7 @@ class ContentRepository(
         )
         private const val DETAIL_ENDPOINT =
             "https://reading.snssdk.com/novel/player/multi_video_detail/preload/v1"
+        private const val DIRECTORY_MAX_BYTES = 4L * 1024 * 1024
 
         fun extractRouter(html: String): JSONObject {
             val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw IOException("页面没有内容数据")

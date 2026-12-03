@@ -35,9 +35,14 @@ class DetailSnapshotTest {
         val emptyEpisodes = JSONObject(DetailSnapshot.encode(detail)).put("episodes", org.json.JSONArray()).toString()
         assertNull(DetailSnapshot.decode(emptyEpisodes))
 
-        val nonNumericVid = JSONObject(DetailSnapshot.encode(detail))
+        val webToken = JSONObject(DetailSnapshot.encode(detail))
             .put("episodes", org.json.JSONArray(listOf("v1_8NOVW1PQ_5fuTTSRPRL7NfPMt3w"))).toString()
-        assertNull(DetailSnapshot.decode(nonNumericVid))
+        assertEquals("v1_8NOVW1PQ_5fuTTSRPRL7NfPMt3w",
+            DetailSnapshot.decode(webToken)!!.episodes.single())
+
+        val invalidVid = JSONObject(DetailSnapshot.encode(detail))
+            .put("episodes", org.json.JSONArray(listOf("episode-1"))).toString()
+        assertNull(DetailSnapshot.decode(invalidVid))
 
         val missingSeries = JSONObject(DetailSnapshot.encode(detail)).apply { remove("series") }.toString()
         assertNull(DetailSnapshot.decode(missingSeries))

@@ -466,22 +466,26 @@ class ContentRepositoryTest {
         assertThrows(IOException::class.java) { repo.detail("123") }
     }
 
-    @Test fun detailRotatesIdentityOnceWhenAppApiAnswersEmptyBody() {
-        // 2026-12-03: the App API detail endpoint answers 200 + empty body for a
-        // shielded identity. A fresh registration must recover the same call.
-        var detailCalls=0
+    @Test fun detailUsesWebsiteDirectoryWithoutRotatingThePlaybackIdentity() {
+        // 2026-12-03: the App detail POST answers 200 + empty body for every
+        // identity. The website page still carries the preview tokens; the
+        // directory endpoint supplies the complete numeric list. Detail must not
+        // register a new playback device just to open a series.
+        val calls=mutableListOf<String>()
         val http=OkHttpClient.Builder().addInterceptor { chain ->
             val path=chain.request().url.encodedPath
             val body=when {
-                path=="/novel/player/multi_video_detail/preload/v1" -> {
-                    detailCalls++
-                    if(detailCalls==1) "" else JSONObject().put("code",0).put("data",JSONObject().put("123",JSONObject()
-                        .put("video_data",JSONObject().put("series_title","换身份后的剧集").put("series_cover","https://example.com/c.jpg")
-                            .put("episode_cnt",2).put("video_list",JSONArray().put(JSONObject().put("vid","111").put("vid_index",0)).put(JSONObject().put("vid","222").put("vid_index",1))))))
-                        .toString()
-                }
+                path=="/detail" -> """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"123","series_name":"测试剧集","episode_cnt":2,"vid_list":["v1_preview","v1_preview2"]}}}};</script>"""
+                path=="/reading/bookapi/directory/all_items/v/" -> JSONObject()
+                    .put("code",0)
+                    .put("data",JSONObject().put("item_data_list",JSONArray()
+                        .put(JSONObject().put("item_id","111"))
+                        .put(JSONObject().put("item_id","222"))))
+                    .toString()
+                path=="/novel/player/multi_video_detail/preload/v1" -> error("App detail must not be called")
                 else -> error("unexpected request $path")
             }
+            calls+=path
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .body(body.toResponseBody()).build()
         }.build()
@@ -491,10 +495,10 @@ class ContentRepositoryTest {
             DeviceRegister.Registered("190589259537849$registrations","190589259538258$registrations")
         })
         val result=repo.detail("123")
-        assertEquals("换身份后的剧集",result.series.title)
+        assertEquals("测试剧集",result.series.title)
         assertEquals(listOf("111","222"),result.episodes)
-        assertEquals(2,detailCalls)
-        assertEquals(2,registrations)
+        assertEquals(listOf("/detail","/reading/bookapi/directory/all_items/v/"),calls)
+        assertEquals(0,registrations)
     }
 
     @Test fun searchParsesWebsitePage() {
