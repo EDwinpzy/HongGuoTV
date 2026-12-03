@@ -1135,3 +1135,24 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 - 间隔 2 分钟、5 分钟、7 分钟三次重试均失败；实机切集首帧耗时数据待上游恢复后补测。
 
 **待办**：上游恢复后在 S621 补测（1）正常播放器 ↓ 切集首帧 `warmed=true elapsedMs`；（2）推荐流 ↓ 切片首帧；（3）对比 `main` 的 v1.1.31 同场景数据。
+
+### 上游根因确认（2026-12-03 20:46–21:00）
+
+- 复刻 `appDetail` 请求探针：签名、身份、Cookie 都被服务端接受，**HTTP 200 但 body 长度为 0**。
+- 用 `PlaybackDeviceSession.playbackRotate()` 换全新匿名身份后重发，**仍是 200 空体** → 不是按设备身份的屏蔽（`stream` 路径 11-01 那种换身份即恢复的情况在这里不成立），是 `multi_video_detail/preload/v1` 端点本身当前对所有身份返回空体。曾试过在 `detail()` 里加 rotate 重试，验证无效后已回滚，未入本次提交。
+- 网站回退 `/detail?series_id=` 当前返回 `_ROUTER_DATA`，`seriesDetail.vid_list` 只有 5 个 `v1_*` token（非数字），`episode_cnt=63`，与 11-27 注释描述一致——网站自 11-27 起不再是可用详情源。
+- 结论：**两个详情源同时不可用是上游状态，客户端无法修复**。11-27～12-02 期间 App API 正常，今天开始空体。
+
+## 2026-12-03 v1.1.32 发布门禁
+
+发布内容：切集预取预热 2MB（`RemoteVideo.warmForPlayback`）、`playWhenReady` 前置、首帧日志 `warmed=` 字段。版本 `1.1.32 / 10132`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 干净完整门禁 | PASS | `clean :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease --no-build-cache` → BUILD SUCCESSFUL；app 32 项 0 失败。`:core:test --no-build-cache`（排除 13 个联网探针）→ BUILD SUCCESSFUL，275 项 0 失败 9 跳过 |
+| 签名 | PASS | 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与 v1.1.31 一致 |
+| S621 覆盖安装 | PASS | v1.1.31 → v1.1.32，`install -r` Success，`firstInstallTime 2026-11-22 15:03:54` 不变 |
+| S621 启动与首页 | PASS | 冷启动进首页，“接着看”5 张封面与历史进度正常（截图 `artifacts/hg4.png`） |
+| S621 切集首帧耗时 | **NOT_RUN（上游阻塞）** | 详情接口空体，任何剧进不了播放（《掌中缰》同样“分集数据异常”），见上节 |
+
+产物：`app-release.apk` 3,007,038 B，SHA-256 `D115F09B77E7CEBA61EA8D13124431F46EF5B68CFA79ECEB275D2D1E7396E19F`；`app-release.aab` 4,438,266 B，SHA-256 `2B28EC10D6D19477DB0EA444E16C43BDEAD59936FBE8AC3EEDA17F127DAA1581`。
