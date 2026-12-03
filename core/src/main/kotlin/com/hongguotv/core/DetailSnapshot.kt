@@ -10,8 +10,6 @@ import org.json.JSONObject
  * detail lets the TV keep browsing and resuming instead of a dead error panel.
  */
 object DetailSnapshot {
-    private val numericVid = Regex("[0-9]{1,30}")
-
     fun encode(detail: Detail): String =
         JSONObject()
             .put("v", 1)
@@ -29,7 +27,8 @@ object DetailSnapshot {
             val series = Series.fromJson(root.getJSONObject("series"))
             val array = root.getJSONArray("episodes")
             val episodes = (0 until array.length()).map { array.getString(it) }
-            if (series.id.isBlank() || episodes.isEmpty() || episodes.any { !numericVid.matches(it) }) return null
+            if (series.id.isBlank() || episodes.isEmpty() ||
+                episodes.any { !EpisodeDirectory.isEpisodeId(it) }) return null
             Detail(series, episodes, ContentType.fromStored(root.optString("type")))
         } catch (_: Exception) {
             null

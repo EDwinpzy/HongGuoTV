@@ -32,7 +32,10 @@ internal class WebFallbackStreamSource(
         speculative: Boolean,
         seriesId: String,
     ): StreamInfo {
-        require(id.matches(Regex("[0-9]{1,30}")))
+        // The protected endpoint accepts the public `v1_` preview tokens as well
+        // as numeric episode IDs (numeric IDs currently answer HTTP 400, tokens
+        // return the complete plain MP4).
+        require(EpisodeDirectory.isEpisodeId(id))
         val payload = JSONObject().put("item_id", id).toString()
         val request = requestBuilder("/api/video/protected/fallback-play-info")
             .post(payload.toRequestBody(JSON))
