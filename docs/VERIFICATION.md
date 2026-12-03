@@ -1156,3 +1156,48 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | S621 切集首帧耗时 | **NOT_RUN（上游阻塞）** | 详情接口空体，任何剧进不了播放（《掌中缰》同样“分集数据异常”），见上节 |
 
 产物：`app-release.apk` 3,007,038 B，SHA-256 `D115F09B77E7CEBA61EA8D13124431F46EF5B68CFA79ECEB275D2D1E7396E19F`；`app-release.aab` 4,438,266 B，SHA-256 `2B28EC10D6D19477DB0EA444E16C43BDEAD59936FBE8AC3EEDA17F127DAA1581`。
+
+## 2026-12-03 详情接口容灾：磁盘缓存 + 自动重试 + 空体换身份（v1.1.33）
+
+用户反馈“视频又无法加载了，彻底解决，以后不要再出现，自动在后台重试”。
+
+### 根因（本轮逐通道探针，JVM 全新身份）
+
+| 通道 | 端点 | 今日结果 |
+| --- | --- | --- |
+| `mobile-v5` | `POST multi_video_model/preload/v1`（v5 Medusa 签名） | **200 空体** |
+| `multi-video-model` | `GET video_tab/multi_video_model/v1/` | **OK，298ms 返回 1080P** |
+| `app-api` | `POST video_model/v1`（无签名） | **200 空体** |
+| `web-fallback` / `public-mp4` | 网站 | HTTP 400 / 404 |
+| `detail` | `POST multi_video_detail/preload/v1`（v5 签名） | **200 空体**，换新身份后仍空体 |
+
+结论：**服务端今天对 v5 签名 POST 通道全部返回空体，对 `video_tab` GET 正常**。不是设备身份屏蔽（`playbackRotate` 换新身份无效），是协议/风控层变化，客户端无法在不重新逆向协议的前提下“修复”请求。网站详情回退自 11-27 起只剩 `v1_` token，不可用。
+
+### 根治方案（用户无感）
+
+1. **详情磁盘缓存**（`core/DetailSnapshot.kt` + `Library.cachedDetail/cacheDetail`）：每次成功加载详情即持久化，无 TTL。再进同一部剧时**直接用缓存进详情页**，后台静默刷新；上游挂了也能看、能续播、能切集（切集走 `video_tab` GET，今天正常）。
+2. **自动后台重试**（`MainActivity.loadDetailWithRetry`）：缓存未命中时不再显示死面板，改为“接口暂时没有响应 · N 秒后自动重试（第 n 次）· 立即重试”，退避 5s×5 → 15s×10 → 30s 持续，用户离开页面即取消。成功自动进入详情/续播。
+3. **空体换身份一次**（`ContentRepository.detail`）：`appDetail` 空体时 `playbackRotate` 后重试一次，再回退网站。对 11-01 那类按身份屏蔽有效；今天这种全局空体无害失败。
+
+### 实机验证（S621，Debug 包 + `run-as` 写缓存，上游仍挂）
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| 缓存未命中 → 自动重试 | PASS | 进《初见玫瑰》10 秒内已自动重试到第 5 次，界面显示“接口暂时没有响应 · 5 秒后自动重试（第 5 次）· 立即重试”（`artifacts/hg9.png`） |
+| 缓存命中 → 直接进详情 | PASS | `run-as` 写入 `native-detail-cache-v1.xml` 后冷启动按 OK，**直接进详情页**“全 3 集 / 选集 1-3 / 开始观看”，相关剧集正常加载（`artifacts/hg10.png`）；测试缓存已清除 |
+| 上游恢复后 | 待验证 | 缓存命中 + 后台刷新 + 自动重试成功的路径需上游恢复后补测 |
+
+设备输入为 ADB 注入按键，非物理遥控器。
+
+### v1.1.33 发布门禁
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测（排除 13 联网探针） | PASS | 52 类 279 项 0 失败 9 跳过；新增 `detailRotatesIdentityOnceWhenAppApiAnswersEmptyBody`、`DetailSnapshotTest` 3 项 |
+| app 单测 + lintVitalRelease + assembleRelease + bundleRelease | PASS | `clean ... --no-build-cache` BUILD SUCCESSFUL，app 32 项 0 失败 |
+| 签名 | PASS | `403bddbe…a3f13a5`，与已发布版一致 |
+| 产物 | PASS | `app-release.apk` 3,009,236 B SHA-256 `6F671398…969F11E`；`app-release.aab` 4,445,035 B SHA-256 `2AD9D0B0…02F7C4C` |
+| S621 覆盖安装 | PASS | v1.1.32 → v1.1.33，`firstInstallTime 2026-11-22 15:03:54` 不变 |
+| S621 Release 自动重试 | PASS | 《我是修仙界大救星》进剧 12 秒内自动重试至第 3 次（`artifacts/hg11.png`），上游仍挂 |
+
+**限制**：详情缓存首次需要一次成功加载才能建立——今天全新安装或从未打开过的剧，在上游恢复前仍会停在自动重试页（但会一直重试直到成功）。

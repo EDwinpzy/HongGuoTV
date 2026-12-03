@@ -121,6 +121,8 @@ class MainActivity: Activity() {
     private var restoreStoppedPage=false
     private var pendingDetail: Series?=null
     private var detailAutoplay=true
+    /** Auto-retry of a failed detail load; cancelled by invalidatePage(). */
+    private var detailRetryRunnable: Runnable?=null
     private var libraryLoadError: Throwable?=null
     private var workScope: RequestScope?=null
     private var workJob: java.util.concurrent.Future<*>?=null
@@ -652,6 +654,7 @@ class MainActivity: Activity() {
         (io as? java.util.concurrent.ThreadPoolExecutor)?.purge()
     }
     private fun invalidatePage() {
+        detailRetryRunnable?.let { main.removeCallbacks(it) }; detailRetryRunnable=null
         generation++; cancelWork(); artwork.cancelPage(); loadingMore=false
     }
     private fun releaseCatalogViews() {
@@ -2456,8 +2459,52 @@ class MainActivity: Activity() {
         }
         pendingDetail=series; detailAutoplay=autoplay
         invalidatePage(); releaseCatalogViews(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false; relatedSeasons=null
+        // A previously loaded detail is served at once even when the upstream
+        // detail endpoint is down; the network refresh below only updates it.
+        library.cachedDetail(series.id)?.let { cached ->
+            detail=cached
+            applyDetail(cached,resume)
+            refreshDetailInBackground(series)
+            return
+        }
+        loadDetailWithRetry(series,resume,autoplay,0)
+    }
+    private fun applyDetail(result: Detail,resume: Boolean) {
+        library.observeFavorite(result.series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
+        val progress=library.progress(result.series.id)
+        val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
+        episodeIndex=target.index
+        episodeSection=episodeIndex/20
+        if(resume) playEpisode(target.index,target.position,autoplay=detailAutoplay) else showDetail(false)
+        fetchRelatedSeries(result.series)
+    }
+    /** Network refresh of an already-displayed (cached) detail; never disturbs the UI on failure. */
+    private fun refreshDetailInBackground(series: Series) {
+        val ticket=generation
+        io.submit {
+            val fresh=runCatching { repository.detail(series.id,tabContentType()) }.getOrNull()
+            fresh?.let { library.cacheDetail(it) }
+            main.post {
+                if(fresh!=null && !isDestroyed && generation==ticket && screen=="detail" && detail?.series?.id==series.id) {
+                    detail=fresh
+                    if(!directPlayback) showDetail(false)
+                }
+            }
+        }
+    }
+    /**
+     * Upstream detail outages (2026-12-03: every identity answered 200 + empty body)
+     * used to land on a dead error panel. Keep the page alive instead: show the
+     * retry state, re-fetch on a short backoff, and keep going until the user
+     * leaves. The manual button retries at once.
+     */
+    private fun loadDetailWithRetry(series: Series,resume: Boolean,autoplay: Boolean,attempt: Int) {
         val body=base(series.title)
+        body.addView(text("正在获取剧集…",18f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
+        if(attempt>0) body.addView(text("接口暂时没有响应，正在自动重试（第 $attempt 次）…",13f,muted).apply { setPadding(0,0,0,dp(10)) },lp(-2,-2))
+        body.addView(TvLoadingUi.inline(this,""),lp(-2,-2))
         work({ repository.detail(series.id,tabContentType()) }, { result ->
+            library.cacheDetail(result)
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(series.id)
             val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
@@ -2465,7 +2512,28 @@ class MainActivity: Activity() {
             episodeSection=episodeIndex/20
             if(resume) playEpisode(target.index,target.position,autoplay=detailAutoplay) else showDetail(false)
             fetchRelatedSeries(result.series)
-        }, { problem -> error(body,problem) { openDetail(series,resume,detailAutoplay) } })
+        }, { problem ->
+            val delay=detailRetryDelayMs(attempt+1)
+            val retryNow=Runnable { if(screen=="detail" && pendingDetail?.id==series.id) loadDetailWithRetry(series,resume,autoplay,attempt+1) }
+            detailRetryRunnable?.let { main.removeCallbacks(it) }
+            detailRetryRunnable=retryNow
+            main.postDelayed(retryNow,delay)
+            val panel=base(series.title)
+            panel.addView(text("接口暂时没有响应",21f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
+            panel.addView(text("${delay/1000} 秒后自动重试（第 ${attempt+1} 次），也可以立即重试",13f,muted).apply { setPadding(0,0,0,dp(14)) },lp(-2,-2))
+            val actions=row()
+            addButton(actions,"立即重试") {
+                detailRetryRunnable?.let { main.removeCallbacks(it) }; detailRetryRunnable=null
+                loadDetailWithRetry(series,resume,autoplay,attempt+1)
+            }
+            panel.addView(actions,lp(-2,-2))
+            panel.addView(text(problem.message.orEmpty().replace(Regex("https?://\\S+"),"[地址]").take(160),12f,Color.argb(190,152,152,157)).apply { setPadding(0,dp(16),0,0) },lp(-2,-2))
+        })
+    }
+    private fun detailRetryDelayMs(attempt: Int): Long = when {
+        attempt<=5 -> 5_000L
+        attempt<=15 -> 15_000L
+        else -> 30_000L
     }
     private fun showDetail(focusEpisode: Boolean) {
         invalidatePage(); releaseCatalogViews(); screen="detail"; val data=detail ?: return showCatalog()

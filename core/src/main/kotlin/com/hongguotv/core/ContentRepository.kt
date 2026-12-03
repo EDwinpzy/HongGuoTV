@@ -73,12 +73,20 @@ internal fun playbackQualityValue(width: Int, height: Int, definition: Int = 0):
 class SearchSessionExpiredException: IOException("搜索结果已过期，请从第 1 页重新搜索")
 
 /**
+ * The App API answered 200 with an empty body: the per-device empty-response
+ * shield. Distinct from a transport/parse failure so [ContentRepository.detail]
+ * can rotate the anonymous identity once before falling back to the website.
+ */
+private class DetailIdentityShieldedException : IOException("剧集详情响应为空")
+
+/**
  * Content repository rebuilt on the working provider chain from HongguoTV-Phone-TV-NoAds:
  *  - catalog: App landpage API with the lightweight X-Khronos/X-Gorgon signature
  *    (transport in AppApiTransport)
- *  - detail:  website /detail page (App video_detail currently returns an empty body)
+ *  - detail:  App API multi_video_detail (primary) with the website /detail page
+ *    as fallback; the last successful detail is also kept on disk by the app
  *  - stream:  channel scheduler over StreamSource implementations
- *    (App API unsigned video_model first, website public MP4 fallback)
+ *    (mobile v5 preload, video_tab GET, App API, website fallbacks)
  *  - search / ranking / suggestions: website pages and JSON endpoints
  * The old drpys multi_video_model chain (x-argus/x-ladon/x-helios/x-medusa) is retired.
  */
@@ -713,7 +721,26 @@ class ContentRepository(
         // primary detail source (upstream v1.2.33 SeriesDetails →
         // /novel/player/multi_video_detail/preload/v1). The website stays as
         // the fallback for the few episodes it still serves.
-        runCatching { appDetail(id, type) }.getOrNull()?.let { return it }
+        // The empty-body shield is keyed to the device identity (same as the
+        // stream path, 2026-11-01 incident): one fresh anonymous registration
+        // recovers at once. Only this signal is recoverable - every other App
+        // API failure still falls through to the website as before.
+        try {
+            return appDetail(id, type)
+        } catch (error: DetailIdentityShieldedException) {
+            // Only the empty-body shield is recoverable: rotate once and
+            // retry. Any other outcome (transport, HTTP, parse) falls through
+            // to the website exactly as before.
+            if (playbackSession.playbackRotate(http)) {
+                try {
+                    return appDetail(id, type)
+                } catch (_: Exception) {
+                    // fall through to the website
+                }
+            }
+        } catch (_: Exception) {
+            // Every other App API failure falls through to the website as before.
+        }
         val data = extractRouter(webText("$site/detail?series_id=$id"))
         val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
         val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
@@ -780,8 +807,8 @@ class ContentRepository(
         val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
         val root = RequestScope.execute(transport.newCall(request)) { response ->
             if (!response.isSuccessful) throw IOException("剧集详情请求失败（HTTP ${response.code}）")
-            val text = response.body?.string() ?: throw IOException("剧集详情响应为空")
-            if (text.isBlank()) throw IOException("剧集详情暂不可用")
+            val text = response.body?.string()
+            if (text.isNullOrBlank()) throw DetailIdentityShieldedException()
             JSONObject(text)
         }
         if (root.optInt("code", root.optInt("Code", -1)) != 0) throw IOException("剧集详情暂不可用")

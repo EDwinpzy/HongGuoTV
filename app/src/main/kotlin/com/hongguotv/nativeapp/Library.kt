@@ -33,6 +33,9 @@ class Library(context: Context) {
         failed = { Log.w("HongguoTV", "Local library commit failed; pending changes retained for retry") })
     private val homeWrites = LatestWriteQueue<String, () -> Any?>("hongguotv-home-write", write = { batch -> commit(homePrefs, batch) },
         failed = { Log.w("HongguoTV", "Home cache commit failed") })
+    private val detailPrefs by lazy { app.getSharedPreferences("native-detail-cache-v1", Context.MODE_PRIVATE) }
+    private val detailWrites = LatestWriteQueue<String, () -> Any?>("hongguotv-detail-write", write = { batch -> commit(detailPrefs, batch) },
+        failed = { Log.w("HongguoTV", "Detail cache commit failed") })
     private var index: LibraryIndex? = null
     private val homes = mutableMapOf<ContentType, CatalogPage>()
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
@@ -262,7 +265,13 @@ class Library(context: Context) {
         flush()
     }
     /** Requests prompt background commit, without lifecycle-thread disk waits. */
-    fun flush() { writes.flush(); homeWrites.flush() }
+    fun flush() { writes.flush(); homeWrites.flush(); detailWrites.flush() }
+    /** Last successfully fetched detail of one series, kept across upstream outages. */
+    fun cachedDetail(id: String): Detail? = DetailSnapshot.decode(detailPrefs.getString("detail-$id", null))
+    fun cacheDetail(detail: Detail) {
+        if (closed) return
+        detailWrites.submit(mapOf("detail-${detail.series.id}" to { DetailSnapshot.encode(detail) }))
+    }
     /** Drain pending commits after Activity destruction; abrupt process death is still a boundary. */
     fun close() {
         if (closed) return
@@ -270,8 +279,8 @@ class Library(context: Context) {
         readyCallbacks.clear(); errorCallbacks.clear()
         loader.shutdown()
         synchronized(retiredWrites) {
-            writes.close(); homeWrites.close()
-            retiredWrites += writes; retiredWrites += homeWrites
+            writes.close(); homeWrites.close(); detailWrites.close()
+            retiredWrites += writes; retiredWrites += homeWrites; retiredWrites += detailWrites
         }
     }
     private fun commit(target: SharedPreferences, values: Map<String, () -> Any?>): Boolean {

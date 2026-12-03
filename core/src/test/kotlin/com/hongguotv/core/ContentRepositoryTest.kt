@@ -466,6 +466,37 @@ class ContentRepositoryTest {
         assertThrows(IOException::class.java) { repo.detail("123") }
     }
 
+    @Test fun detailRotatesIdentityOnceWhenAppApiAnswersEmptyBody() {
+        // 2026-12-03: the App API detail endpoint answers 200 + empty body for a
+        // shielded identity. A fresh registration must recover the same call.
+        var detailCalls=0
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            val path=chain.request().url.encodedPath
+            val body=when {
+                path=="/novel/player/multi_video_detail/preload/v1" -> {
+                    detailCalls++
+                    if(detailCalls==1) "" else JSONObject().put("code",0).put("data",JSONObject().put("123",JSONObject()
+                        .put("video_data",JSONObject().put("series_title","换身份后的剧集").put("series_cover","https://example.com/c.jpg")
+                            .put("episode_cnt",2).put("video_list",JSONArray().put(JSONObject().put("vid","111").put("vid_index",0)).put(JSONObject().put("vid","222").put("vid_index",1))))))
+                        .toString()
+                }
+                else -> error("unexpected request $path")
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody()).build()
+        }.build()
+        var registrations=0
+        val repo=ContentRepository(http,playbackSession=PlaybackDeviceSession {
+            registrations++
+            DeviceRegister.Registered("190589259537849$registrations","190589259538258$registrations")
+        })
+        val result=repo.detail("123")
+        assertEquals("换身份后的剧集",result.series.title)
+        assertEquals(listOf("111","222"),result.episodes)
+        assertEquals(2,detailCalls)
+        assertEquals(2,registrations)
+    }
+
     @Test fun searchParsesWebsitePage() {
         // The website search page went client-rendered (2026-10): search() now reads
         // the XHR endpoint /api/search/result?query=...&page=...
@@ -691,6 +722,7 @@ class ContentRepositoryTest {
                     "/novel/player/multi_video_model/v1",
                     "/novel/player/multi_video_model/player/v1",
                     "/novel/player/multi_video_model/preload/v1",
+                    "/novel/player/multi_video_detail/preload/v1",
                 )) {
                 return@addInterceptor Response.Builder().request(chain.request())
                     .protocol(Protocol.HTTP_1_1).code(400).message("Bad Request")
