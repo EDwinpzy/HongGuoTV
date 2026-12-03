@@ -1102,3 +1102,57 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 说明：侧栏打开时焦点默认落在**当前播放集**（`firstFocus` 取当前集），到季行需要 ↑ 经过网格上一行和页码行，共 3 次；这是原有设计（打开即定位到续播集），不是本次改动引入。
 
 遗留：第二期侧栏只显示 2 季（第一期 + 本剧），第一期侧栏显示 4 季——差异来自官方相关接口对不同 series_id 的关联范围，客户端不做推断补全。
+
+## 2026-12-03 切集预取预热 2MB（首帧加速）
+
+用户要求“优化视频加载速度，切集无感无缝”。只读审计后的根因：`openStream()` 预取只缓存 MP4 header + 256KB，`RemoteVideo.warm()` 虽存在但 MainActivity 从未调用；解码器起播时每 256KB 就是一次 CDN Range 往返（`VideoDataSource` 块大小），预取命中的切集首帧 200–400ms 主要是花在这些往返上。未命中的冷切集 2–4s 则是 ladder 解析 + header 探测的固有耗时，不在本轮范围。
+
+**本轮改动（4 文件）：**
+
+- `core/RemoteVideo.kt`：新增 `warmForPlayback(maxBytes=2MB)`，按 ≤1MB 分块把 prefix 扩到 2MB；新增 `warmed` 标志（只有 `warmForPlayback()` 成功才置 true，`warm()` 不动它）。失败保留已缓存部分，`warmed` 保持 false，流仍可播。
+- `app/MainActivity.kt`：`prefetchAhead()` 与 `prefetchRecommendationFeedStream()` 在 `openStream()` 后调用 `warmForPlayback()`（`runCatching` 包裹，预热失败不算预取失败）；`playEpisode()` 把 `playWhenReady` 挪到 `prepare()` 之前，省掉一次主线程往返；首帧日志新增 `warmed=` 字段。
+- `app/PlaybackSources.kt`：`OpenedStream.warmed` 透传给日志。
+- `core/FasterBrowsingTest.kt`：新增 2 项单测（Range 分块序列、缓存命中不再发请求、越过 2MB 才发新 Range；`warm()` 不置 `warmed`）。
+
+**无缝切换的既有机制（本轮未改，已审计确认正确）：**`reuse` 路径保留旧 decoder 最后一帧直到新 source `prepare()` 后才 `close()` 旧流；`PlayerView.setKeepContentOnPlayerReset(true)`；`setEnableDecoderFallback(true)`；`DefaultLoadControl` 起播门槛 1s。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| core 单测（排除 13 个联网探针） | PASS | 51 个测试类 BUILD SUCCESSFUL；`FasterBrowsingTest` 9 项 0 失败 |
+| app 单测 + lintVitalRelease + assembleRelease | PASS | BUILD SUCCESSFUL（42s），签名证书与已发布版一致 |
+| S621 覆盖安装 | PASS | `install -r` Success，versionName 1.1.31，应用数据保留 |
+| S621 切集首帧耗时 | **NOT_RUN（上游阻塞）** | 详情接口返回“分集数据异常”，任何剧都进不了播放，见下节 |
+| 推荐流 ↓ 切片首帧耗时 | **NOT_RUN（上游阻塞）** | 同上 |
+
+设备输入为 ADB 注入按键，非物理遥控器。
+
+### 上游阻塞记录（2026-12-03 20:20–20:45）
+
+- S621 上《大乾燧商录》《母凭子贵后被皇家宠上天3》进入详情均显示“暂时无法加载 · 分集数据异常”。
+- 本机 JVM 用全新身份对 `ContentRepository.detail()` 探针：`7673855639302442008`、`7712778612130188350` 均 `IOException: 分集数据异常`，与设备一致。
+- 路径：`appDetail()`（App API `/novel/player/multi_video_detail/preload/v1`）先失败，回退到网站 `/detail` 页，网站的 `vid_list` 只含 `v1_` token（非数字）→ 抛“分集数据异常”。这是两个上游数据源同时异常，与本次预取改动无关（本轮未触碰 `detail`/`appDetail`）。
+- 全量 `:core:test` 中 `Ep46DiagTest`（联网探针，注释明确"Run manually"）因此失败；它在 `main` 上同样会失败。本轮门禁按 51 个非探针测试类通过记录，探针失败归为上游。
+- 间隔 2 分钟、5 分钟、7 分钟三次重试均失败；实机切集首帧耗时数据待上游恢复后补测。
+
+**待办**：上游恢复后在 S621 补测（1）正常播放器 ↓ 切集首帧 `warmed=true elapsedMs`；（2）推荐流 ↓ 切片首帧；（3）对比 `main` 的 v1.1.31 同场景数据。
+
+### 上游根因确认（2026-12-03 20:46–21:00）
+
+- 复刻 `appDetail` 请求探针：签名、身份、Cookie 都被服务端接受，**HTTP 200 但 body 长度为 0**。
+- 用 `PlaybackDeviceSession.playbackRotate()` 换全新匿名身份后重发，**仍是 200 空体** → 不是按设备身份的屏蔽（`stream` 路径 11-01 那种换身份即恢复的情况在这里不成立），是 `multi_video_detail/preload/v1` 端点本身当前对所有身份返回空体。曾试过在 `detail()` 里加 rotate 重试，验证无效后已回滚，未入本次提交。
+- 网站回退 `/detail?series_id=` 当前返回 `_ROUTER_DATA`，`seriesDetail.vid_list` 只有 5 个 `v1_*` token（非数字），`episode_cnt=63`，与 11-27 注释描述一致——网站自 11-27 起不再是可用详情源。
+- 结论：**两个详情源同时不可用是上游状态，客户端无法修复**。11-27～12-02 期间 App API 正常，今天开始空体。
+
+## 2026-12-03 v1.1.32 发布门禁
+
+发布内容：切集预取预热 2MB（`RemoteVideo.warmForPlayback`）、`playWhenReady` 前置、首帧日志 `warmed=` 字段。版本 `1.1.32 / 10132`。
+
+| 场景 | 结果 | 证据摘要 |
+| --- | --- | --- |
+| 干净完整门禁 | PASS | `clean :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease --no-build-cache` → BUILD SUCCESSFUL；app 32 项 0 失败。`:core:test --no-build-cache`（排除 13 个联网探针）→ BUILD SUCCESSFUL，275 项 0 失败 9 跳过 |
+| 签名 | PASS | 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与 v1.1.31 一致 |
+| S621 覆盖安装 | PASS | v1.1.31 → v1.1.32，`install -r` Success，`firstInstallTime 2026-11-22 15:03:54` 不变 |
+| S621 启动与首页 | PASS | 冷启动进首页，“接着看”5 张封面与历史进度正常（截图 `artifacts/hg4.png`） |
+| S621 切集首帧耗时 | **NOT_RUN（上游阻塞）** | 详情接口空体，任何剧进不了播放（《掌中缰》同样“分集数据异常”），见上节 |
+
+产物：`app-release.apk` 3,007,038 B，SHA-256 `D115F09B77E7CEBA61EA8D13124431F46EF5B68CFA79ECEB275D2D1E7396E19F`；`app-release.aab` 4,438,266 B，SHA-256 `2B28EC10D6D19477DB0EA444E16C43BDEAD59936FBE8AC3EEDA17F127DAA1581`。
