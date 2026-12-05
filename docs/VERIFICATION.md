@@ -1238,3 +1238,57 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | JVM 全链路探针 | PASS | `ContentRepository.detail()` 四部剧分别 1256/574/988/853ms，返回 78/60/126/71 个全数字分集；`playbackTiers` 第 1 集 5 档，`v1_` 令牌返回 360P H264 网页兜底 |
 
 **限制**：数字 id 的网页兜底明确返回 HTTP 400，因此完整数字分集仍依赖 `video_tab` GET；若该通道再次被上游关闭，客户端只能保证网站公开的 5 个 `v1_` 令牌可播，并会在后台继续重试完整目录。
+
+## 2026-12-05 内容过滤：竖屏 + 系统题材（v1.1.35）
+
+用户要求过滤掉所有竖屏视频以及题材含「系统」的短剧。设计决策（用户确认）：竖屏仅在数据带方向时过滤、方向未知保留、题材用设置项 + 包含匹配、范围覆盖所有列表入口。
+
+### 实现
+
+| 位置 | 内容 |
+| --- | --- |
+| `core/ContentFilter.kt` | 新增。`blockedThemes = listOf("系统")`；`blocked()` 仅在 `landscape == false` 时拦竖屏，`matchesBlockedTheme()` 用 `contains` 做包含匹配；`apply()` 统一过滤列表 |
+| `core/LibraryBackup.kt` / `LibraryIndex.kt` | `BackupSettings` 增加 `filterPortrait` / `filterThemes`（默认 false），编解码与磁盘解码同步 |
+| `app/Library.kt` | 两个设置项读写 + `restore()` 持久化 |
+| `app/MainActivity.kt` | `filterItems()` / `filterPage()` / `applyContentFilterChange()`；接入首页三频道聚合、分页、`searchEnhanced`、推荐流首屏与后续页、会话缓存、首页/主题持久快照、`tabState` 恢复、收藏返回快照、`openDetail` 拦截、`fetchRelatedSeries`、`localItems()`；设置页「片单与设备」新增两个开关 |
+
+### 发布门禁
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 + app 单测 | PASS | `:core:test :app:testDebugUnitTest` BUILD SUCCESSFUL，0 失败；新增 `ContentFilterTest` 7 项、`LibraryBackupTest` 备份往返与旧备份默认关闭 |
+| lintVitalRelease + assembleRelease + bundleRelease | PASS | BUILD SUCCESSFUL |
+| 签名 | PASS | 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与已发布版一致 |
+| 产物 | PASS | `app-release.apk` 3,011,440 B SHA-256 `2DF91BDD8124C7F1FA68D966194E65924D9D7B6D179FFD72C69A039E257A807C`；`app-release.aab` 4,451,563 B SHA-256 `944F86B371FB5D5C3A2471E8B59626F0BD09C9170E872C5F435B8B9BB88A5C19` |
+| 版本 | PASS | `versionCode=10135 versionName=1.1.35`（aapt2 dump badging 核对） |
+
+### S621 实机（Release 1.1.35 / 10135，ADB 注入按键，非物理遥控器）
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| 覆盖安装 | PASS | `install -r` Success，`firstInstallTime 2026-11-22 15:03:54` 不变 |
+| 启动与首页 | PASS | 首页「接着看」与「短剧」栏正常渲染，历史记录保留 |
+| 设置项 | PASS | 「过滤竖屏视频 · 关闭」「过滤系统题材 · 关闭」，版本信息显示 1.1.35 |
+| 题材过滤生效 | PASS | 搜索「系统类短剧」：开关关闭 → 10 条结果；开关开启 → 「没有找到相关剧集」。同一份数据 A/B 对比 |
+| 竖屏过滤 | **NOT_RUN（无输入）** | 开关可切换，但开启后短剧页列表不变——所有数据源都不带方向字段，按「方向未知保留」全部放行 |
+| 播放出画 | PASS | 《沉睡百年，美女徒儿全成了大佬》第 20 集首帧 3222ms，`hvc1/1278x720 supported=true`，字幕与弹幕正常（`Danmaku fetch reached duration window=60s duration=81s`） |
+
+### 已知限制（竖屏过滤当前不可触发）
+
+实测所有网站源都不携带方向数据，`Series.landscape` 恒为 `null`：
+
+| 数据源 | `vertical` 出现次数 |
+| --- | --- |
+| `/category/real-drama`、`/category/ai-drama`、`/category/comic-drama` | 0 |
+| `/api/search/result` | 0 |
+| `/rank/hot-drama` | 0 |
+| `/detail?series_id=`（201KB） | 0 |
+
+- 封面图统一为 640×914 竖版（`tplv-shrink:640:0`），无法用于区分方向。
+- 唯一填 `landscape` 的 `card()` / `RecommendationFeed` 只服务「推荐」tab，且两处都已用 `landscape == true` 提前丢弃竖屏行，竖屏行到不了 `ContentFilter`。
+- `themeCatalog` 的 feed 分支因 `feedThemeId` 从未被赋值而不可达。
+- 逐集探测不现实：每页 24 部需 72 次签名请求（`/detail` + `directory/all_items` + `video_model`），首页三频道 216 次；且 `AppApiStreamSource` 明确拒绝 speculative 请求，批量打会触发风控。
+
+**要让它真正生效需要新增方向数据源**（例如播放/进详情时用 `StreamInfo.width/height` 探测并写回缓存，代价是首次浏览不过滤），属后续独立任务。
+
+**另一处已知漏网**：所有解析器对 `tags` 取 `minOf(tags.length(), 5)`，「系统」排在第 6 位及以后的剧会漏过题材过滤。本轮实测命中项下标均 <5，未触发。
