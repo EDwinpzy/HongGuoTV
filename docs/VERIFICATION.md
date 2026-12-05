@@ -1273,7 +1273,7 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | 竖屏过滤 | **NOT_RUN（无输入）** | 开关可切换，但开启后短剧页列表不变——所有数据源都不带方向字段，按「方向未知保留」全部放行 |
 | 播放出画 | PASS | 《沉睡百年，美女徒儿全成了大佬》第 20 集首帧 3222ms，`hvc1/1278x720 supported=true`，字幕与弹幕正常（`Danmaku fetch reached duration window=60s duration=81s`） |
 
-### 已知限制（竖屏过滤当前不可触发）
+### 已知限制（v1.1.35 时竖屏过滤不可触发；v1.1.36 起改由播放探测判定）
 
 实测所有网站源都不携带方向数据，`Series.landscape` 恒为 `null`：
 
@@ -1292,3 +1292,47 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 **要让它真正生效需要新增方向数据源**（例如播放/进详情时用 `StreamInfo.width/height` 探测并写回缓存，代价是首次浏览不过滤），属后续独立任务。
 
 **另一处已知漏网**：所有解析器对 `tags` 取 `minOf(tags.length(), 5)`，「系统」排在第 6 位及以后的剧会漏过题材过滤。本轮实测命中项下标均 <5，未触发。
+
+## 2026-12-05 竖屏改由播放探测判定（v1.1.36）
+
+方案 D：列表数据没有方向字段，但播放档位的 MP4 头里有真实编码尺寸。首次播放时用解码器能力检查**已经读到**的 `track.width/height` 判定方向，竖屏立即拦截并写回本地，之后所有列表入口据此隐藏。
+
+### 实现
+
+| 位置 | 内容 |
+| --- | --- |
+| `core/ContentFilter.kt` | 新增 `isPortrait(width, height)`：`width > 0 && height > width` |
+| `app/Library.kt` | 新增 `portrait` 内存集与 `portraitIds()` / `markPortrait()`，随 `native-library-v1` 的 `portraitIds` 键持久化（上限 2000），写盘走 `LatestWriteQueue` 后台线程 |
+| `app/MainActivity.kt` | `playEpisode()` 的 `openStream` 完成回调开头拦截：竖屏则 `opened.close()`、`markPortrait`、`detail` 回写 `landscape=false`、`releasePlayer()`、回到详情并提示；`filterItems()` 把已判定竖屏且 `landscape==null` 的行标为 `false`；`showCatalog()` 非 load 路径重新过滤；`prefetchAhead()` 跳过已判定竖屏的剧 |
+
+拦截发生在播放器创建与 surface 切换**之前**，因此不会渲染任何竖屏画面；两个开关都关时 `filterItems()` 首行直接返回，热路径零开销。
+
+### 切集流畅度 A/B（S621，ADB 注入按键，非物理遥控器）
+
+同一部横屏剧《儒道剑仙，苟在镇北王府当赘婿》，仅切换设置项，其余条件不变：
+
+| 场景 | 过滤开启（方案 D） | 过滤关闭（基线） |
+| --- | --- | --- |
+| 冷启动首集 | 2919ms（第 1 集） | 3768ms（第 3 集） |
+| 切集 · 预加载命中 | 328ms / 397ms（第 2/3 集） | 406ms / 302ms（第 4/5 集） |
+
+预加载命中均值 345ms vs 354ms，差异在噪声范围内；冷启动差异来自网络波动，与开关无关。另一部《沉睡百年，美女徒儿全成了大佬》此前测得 309ms（开启）对 240ms（关闭），同样落在正常抖动区间。
+
+判定点在 `openStream` 完成回调内，输入是解码器能力检查已读过的 MP4 头字段：无新增请求、无新增解码、无额外 I/O，只是一次整数比较；`markPortrait` / `cacheDetail` 均提交后台写队列，不在主线程写盘。
+
+### 竖屏拦截实测
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| 拦截 | PASS | 《初见玫瑰》ladder 1065ms → selected 1927ms（1080×1920）→ `Playback blocked portrait` 仅隔 2ms，弹窗正确，无竖屏画面渲染 |
+| 持久化 | PASS | `portraitIds` 落盘；重启后该剧已从「短剧」货架消失 |
+| 同会话刷新 | PASS | 拦截后返回列表即消失，无需重启 |
+
+### 发布门禁
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | PASS | `:core:test` BUILD SUCCESSFUL；新增 `codedSizeDecidesPortrait`（1080×1920 拦、1278×720 放行、0 值不拦） |
+| lintVitalRelease + assembleRelease + bundleRelease | PASS | BUILD SUCCESSFUL |
+
+**未验证**：物理遥控器按键（全部为 ADB 注入）；《沉睡百年》第 76 集测试期间上游 `mobile-v5` 与 `app-api` 两条通道均返回空响应（`EmptyPlaybackResponseException`），属配额问题，换剧后正常。

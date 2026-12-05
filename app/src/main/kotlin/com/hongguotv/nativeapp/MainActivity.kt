@@ -854,8 +854,16 @@ class MainActivity: Activity() {
      * field, so unknown must stay visible); theme rows are dropped by keyword when the
      * theme filter is on. Both switches live in settings and default to off.
      */
-    private fun filterItems(items: List<Series>): List<Series> =
-        ContentFilter.apply(items, library.filterPortrait, library.filterThemes)
+    private fun filterItems(items: List<Series>): List<Series> {
+        // Both switches off: no probe verdict can change what is visible, so keep the
+        // list untouched (this is the hot path on every grid render).
+        if(!library.filterPortrait && !library.filterThemes) return items
+        return ContentFilter.apply(items.map { series ->
+            // A playback probe already settled this series' orientation: the list
+            // payload had no field, so apply the verified verdict to the row.
+            if(series.landscape==null && series.id in library.portraitIds()) series.copy(landscape=false) else series
+        }, library.filterPortrait, library.filterThemes)
+    }
     private fun filterPage(page: CatalogPage): CatalogPage =
         page.copy(items=filterItems(page.items))
     /**
@@ -1256,6 +1264,14 @@ class MainActivity: Activity() {
     private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false,freshRecommendation: Boolean=false) {
         if(tab==TAB_RECOMMEND) { enterRecommendationFeed(freshRecommendation); return }
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
+        // A playback probe can settle a row's orientation while the catalog is off
+        // screen (the player block writes it back). Re-apply the filter to the rows
+        // already in memory so returning to the grid drops the just-proven vertical
+        // drama without waiting for a refetch.
+        if(!load && (library.filterPortrait || library.filterThemes)) {
+            catalog=filterItems(catalog)
+            homeShort=filterItems(homeShort); homeComic=filterItems(homeComic); homeAi=filterItems(homeAi)
+        }
         var fetch=load
         // Session cache (10 min TTL): a fresh cached list renders directly without
         // re-fetching — tab/board switching feels instant. Manual refresh clears it.
@@ -2947,7 +2963,27 @@ class MainActivity: Activity() {
                     retryLearned=forceBest,
                     seriesId=data.series.id)
                 ?: throw java.io.IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
-        }, { opened ->
+        }, done@{ opened ->
+            // Plan D: the list payloads carry no orientation, but the playback model's
+            // coded size (already read from the MP4 header by openStream for the decoder
+            // capability check) is the ground truth. Reject a portrait stream here, before
+            // the player is created or the surface switches, so no vertical frame is ever
+            // rendered; the verdict is cached so the next list load hides the drama.
+            val codedWidth=opened.track?.width?.takeIf { it>0 } ?: opened.info.width
+            val codedHeight=opened.track?.height?.takeIf { it>0 } ?: opened.info.height
+            if(library.filterPortrait && ContentFilter.isPortrait(codedWidth,codedHeight)) {
+                opened.close()
+                previousVideo?.close(); closeTransport(previousHttp)
+                android.util.Log.i("HongguoTV","Playback blocked portrait series=${data.series.id} size=${codedWidth}x${codedHeight}")
+                library.markPortrait(data.series.id)
+                val flagged=data.copy(series=data.series.copy(landscape=false))
+                detail=flagged
+                library.cacheDetail(flagged)
+                releasePlayer()
+                showDetail(true)
+                tvTools.info("已过滤","《${data.series.title}》的画面为 ${codedWidth}×${codedHeight} 竖屏，已按设置拦截播放；该剧已从列表隐藏，可在设置中关闭“过滤竖屏视频”后查看。",catalogCards[data.series.id])
+                return@done
+            }
             val remote=opened.video
             video=remote
             quality=when {
@@ -3248,6 +3284,9 @@ class MainActivity: Activity() {
     private fun prefetchAhead() {
         if(recommendationFeedMode) return
         val data=detail ?: return
+        // A series already proven vertical must not keep warming episodes that will
+        // never be played; the playback guard closes the ladder on the first probe.
+        if(library.filterPortrait && data.series.id in library.portraitIds()) return
         val p=player ?: return
         if(screen!="player" || !foreground || playError || sleepStopped || !playbackReady) return
         if(p.playbackState==Player.STATE_BUFFERING) return

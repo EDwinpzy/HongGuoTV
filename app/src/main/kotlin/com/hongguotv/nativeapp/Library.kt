@@ -41,6 +41,9 @@ class Library(context: Context) {
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
     private val themes = mutableMapOf<String, CatalogPage>()
     private val themeSavedAt = mutableMapOf<String, Long>()
+    // Series ids whose coded size proved vertical at playback time. The list payloads
+    // carry no orientation field, so this verdict is the only durable truth for them.
+    private val portrait = mutableSetOf<String>()
     private var loading = false
     private var closed = false
     private val readyCallbacks = mutableListOf<() -> Unit>()
@@ -101,7 +104,8 @@ class Library(context: Context) {
                 if (oldKeys.isNotEmpty() && migration.commit()) {
                     prefs.edit().also { edit -> oldKeys.forEach(edit::remove) }.commit()
                 }
-                listOf(loaded, cached, stamps, cachedThemes, themeStamps)
+                val portraits = (values["portraitIds"] as? Set<*>)?.filterIsInstance<String>()?.take(2000)?.toSet().orEmpty()
+                listOf(loaded, cached, stamps, cachedThemes, themeStamps, portraits)
             }
             main.post {
                 loading = false
@@ -114,8 +118,10 @@ class Library(context: Context) {
                     @Suppress("UNCHECKED_CAST") val stamps = parts[2] as Map<ContentType, Long>
                     @Suppress("UNCHECKED_CAST") val cachedThemes = parts[3] as Map<String, CatalogPage>
                     @Suppress("UNCHECKED_CAST") val themeStamps = parts[4] as Map<String, Long>
+                    @Suppress("UNCHECKED_CAST") val portraits = parts[5] as Set<String>
                     index = loaded; homes.putAll(cached); homeSavedAt.putAll(stamps)
                     themes.putAll(cachedThemes); themeSavedAt.putAll(themeStamps)
+                    portrait.addAll(portraits)
                     ready.forEach { it() }
                 }.onFailure { failure -> errors.forEach { it(failure) } }
             }
@@ -280,6 +286,13 @@ class Library(context: Context) {
     fun cacheDetail(detail: Detail) {
         if (closed) return
         detailWrites.submit(mapOf("detail-${detail.series.id}" to { DetailSnapshot.encode(detail) }))
+    }
+    /** Series ids the playback probe proved vertical (coded height > width). */
+    fun portraitIds(): Set<String> = portrait
+    fun markPortrait(id: String) {
+        if (id.isBlank() || !portrait.add(id)) return
+        if (portrait.size > 2000) portrait.remove(portrait.first())
+        put("portraitIds", portrait.toSet())
     }
     /** Drain pending commits after Activity destruction; abrupt process death is still a boundary. */
     fun close() {

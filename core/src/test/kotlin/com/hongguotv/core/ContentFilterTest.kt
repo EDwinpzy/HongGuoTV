@@ -54,4 +54,15 @@ class ContentFilterTest {
         val kept = ContentFilter.apply(items, filterPortrait = false, filterThemes = true)
         assertEquals(listOf("1", "1"), kept.map { it.id })
     }
+
+    @Test fun codedSizeDecidesPortrait() {
+        assertTrue(ContentFilter.isPortrait(1080, 1920))
+        assertTrue(ContentFilter.isPortrait(720, 1280))
+        assertFalse(ContentFilter.isPortrait(1278, 720))
+        assertFalse(ContentFilter.isPortrait(1920, 1080))
+        // Square is not vertical; unknown (0) must never block playback.
+        assertFalse(ContentFilter.isPortrait(1080, 1080))
+        assertFalse(ContentFilter.isPortrait(0, 0))
+        assertFalse(ContentFilter.isPortrait(0, 1920))
+    }
 }
