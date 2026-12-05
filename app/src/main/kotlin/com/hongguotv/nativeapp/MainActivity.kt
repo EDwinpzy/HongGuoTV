@@ -618,11 +618,11 @@ class MainActivity: Activity() {
         account: AccountCredentials?,
         identity: String,
     ): CatalogPage = try {
-            repository.recommendations(repositoryPage,account,identity)
+            filterPage(repository.recommendations(repositoryPage,account,identity))
         } catch(problem: java.io.IOException) {
             if(problem.message?.contains("推荐已刷新")!=true) throw problem
             repository.beginRecommendationBatch(account,identity)
-            repository.recommendations(1,account,identity)
+            filterPage(repository.recommendations(1,account,identity))
         }
     private fun base(title: String?=null): LinearLayout {
         root.removeAllViews(); root.background=TvStyle.backdrop()
@@ -828,7 +828,7 @@ class MainActivity: Activity() {
         tabState[tab]=CatalogState(page,catalog,hasMore,ranking); tabFocus[tab]=catalogFocus
         // Theme selection is per-tab: remember the leaving tab's theme, restore the entering one.
         if(tab==1 || tab==2 || tab==3) tabTheme[tab]=themeSlug
-        tab=next; val saved=tabState[next]; page=saved?.page ?: 1; catalog=saved?.items ?: emptyList(); hasMore=saved?.hasMore ?: false; ranking=saved?.ranking; catalogFocus=tabFocus[next].orEmpty()
+        tab=next; val saved=tabState[next]; page=saved?.page ?: 1; catalog=filterItems(saved?.items ?: emptyList()); hasMore=saved?.hasMore ?: false; ranking=saved?.ranking; catalogFocus=tabFocus[next].orEmpty()
         if(next==1 || next==2 || next==3) themeSlug=tabTheme[next].orEmpty()
         // Entering the search tab always starts fresh: keep history, drop query and results.
         if(next==4) { tvQuery=""; tvSuggests=emptyList(); tvResultQuery=""; catalog=emptyList(); hasMore=false; query="" }
@@ -840,7 +840,7 @@ class MainActivity: Activity() {
     private fun leaveCollection() {
         if(collection==null) return
         collection=null
-        collectionReturn?.let { page=it.page; catalog=it.items; hasMore=it.hasMore; ranking=it.ranking }
+        collectionReturn?.let { page=it.page; catalog=filterItems(it.items); hasMore=it.hasMore; ranking=it.ranking }
         catalogFocus=collectionFocus; collectionReturn=null
     }
     private fun showCollection(kind: String) {
@@ -848,12 +848,33 @@ class MainActivity: Activity() {
         collection=kind; page=1; catalogFocus=""; showCatalog()
     }
     private fun localCatalog()=tab==6 || tab==7 || tab==8 || collection!=null
-    private fun localItems(): List<Series> = when(collection) {
+    /**
+     * Content filter for every catalog surface. Portrait rows are dropped only when the
+     * row's orientation is known and vertical (the website payloads carry no orientation
+     * field, so unknown must stay visible); theme rows are dropped by keyword when the
+     * theme filter is on. Both switches live in settings and default to off.
+     */
+    private fun filterItems(items: List<Series>): List<Series> =
+        ContentFilter.apply(items, library.filterPortrait, library.filterThemes)
+    private fun filterPage(page: CatalogPage): CatalogPage =
+        page.copy(items=filterItems(page.items))
+    /**
+     * Re-apply the filter after a settings toggle. Every list surface reads its rows
+     * through [filterItems]/[filterPage], so dropping the session caches and
+     * re-rendering is enough: the next fetch and the current view both go through it.
+     */
+    private fun applyContentFilterChange() {
+        catalogCache.clear(); homeFetchedAt=0
+        homeShort=filterItems(homeShort); homeComic=filterItems(homeComic); homeAi=filterItems(homeAi)
+        catalog=filterItems(catalog)
+        showCatalog()
+    }
+    private fun localItems(): List<Series> = filterItems(when(collection) {
         "later" -> library.later()
         "updates" -> library.favorites().filter { (library.favoriteUpdate(it.id)?.added ?: 0)>0 }
         "resume" -> library.history().filterNot { library.watched(it.series.id) }.map { it.series }
         else -> if(tab==6) library.favorites() else if(tab==8) cloudAccount.reservationsAllSeries() else library.history().map { it.series }
-    }
+    })
     private fun cancelRecommendationFeedJobs() {
         recommendationFeedSession++
         recommendationFeedSwitching=false; recommendationFeedPendingDirection=0
@@ -956,7 +977,7 @@ class MainActivity: Activity() {
         val account=cloudAccount.recommendationCredentials(); val identity=cloudAccount.recommendationIdentity
         recommendationFeedPageJob=io.submit {
             try {
-                val page=repository.recommendations(nextPage,account,identity)
+                val page=filterPage(repository.recommendations(nextPage,account,identity))
                 main.post {
                     val feedActive=recommendationFeedMode || recommendationReturnToPreview
                     if(!feedActive || session!=recommendationFeedSession) return@post
@@ -1226,7 +1247,7 @@ class MainActivity: Activity() {
         saveProgress(); library.flush(); invalidatePage(); releasePlayer()
         detail=null; directPlayback=false
         val home=tabState[0]
-        tab=0; page=home?.page ?: 1; catalog=home?.items ?: emptyList()
+        tab=0; page=home?.page ?: 1; catalog=filterItems(home?.items ?: emptyList())
         hasMore=home?.hasMore ?: false; ranking=home?.ranking; catalogFocus=tabFocus[0].orEmpty()
         homeResetDone=false; discardHomePosition=false
         showCatalog(load=catalog.isEmpty(),focusNav=true)
@@ -1242,7 +1263,7 @@ class MainActivity: Activity() {
             val key=cacheKeyFor(tab)
             val cached=key?.let { catalogCache[it] }
             if(cached!=null && System.currentTimeMillis()-cached.first<catalogTtlMs) {
-                page=cached.second.page; catalog=cached.second.items; hasMore=cached.second.hasMore; ranking=cached.second.ranking
+                page=cached.second.page; catalog=filterItems(cached.second.items); hasMore=cached.second.hasMore; ranking=cached.second.ranking
                 fetch=false
             } else if(tab==0 && homeFetchedAt>0 && System.currentTimeMillis()-homeFetchedAt<catalogTtlMs && (homeShort.isNotEmpty() || homeComic.isNotEmpty() || homeAi.isNotEmpty())) {
                 // Home tab: the session fetch is still fresh — render the shelves from
@@ -1258,15 +1279,15 @@ class MainActivity: Activity() {
             // switching themes renders it instantly while the refresh runs, same as 全部.
             val cached=if(page==1 && themeSlug.isNotBlank()) library.cachedTheme(tabContentType(),themeSlug)
                 else if((tab==0 || tab==1 || tab==2 || tab==3) && page==1 && themeSlug.isBlank()) library.cachedHome(tabContentType()) else null
-            catalog=cached?.items ?: emptyList(); hasMore=cached?.hasMore ?: false; ranking=null; homeFromCache=cached!=null
+            catalog=filterItems(cached?.items ?: emptyList()); hasMore=cached?.hasMore ?: false; ranking=null; homeFromCache=cached!=null
             // Theme mode: the in-memory session cache (10 min) already rendered the list
             // without fetching; only a real background fetch shows the loading grid.
             if(cached!=null && page==1 && themeSlug.isNotBlank()) homeFromCache=true
             // Home shelves need every content type; seed them from the per-type caches.
             if(tab==0 && page==1) {
-                homeShort=library.cachedHome(ContentType.SHORT)?.items ?: emptyList()
-                homeComic=library.cachedHome(ContentType.COMIC)?.items ?: emptyList()
-                homeAi=library.cachedHome(ContentType.AI)?.items ?: emptyList()
+                homeShort=filterItems(library.cachedHome(ContentType.SHORT)?.items ?: emptyList())
+                homeComic=filterItems(library.cachedHome(ContentType.COMIC)?.items ?: emptyList())
+                homeAi=filterItems(library.cachedHome(ContentType.AI)?.items ?: emptyList())
             }
         }
         invalidatePage(); screen="catalog"; releaseCatalogViews(); val container=base()
@@ -1457,7 +1478,7 @@ class MainActivity: Activity() {
             work({
                 // The home tab fetches every content type at once so its shelves
                 // (热门发现·短剧 / 漫剧 / AI剧) refresh together.
-                when(requestTab) {
+                val pages=when(requestTab) {
                     0 -> Triple(repository.home(requestPage,ContentType.SHORT), repository.home(requestPage,ContentType.COMIC), repository.home(requestPage,ContentType.AI))
                     TAB_RECOMMEND -> Triple(
                         repository.recommendations(requestPage,requestRecommendationAccount,requestRecommendationIdentity),
@@ -1475,6 +1496,7 @@ class MainActivity: Activity() {
                     5 -> Triple(CatalogPage(emptyList(),false), CatalogPage(emptyList(),false), repository.ranking(requestBoard,requestPage))
                     else -> Triple(repository.search(requestQuery,requestPage,requestType), CatalogPage(emptyList(),false), CatalogPage(emptyList(),false))
                 }
+                Triple(filterPage(pages.first),filterPage(pages.second),filterPage(pages.third))
             }, { (shortResult,comicResult,aiResult) ->
                 if(requestTab==TAB_RECOMMEND && requestRecommendationIdentity!=cloudAccount.recommendationIdentity) return@work
                 if(requestPage==1) {
@@ -1786,14 +1808,14 @@ class MainActivity: Activity() {
         val requestRecommendationIdentity=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationIdentity else ""
         val requestThemeObj=if(requestTheme.isBlank() || (requestTab!=1 && requestTab!=2 && requestTab!=3)) null else themesByType[requestType]?.firstOrNull { it.slug==requestTheme }
         work({
-            when(requestTab) {
+            filterPage(when(requestTab) {
                 TAB_RECOMMEND -> repository.recommendations(nextPage,requestRecommendationAccount,requestRecommendationIdentity)
                 1 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.SHORT,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.SHORT)
                 2 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.COMIC,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.COMIC)
                 3 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.AI,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.AI)
                 5 -> repository.ranking(requestBoard,nextPage)
                 else -> CatalogPage(emptyList(),false)
-            }
+            })
         }, { result ->
             loadingMore=false
             if(requestTab!=tab || screen!="catalog") return@work
@@ -2040,6 +2062,18 @@ class MainActivity: Activity() {
         }
         lateinit var danmakuStyleButton: TextView
         danmakuStyleButton=setting(playback,"弹幕样式  ·  ${danmakuStyleSummary()}") { showDanmakuStylePicker(danmakuStyleButton,false) }
+        lateinit var filterPortraitButton: TextView
+        filterPortraitButton=setting(device,"过滤竖屏视频  ·  ${if(library.filterPortrait) "开启" else "关闭"}") {
+            library.filterPortrait=!library.filterPortrait
+            filterPortraitButton.text="过滤竖屏视频  ·  ${if(library.filterPortrait) "开启" else "关闭"}"
+            applyContentFilterChange()
+        }
+        lateinit var filterThemesButton: TextView
+        filterThemesButton=setting(device,"过滤系统题材  ·  ${if(library.filterThemes) "开启" else "关闭"}") {
+            library.filterThemes=!library.filterThemes
+            filterThemesButton.text="过滤系统题材  ·  ${if(library.filterThemes) "开启" else "关闭"}"
+            applyContentFilterChange()
+        }
         lateinit var account: TextView
         account=setting(device,"红果账号  ·  ${cloudAccount.accountLabel}") { cloudAccount.show() }
         accountButton=account
@@ -2063,7 +2097,7 @@ class MainActivity: Activity() {
         val license=setting(device,"开源许可") {
             AlertDialog.Builder(this).setTitle("开源许可").setMessage("GPL-3.0-only\n非官方 TV 客户端 · 派生自 fyworld/hongguoTV").setPositiveButton("关闭",null).show()
         }
-        val left=listOf(qualityButton,defaultSpeed,frame,autoNextButton,danmakuButton,danmakuStyleButton); val right=listOf(account,backup,hidden,updates,license)
+        val left=listOf(qualityButton,defaultSpeed,frame,autoNextButton,danmakuButton,danmakuStyleButton); val right=listOf(account,filterPortraitButton,filterThemesButton,backup,hidden,updates,license)
         listOf(left,right).forEach { items -> items.forEachIndexed { index,view ->
             view.nextFocusUpId=items.getOrNull(index-1)?.id ?: navFor(tab).id
             view.nextFocusDownId=items.getOrNull(index+1)?.id ?: view.id
@@ -2411,7 +2445,7 @@ class MainActivity: Activity() {
         // The panel just switched from GONE to VISIBLE, so its width is not measured yet.
         // Re-layout now so renderTvResults() can read the real panel width for card sizing.
         tvResultPanel?.requestLayout()
-        work({ repository.searchEnhanced(clean) }, { result ->
+        work({ filterPage(repository.searchEnhanced(clean)) }, { result ->
             catalog=result.items; hasMore=result.hasMore
             if(result.warning.isNotBlank()) Toast.makeText(this,result.warning,Toast.LENGTH_LONG).show()
             renderTvResults()
@@ -2449,6 +2483,13 @@ class MainActivity: Activity() {
         })
     }
     private fun openDetail(series: Series,resume: Boolean=false,autoplay: Boolean=true) {
+        // Detail is the last surface that can still surface a blocked row (deep links,
+        // cached cards, related-series taps). Block it here so no path reaches a
+        // filtered drama; the list surfaces already dropped it.
+        if(ContentFilter.blocked(series,library.filterPortrait,library.filterThemes)) {
+            tvTools.info("已过滤","《${series.title}》命中内容过滤设置（竖屏或题材），已在设置中关闭过滤后可查看。",catalogCards[series.id])
+            return
+        }
         // Reservation placeholders (unpublished series, reservation:xxx ids) cannot be
         // resolved by the detail API — show the reservation info instead of a dead
         // "正在加载剧集…" page.
@@ -2659,7 +2700,7 @@ class MainActivity: Activity() {
         val scope=RequestScope()
         relatedJob=io.submit {
             try {
-                val seasons=scope.run { repository.relatedSeries(series.id,series.title) }
+                val seasons=filterItems(scope.run { repository.relatedSeries(series.id,series.title) })
                 main.post {
                     // Same-series check only (NOT generation: returning from playback to
                     // the detail page rebuilds it and bumps generation, but the fetch is

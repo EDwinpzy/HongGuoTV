@@ -16,6 +16,18 @@ class LibraryBackupTest {
         val result=LibraryBackup.decode(LibraryBackup.encode(sanitized))
         assertEquals("你 好",result.favorites.single().title); assertEquals("",result.favorites.single().cover)
     }
+    @Test fun `content filter switches survive a backup round trip`() {
+        val original=data().copy(settings=BackupSettings(filterPortrait=true,filterThemes=true))
+        val decoded=LibraryBackup.decode(LibraryBackup.encode(original))
+        assertTrue(decoded.settings.filterPortrait)
+        assertTrue(decoded.settings.filterThemes)
+        // An older backup without the keys must decode to the default (off).
+        val legacy=LibraryBackup.decode(JSONObject(LibraryBackup.encode(data())).put("settings",
+            JSONObject().put("quality",1080).put("speed",1.0).put("autoNext",true)
+                .put("type",ContentType.COMIC.storedValue).put("frame",VideoFrameMode.FIT.name)).toString())
+        assertFalse(legacy.settings.filterPortrait)
+        assertFalse(legacy.settings.filterThemes)
+    }
     @Test fun `merge retains newer progress and watched state unless imported progress is newer`() {
         val local=data(); val incoming=data().copy(favorites=listOf(series("2"),series("1")),history=listOf(progress("1",50),progress("2",200)),watched=emptySet(),settings=BackupSettings(480,2f))
         val merged=LibraryBackup.merge(local,incoming,false)

@@ -240,6 +240,14 @@ class Library(context: Context) {
     var danmakuAlpha: Int
         get() = state().settings.danmakuAlpha
         set(value) { val next = DanmakuPrefs.normalize(value, DanmakuPrefs.alphas.size); if (next != danmakuAlpha) { state().settings = state().settings.copy(danmakuAlpha = next); put("danmakuAlpha", next) } }
+    /** Hide portrait (vertical) videos wherever the row's orientation is known. */
+    var filterPortrait: Boolean
+        get() = state().settings.filterPortrait
+        set(value) { if (value != filterPortrait) { state().settings = state().settings.copy(filterPortrait = value); put("filterPortrait", value) } }
+    /** Hide dramas whose theme tags contain a blocked keyword (see ContentFilter). */
+    var filterThemes: Boolean
+        get() = state().settings.filterThemes
+        set(value) { if (value != filterThemes) { state().settings = state().settings.copy(filterThemes = value); put("filterThemes", value) } }
     var contentType: ContentType
         get() = state().settings.type
         set(value) { if (value != contentType) { state().settings = state().settings.copy(type = value); put("contentType", value.storedValue) } }
@@ -261,7 +269,8 @@ class Library(context: Context) {
             "autoNext" to { merged.settings.autoNext }, "contentType" to { merged.settings.type.storedValue }, "frameMode" to { merged.settings.frame.name },
             "rankBoard" to { merged.settings.rankBoard.storedValue }, "danmaku" to { merged.settings.danmaku },
             "danmakuSize" to { merged.settings.danmakuSize }, "danmakuSpeed" to { merged.settings.danmakuSpeed },
-            "danmakuRows" to { merged.settings.danmakuRows }, "danmakuAlpha" to { merged.settings.danmakuAlpha }))
+            "danmakuRows" to { merged.settings.danmakuRows }, "danmakuAlpha" to { merged.settings.danmakuAlpha },
+            "filterPortrait" to { merged.settings.filterPortrait }, "filterThemes" to { merged.settings.filterThemes }))
         flush()
     }
     /** Requests prompt background commit, without lifecycle-thread disk waits. */
