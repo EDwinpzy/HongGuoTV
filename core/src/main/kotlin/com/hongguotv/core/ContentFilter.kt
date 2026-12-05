@@ -37,6 +37,14 @@ object ContentFilter {
         return blockedThemes.any { tags.contains(it, ignoreCase = true) }
     }
 
+    /**
+     * Portrait check from the real coded size of a playback tier. The website
+     * payloads carry no orientation field, but the playback model's `vwidth`/
+     * `vheight` are the true pixel size, so the first playback of a series can
+     * settle the question that the list sources cannot answer.
+     */
+    fun isPortrait(width: Int, height: Int): Boolean = width > 0 && height > width
+
     /** Keeps the rows this filter allows; order and duplicates are preserved. */
     fun apply(items: List<Series>, filterPortrait: Boolean, filterThemes: Boolean): List<Series> {
         if (!filterPortrait && !filterThemes) return items
