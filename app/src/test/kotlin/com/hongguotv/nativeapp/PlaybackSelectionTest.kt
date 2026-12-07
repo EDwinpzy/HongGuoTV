@@ -136,6 +136,9 @@ class PlaybackSelectionTest {
         assertTrue(isTransientPlaybackFailure(UnknownHostException("Unable to resolve host \"api5-normal-sinfonlinea.fqnovel.com\"")))
         assertTrue(isTransientPlaybackFailure(java.io.EOFException("视频分段意外结束")))
         assertTrue(isTransientPlaybackFailure(java.io.IOException("视频资源已变化，请重试")))
+        assertTrue(isTransientPlaybackFailure(java.io.IOException("IOError")))
+        assertTrue(isTransientPlaybackFailure(java.io.IOException("读取失败")))
+        assertTrue(isTransientPlaybackFailure(java.io.IOException("unexpected end of stream")))
         assertFalse(isTransientPlaybackFailure(NoPlayableQualityException()))
     }
 

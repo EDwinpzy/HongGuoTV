@@ -1336,3 +1336,38 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | lintVitalRelease + assembleRelease + bundleRelease | PASS | BUILD SUCCESSFUL |
 
 **未验证**：物理遥控器按键（全部为 ADB 注入）；《沉睡百年》第 76 集测试期间上游 `mobile-v5` 与 `app-api` 两条通道均返回空响应（`EmptyPlaybackResponseException`），属配额问题，换剧后正常。
+
+## 2026-12-07 播放失败静默后台重启
+
+截图里的“播放失败，可重试或切换清晰度 / 恢复 0/3 / IOError”面板不再出现。通用 `IOError` 未被判定为瞬时故障，导致恢复预算仍是 0/3 就直接弹面板；本次同时修正分类与恢复流程。
+
+### 实现
+
+| 位置 | 内容 |
+| --- | --- |
+| `app/PlaybackSources.kt` | `isTransientPlaybackFailure` 增加 `IOError`、`读取失败`、`读取中断`、`unexpected end`，Media3 丢弃原始 cause 时仍能进入自动恢复 |
+| `app/MainActivity.kt` | 删除播放失败面板、诊断行、`立即重试` / `尝试 720P` / `停止自动重试` 按钮；失败后保留最后一帧或海报并隐藏遮罩，日志保留 `Playback failure (silent restart)` |
+| `app/MainActivity.kt` | 3 次快速重试耗尽后进入 15 秒冷却，重置预算再静默重试，形成持续后台恢复；睡眠定时停止、退出播放、切集或退到后台会取消该循环 |
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| 回归单测 | PASS | `:app:testDebugUnitTest` 中 `PlaybackSelectionTest` 18 项全通过；新增 `IOException("IOError")`、`读取失败`、`unexpected end of stream` 断言 |
+| core 单测 | PASS | `:core:test` 全部 testsuite `failures=0 errors=0` |
+| Debug 构建 | PASS | `:app:assembleDebug` BUILD SUCCESSFUL |
+| S621 正常播放冒烟 | PASS | Debug 包覆盖安装后从“接着看”继续第 915 集：`Playback selected 1080P` → `first frame ... elapsedMs=7584`，画面正常，无失败面板；日志无 `Playback failure` |
+| `IOError` 面板消失实机注入 | NOT_RUN | 无线 ADB 依赖同一网络，断开 Wi-Fi 会同时失去设备控制；该分支由单测覆盖分类与预算，未在 S621 上人为制造 `IOError` |
+| 物理遥控器 | NOT_RUN | 冒烟仅用 ADB 注入 `DPAD_CENTER` |
+
+### v1.1.37 发布门禁
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | PASS | `:core:test` BUILD SUCCESSFUL |
+| app 单测 | PASS | `:app:testDebugUnitTest` BUILD SUCCESSFUL；`PlaybackSelectionTest` 18 项全通过 |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL |
+| 版本与签名 | PASS | `versionName=1.1.37`、`versionCode=10137`；`apksigner` 证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5` |
+| S621 Release 冒烟 | PASS | 覆盖安装后第 124 集 1080P：`Playback selected 1660ms` → `first frame 2804ms`，画面正常，无失败面板 |
+
+产物 SHA-256：`app-release.apk` `CF3B683CC7F960A0E95B8E243845CC57EB24D0A19D36FF65706962F50695C429`；`app-release.aab` `52E5881961398DDEB80F436637F52D37920C5349862010D4ED2A316F73AE0FE1`。

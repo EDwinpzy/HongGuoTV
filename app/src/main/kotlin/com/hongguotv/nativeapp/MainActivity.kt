@@ -39,6 +39,7 @@ class MainActivity: Activity() {
         const val PREFETCH_BUFFER_PAUSE_MS=15_000L
         const val PLAYER_CONTROLS_AUTO_HIDE_MS=4_000L
         const val DANMAKU_EMPTY_PAGE_RETRIES=3
+        const val SILENT_RECOVERY_COOLDOWN_MS=15_000L
     }
     private val bg=TvStyle.background; private val surface=TvStyle.surface
     private val accent=TvStyle.accent; private val white=TvStyle.text; private val muted=TvStyle.muted
@@ -316,10 +317,28 @@ class MainActivity: Activity() {
     }
     private val retryRunnable=Runnable {
         retryPending=false
-        if(foreground && screen=="player" && playError && autoRecovery) {
+        if(foreground && screen=="player" && playError && autoRecovery && !sleepStopped) {
             if(!networkAvailable()) scheduleRecovery()
             else if(recovery.consume()) {
                 android.util.Log.i("HongguoTV","Automatic playback recovery ${recovery.attempts}/3 at ${retryPosition}ms")
+                if(!retryPlaybackInPlace()) {
+                    playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true)
+                }
+            }
+        }
+    }
+    /**
+     * After the three quick attempts, keep restarting in the background instead of
+     * showing the failure panel. A long cooldown avoids a tight retry loop while a
+     * dead CDN edge or a briefly broken upstream source recovers.
+     */
+    private val silentRetryRunnable=Runnable {
+        retryPending=false
+        if(foreground && screen=="player" && playError && autoRecovery && !sleepStopped) {
+            if(!networkAvailable()) scheduleRecovery()
+            else {
+                recovery.reset()
+                android.util.Log.i("HongguoTV","Silent playback restart cycle at ${retryPosition}ms")
                 if(!retryPlaybackInPlace()) {
                     playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true)
                 }
@@ -3418,12 +3437,19 @@ class MainActivity: Activity() {
         )
         return true
     }
-    private fun cancelRecovery() { main.removeCallbacks(retryRunnable); retryPending=false; autoRecovery=false }
+    private fun cancelRecovery() {
+        main.removeCallbacks(retryRunnable); main.removeCallbacks(silentRetryRunnable)
+        retryPending=false; autoRecovery=false
+    }
     private fun scheduleRecovery() {
-        if(!foreground || !playError || !autoRecovery || retryPending) return
-        if(!recovery.remaining) {
+        if(!foreground || screen!="player" || !playError || !autoRecovery || retryPending) return
+        if(sleepStopped) {
             autoRecovery=false
-            if(panel) playbackText.text="已自动重试 3 次，仍无法播放。可手动重试或切换清晰度。"
+            return
+        }
+        if(!recovery.remaining) {
+            retryPending=true
+            main.postDelayed(silentRetryRunnable,SILENT_RECOVERY_COOLDOWN_MS)
             return
         }
         if(!networkAvailable()) {
@@ -3450,8 +3476,6 @@ class MainActivity: Activity() {
         val sourceUnavailable=generateSequence(problem){ it.cause }.take(8)
             .any { it is PlaybackSourceUnavailableException }
         val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
-        val dnsFailure=generateSequence(problem){ it.cause }.take(8)
-            .any { it is java.net.UnknownHostException }
         // MediaCodecList over-reporting: the box claimed it could decode this codec/size
         // but the runtime failed. Learn the exact geometry (codec|width|height) and
         // retry one tier lower automatically instead of showing the error panel -
@@ -3502,23 +3526,14 @@ class MainActivity: Activity() {
             scheduleRecovery()
             return
         }
-        revealPlaybackVideo()
         playError=true
+        autoRecovery=true
         cancelPlaybackControlsAutoHide()
         hideRecommendationInfo()
         player?.pause(); progressBar.visibility=View.GONE; playbackSpinner?.visibility=View.GONE
-        playbackText.visibility=View.VISIBLE
-        hud.visibility=View.VISIBLE; controls.removeAllViews(); controls.visibility=View.VISIBLE; panel=true
-        val retryable=!sourceUnavailable && isTransientPlaybackFailure(problem)
-        playbackText.text=when {
-            sourceUnavailable -> "片源接口暂时不可用，已停止自动重试。请稍后手动重试或切换剧集。"
-            dnsFailure -> "网络域名解析失败，请检查网络或 DNS 后重试。"
-            decoding -> "电视无法解码当前视频，可尝试更低清晰度。"
-            else -> "播放失败，可重试或切换清晰度。"
-        }
-        // Structured diagnostic line (upstream 2026-11-01 design): model / Android /
-        // app version / recovery count / error category. A screenshot of this line
-        // pinpoints the failure stage - the generic message above folds everything.
+        hidePlaybackOverlay()
+        // Keep the last frame/poster on screen; no error panel or manual buttons.
+        // The structured diagnostic stays in logcat for later device triage.
         val category=when {
             problem is PlaybackException -> "exo=${problem.errorCodeName}"
             sourceUnavailable -> "source-unavailable"
@@ -3527,36 +3542,8 @@ class MainActivity: Activity() {
             else -> problem.javaClass.simpleName
         }
         val diag="${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE} · v${BuildConfig.VERSION_NAME} · 恢复 ${recovery.attempts}/3 · $category"
-        controls.addView(text(diag,12f,muted).apply { setPadding(0,dp(6),0,dp(2)) })
-        android.util.Log.w("HongguoTV","Playback failure: ${problem.javaClass.simpleName}"+(if(problem is PlaybackException) " code=${problem.errorCodeName}" else "")+" [$diag]")
-        val actions=row(); controls.addView(actions)
-        addButton(actions,"立即重试") { playEpisode(episodeIndex,retryPosition,retryAutoplay) }.requestFocus()
-        val learned=CodecCapabilities.learnedCount()
-        if(learned>0) addButton(actions,"重置设备能力记录") {
-            CodecCapabilities.resetLearned()
-            forceBestOnNextPlay=true
-            android.util.Log.i("HongguoTV","Decoder capability lessons reset from playback error ($learned entries)")
-            playEpisode(episodeIndex,retryPosition,retryAutoplay)
-        }
-        // The manual button names a REAL lower tier from this episode's ladder (upstream
-        // nextLowerQuality). Fall back to 720P only when no ladder was captured (prefetch).
-        val lowerTier=if(noPlayableQuality) null else nextLowerQuality(attemptedQuality,currentTiers)
-        if(lowerTier!=null) addButton(actions,"尝试 ${lowerTier}P") {
-            if(recommendationFeedMode) recommendationQuality=lowerTier else library.maxQuality=lowerTier
-            playEpisode(episodeIndex,retryPosition,retryAutoplay)
-        }
-        else if(!noPlayableQuality) addButton(actions,"尝试 720P") {
-            if(recommendationFeedMode) recommendationQuality=720 else library.maxQuality=720
-            playEpisode(episodeIndex,retryPosition,retryAutoplay)
-        }
-        if(recommendationFeedMode) {
-            addButton(actions,"下一条推荐") { switchRecommendationFeed(1) }
-        }
-        if(retryable && recovery.remaining && !sleepStopped && !noPlayableQuality) {
-            addButton(controls,"停止自动重试") { cancelRecovery(); playbackText.text="自动重试已停止，观看位置已保留。" }
-            autoRecovery=true; scheduleRecovery()
-        }
-        android.util.Log.w("HongguoTV","Playback failure: ${problem.javaClass.simpleName}"+(if(problem is PlaybackException) " code=${problem.errorCodeName}" else ""))
+        android.util.Log.w("HongguoTV","Playback failure (silent restart): ${problem.javaClass.simpleName}"+(if(problem is PlaybackException) " code=${problem.errorCodeName}" else "")+" [$diag]")
+        scheduleRecovery()
     }
     private fun hidePlaybackOverlay() {
         cancelPlaybackControlsAutoHide()

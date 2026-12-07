@@ -424,7 +424,13 @@ internal fun isTransientPlaybackFailure(problem: Throwable): Boolean =
                     message.contains("连接重置") ||
                     message.contains("connection reset", ignoreCase=true) ||
                     message.contains("分段读取中断") ||
-                    message.contains("视频资源已变化")
+                    message.contains("视频资源已变化") ||
+                    // Media3 wraps DataSource.read failures as "IOError" without the
+                    // original cause, so the message is the only transient signal.
+                    message.contains("IOError", ignoreCase=true) ||
+                    message.contains("读取失败") ||
+                    message.contains("读取中断") ||
+                    message.contains("unexpected end", ignoreCase=true)
             } == true
             else -> false
         }
