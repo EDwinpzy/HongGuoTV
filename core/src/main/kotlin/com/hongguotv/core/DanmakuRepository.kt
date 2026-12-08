@@ -20,6 +20,7 @@ data class DanmakuPage(
     val hasMore: Boolean = false,
     val total: Int = -1,
     val windowCommentCount: Int = -1,
+    val populatedWindowOffsetsMs: List<Long> = emptyList(),
 ) {
     /** The server knows comments exist, but this response did not materialize any. */
     fun isEmptyButHasComments(): Boolean =
@@ -45,6 +46,11 @@ internal class DanmakuRepository(
             "参与弹幕活动，替TA发声！",
             "参与弹幕活动，替TA发声",
         )
+        val EMPTY_PAGE_RETRY_HOSTS = listOf(
+            "api5-normal-sinfonlinea.fqnovel.com",
+            "api5-normal-sinfonlinec.fqnovel.com",
+        )
+        const val WINDOW_COUNT_BUCKET_MS = 30_000L
 
         /** 平台表情码 → Unicode emoji（官方 App 渲染为贴图；TV 端转 emoji 显示）。 */
         val EMOTICON_MAP = mapOf(
@@ -314,7 +320,9 @@ internal class DanmakuRepository(
         startOffsetMs: Long,
         durationMs: Long,
         cursor: String = "",
+        emptyPageRetries: Int = 0,
     ): DanmakuPage {
+        val retryHost = EMPTY_PAGE_RETRY_HOSTS.getOrNull(emptyPageRetries - 1)
         val payload = JSONObject()
             .put("comment_source", 601).put("server_channel", 1000)
             .put("group_id", videoId).put("group_type", 30)
@@ -322,7 +330,7 @@ internal class DanmakuRepository(
             // comments that the per-episode text dedupe consumes early, leaving the
             // later part of an episode visibly empty.
             .put("comment_type", 20).put("sort", 0).put("count", 90)
-            .put("cursor", cursor).put("aid", 8662).put("compliance_status", 0)
+            .put("cursor", if (emptyPageRetries > 0) "" else cursor).put("aid", 8662).put("compliance_status", 0)
             .put("business_param", JSONObject()
                 .put("book_id", seriesId)
                 .put("start_offset_time", startOffsetMs)
@@ -332,7 +340,7 @@ internal class DanmakuRepository(
         val query = transport.encodeQuery(transport.queryProfile())
         val signed = signer.sign(query)
         val builder = Request.Builder()
-            .url("${AppApiTransport.APP_BASE}/novel/commentapi/comment/list/$videoId/v1/?$query")
+            .url("${retryHost?.let { "https://$it" } ?: AppApiTransport.APP_BASE}/novel/commentapi/comment/list/$videoId/v1/?$query")
             .header("User-Agent", transport.userAgent)
             .header("Accept", "application/json")
             .header("X-XS-From-Web", "0").header("Sdk-Version", "2")
@@ -373,22 +381,25 @@ internal class DanmakuRepository(
             val next = responseData?.optJSONObject("extra")?.optLong("next_query_danmaku_list_time", -1L) ?: -1L
             val listInfo = responseData?.optJSONObject("common_list_info")
             val cursor = listInfo?.str("cursor") ?: ""
+            val cursorMetadata = runCatching { JSONObject(cursor) }.getOrNull()
+            val windows = cursorMetadata?.optJSONObject("danmaku_window_count")
+            val populatedOffsets = windows?.keys()?.asSequence()
+                ?.filter { windows.optInt(it, 0) > 0 }
+                ?.mapNotNull { it.toLongOrNull()?.takeIf { offset -> offset >= 0L } }
+                ?.sorted()
+                ?.toList()
+                .orEmpty()
+            val bucket = startOffsetMs / WINDOW_COUNT_BUCKET_MS * WINDOW_COUNT_BUCKET_MS
             DanmakuPage(
                 items,
                 next,
                 cursor,
                 listInfo?.optBoolean("has_more", false) ?: false,
                 listInfo?.optInt("total", -1) ?: -1,
-                windowCommentCount(cursor, startOffsetMs),
+                if (windows != null) windows.optInt(bucket.toString(), 0) else cursorMetadata?.optInt("danmaku_count", -1) ?: -1,
+                populatedOffsets,
             )
         }
     }
 
-    private fun windowCommentCount(cursor: String, startOffsetMs: Long): Int {
-        if(cursor.isEmpty()) return -1
-        val json=runCatching { JSONObject(cursor) }.getOrNull() ?: return -1
-        val windows=json.optJSONObject("danmaku_window_count")
-        if(windows!=null) return windows.optInt((startOffsetMs/1000).toString(), 0)
-        return json.optInt("danmaku_count", -1)
-    }
 }

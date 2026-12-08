@@ -167,7 +167,8 @@ class ContentRepository(
         startOffsetMs: Long,
         durationMs: Long,
         cursor: String = "",
-    ): DanmakuPage = danmakuClient.page(videoId, seriesId, startOffsetMs, durationMs, cursor)
+        emptyPageRetries: Int = 0,
+    ): DanmakuPage = danmakuClient.page(videoId, seriesId, startOffsetMs, durationMs, cursor, emptyPageRetries)
 
     // ---------- catalog (App landpage) ----------
 
