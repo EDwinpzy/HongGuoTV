@@ -441,6 +441,9 @@ class MainActivity: Activity() {
     private var transportPlay: ImageView?=null
     private var sleepButton: TextView?=null
     private var speedDialog: android.app.Dialog?=null
+    private var rightHoldRunnable: Runnable?=null
+    private var rightHoldSpeed=false
+    private var rightHoldConsumed=false
     private var pendingSeek: Long?=null
     private var playError=false
     private var lastSaved=0L
@@ -2838,6 +2841,7 @@ class MainActivity: Activity() {
         }
     }
     private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,autoDowngrade: Boolean=false,saveCurrent: Boolean=true,qualityOverride: Int?=null) {
+        endRightHold()
         updater.interrupt()
         cancelCatalogPrefetch()
         val forceBest=forceBestOnNextPlay
@@ -3743,8 +3747,39 @@ class MainActivity: Activity() {
         pendingSeek=((pendingSeek ?: p.currentPosition)+direction*step).coerceIn(0,(duration-500).coerceAtLeast(0))
         main.removeCallbacks(seekRunnable); main.postDelayed(seekRunnable,250); updatePlaybackText()
     }
+    private fun startRightHold() {
+        cancelRightHold()
+        val runnable=Runnable {
+            rightHoldRunnable=null
+            if(screen!="player" || playError || recommendationFeedMode || !playbackReady) return@Runnable
+            rightHoldConsumed=true
+            rightHoldSpeed=true
+            if(panel) hidePlaybackOverlay()
+            player?.setPlaybackSpeed(2f)
+            Toast.makeText(this,"2× 倍速播放中，松开右键恢复",Toast.LENGTH_SHORT).show()
+            android.util.Log.i("HongguoTV","Right long-press: playback speed 2x")
+        }
+        rightHoldRunnable=runnable
+        main.postDelayed(runnable,500)
+    }
+    private fun cancelRightHold() {
+        rightHoldRunnable?.let { main.removeCallbacks(it) }
+        rightHoldRunnable=null
+    }
+    private fun endRightHold() {
+        cancelRightHold()
+        rightHoldConsumed=false
+        if(!rightHoldSpeed) return
+        rightHoldSpeed=false
+        // Do not resurrect a player that is being torn down (episode switch / exit).
+        val p=player ?: return
+        p.setPlaybackSpeed(library.playbackSpeed)
+        Toast.makeText(this,"已恢复 ${PlaybackSpeed.label(library.playbackSpeed)} 倍速",Toast.LENGTH_SHORT).show()
+        android.util.Log.i("HongguoTV","Right long-press released: playback speed ${library.playbackSpeed}")
+    }
     private fun showPanel() {
         if(playError) return
+        endRightHold()
         panel=true
         controls.visibility=View.VISIBLE
         playerChannelNav?.visibility=if(recommendationFeedMode) View.VISIBLE else View.GONE
@@ -3989,6 +4024,7 @@ class MainActivity: Activity() {
         initial: PlayerSidebarTab,
         overlayWasVisible: Boolean=hud.visibility==View.VISIBLE,
     ) {
+        endRightHold()
         val data=detail ?: return
         if(playerSidebar!=null) return
         val ticket=generation
@@ -4133,6 +4169,7 @@ class MainActivity: Activity() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
     private fun returnToDetail() {
+        endRightHold()
         if(recommendationReturnToPreview && detail!=null && recommendationFeedItems.isNotEmpty()) {
             returnToRecommendationPreview()
             return
@@ -4304,13 +4341,28 @@ class MainActivity: Activity() {
                     }
                     return true
                 }
+                // Normal player: a short RIGHT press still seeks +10s, while holding it
+                // switches to 2x playback until release (speed restored to the setting).
+                if(key==KeyEvent.KEYCODE_DPAD_RIGHT && !focusInside(playerChannelNav)) {
+                    if(event.action==KeyEvent.ACTION_DOWN) {
+                        if(event.repeatCount==0) startRightHold()
+                        return true
+                    }
+                    if(event.action==KeyEvent.ACTION_UP) {
+                        val held=rightHoldConsumed
+                        rightHoldConsumed=false
+                        endRightHold()
+                        if(!held) {
+                            if(panel) hidePlaybackOverlay()
+                            seek(1,0)
+                        }
+                        return true
+                    }
+                }
                 if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN)) {
                     if(event.action==KeyEvent.ACTION_DOWN) when(key) {
                         KeyEvent.KEYCODE_DPAD_LEFT -> if(!focusInside(playerChannelNav)) {
                             if(panel) hidePlaybackOverlay(); seek(-1,event.repeatCount)
-                        }
-                        KeyEvent.KEYCODE_DPAD_RIGHT -> if(!focusInside(playerChannelNav)) {
-                            if(panel) hidePlaybackOverlay(); seek(1,event.repeatCount)
                         }
                         KeyEvent.KEYCODE_DPAD_UP -> if(event.repeatCount==0 && !focusInside(playerChannelNav)) {
                             // A recommendation confirmed into the normal player keeps the
@@ -4332,6 +4384,7 @@ class MainActivity: Activity() {
     }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        endRightHold()
         if(!library.isLoaded) return
         when(screen) {
             "feed" -> enterRecommendationFeed()
@@ -4361,6 +4414,7 @@ class MainActivity: Activity() {
         } else libraryLoadError?.let(::showLibraryError)
     }
     override fun onPause() {
+        endRightHold()
         updater.pause()
         foreground=false; main.removeCallbacks(tick); cancelRecovery(); cancelPrefetch(); cancelPlaybackControlsAutoHide(); mediaSession.deactivate()
         sleepTimer.cancel(); favoriteMonitor.stop(); detailAutoplay=false; requestedAutoplay=false; pausedForLifecycle=true
