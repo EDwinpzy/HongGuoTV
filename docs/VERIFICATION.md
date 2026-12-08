@@ -1450,9 +1450,27 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 
 ## 2026-12-08 弹幕空页续拉
 
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.40（versionCode 10140） |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB 注入方向键、OK、MENU 和媒体键；不是物理遥控器 |
+
+`1.1.40` 针对“弹幕经常到后面就没有了”：线上接口会在部分批次返回 `data_list=[]` 且 `has_more=false`，旧逻辑立即结束该集拉取，但游标元数据仍公布后续有弹幕的窗口。
+
+修复内容：空页按 1 秒、2 秒、4 秒退避最多重试 3 次；重试改用 `api5-normal-sinfonlinea/c.fqnovel.com` 并清空游标；窗口计数按 30 秒毫秒桶读取；终止空页仍检查后续已公布的窗口，确认没有可回收窗口才结束。
+
 | 场景 | 结果 | 证据 |
 | --- | --- | --- |
-| S621 复现 | 已复现 | `1.1.39` 连播第 174–176 集时弹幕任务正常启动，首窗连试后仍返回 0 条及 `has_more=false`，因此提前结束 |
-| 线上接口 | 间歇可回收 | 同集请求结果在空页与真实评论之间波动。第 174 集返回空首窗时，独立请求后窗曾拿到 38–48 秒的弹幕，也有所有节点一并返回空页的批次 |
-| 回归测试 | 覆盖 | 按毫秒读取窗计数；空页换节点时重建游标；终止空页仍检查已公布的后窗；保留正常分页的游标和终止行为 |
-| 修复版 S621 | NOT_RUN | 真机日志来自已安装的 `1.1.39` |
+| `1.1.39` S621 复现 | 已复现 | 连播第 174–176 集时弹幕任务正常启动，首窗连试后仍返回 0 条及 `has_more=false`，因此提前结束 |
+| 线上接口 | 间歇可回收 | 同集请求结果在空页与真实评论之间波动；第 174 集返回空首窗时，独立请求后窗曾拿到 38–48 秒的弹幕，也有所有节点一并返回空页的批次 |
+| core 单测 | PASS | 315 项，0 失败、0 错误、12 跳过 |
+| app 单测 | PASS | 32 项，0 失败、0 错误 |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL |
+| S621 空首窗续拉 | PASS | 第 174 集 `window=0s` 空页重试 3 次后，继续请求 `window=30s`；`21:17:48` 出现 `Danmaku append episode=7709403568196815897 count=2 range=38..48s`，随后才 `Danmaku fetch reached duration window=30s`，不再在 0 秒提前终止 |
+| S621 首窗重试回收 | PASS | 第 176 集 `window=0s` 空页重试 3 次后，`21:18:48` 出现 `Danmaku append episode=7709403568209398808 count=6 range=1..29s`；随后 30 秒窗空页重试后结束。该集再次播放时又遇到所有节点空页，证明线上结果具有间歇性 |
+| S621 全空批次 | 已知限制 | 第 175 集 0 秒与 30 秒两窗重试后均为 0 条；随后重放第 176 集也全空。服务端全节点空页的集数仍可能没有弹幕 |
+
+设备输入均为 ADB 注入的方向键/OK/MENU/媒体键，不是物理遥控器。
+
+产物 SHA-256：`app-release.apk` `B27E334A64F002F2AA0A7C268EAD3FE57A7FA5745F36CDF32C4513947ACFDB22`；`app-release.aab` `05E26130FBCA4C5887E5A9B1C26A1CE7E3EBAD74AB5FDE5DE78F691EC35298C7`。APK 已确认 `versionName=1.1.40`、`versionCode=10140`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。
