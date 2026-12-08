@@ -1371,3 +1371,27 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | S621 Release 冒烟 | PASS | 覆盖安装后第 124 集 1080P：`Playback selected 1660ms` → `first frame 2804ms`，画面正常，无失败面板 |
 
 产物 SHA-256：`app-release.apk` `CF3B683CC7F960A0E95B8E243845CC57EB24D0A19D36FF65706962F50695C429`；`app-release.aab` `52E5881961398DDEB80F436637F52D37920C5349862010D4ED2A316F73AE0FE1`。
+
+## 2026-12-08 右键长按 2× 倍速
+
+播放页右键由“按下即快进、按住加速快进”改为：轻点快进 10 秒，按住 0.5 秒切 2×，松开恢复默认倍速。
+
+### 实现
+
+| 位置 | 内容 |
+| --- | --- |
+| `app/MainActivity.kt` | `KEYCODE_DPAD_RIGHT` 改为按下起 500ms 计时、抬起结算：未触发长按则快进 10 秒，触发后把播放速度设为 2× 并提示 |
+| `app/MainActivity.kt` | 松开、切集、打开播放条/侧栏、返回详情、退到后台、转屏都会调用 `endRightHold()`，按设置中的默认倍速复位，避免停在 2× |
+| `app/build.gradle.kts` | 版本升到 `1.1.38`，`versionCode` 由 versionName 推导为 `10138` |
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | PASS | `:core:test` BUILD SUCCESSFUL |
+| app 单测 | PASS | `:app:testDebugUnitTest` BUILD SUCCESSFUL |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL |
+| 版本与签名 | PASS | `versionName=1.1.38`、`versionCode=10138`；`apksigner` 证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5` |
+| 遥控器长按/松开 | NOT_RUN | 用户要求本轮不测试；仅由按键分发逻辑保证，未在 S621 或物理遥控器上验证 |
+
+产物 SHA-256：`app-release.apk` `E3391AE5B695EF678DF8FDD510BAD22ABA6CDBE0037D0A5D613C573A6938DCC2`；`app-release.aab` `A426F61722CD54FEA191FF172DC2ECE62E1CCD359F20B889E06DC3CB140E3301`。
