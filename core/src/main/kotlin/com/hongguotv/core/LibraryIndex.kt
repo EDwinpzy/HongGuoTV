@@ -114,7 +114,10 @@ object LibraryDisk {
             DanmakuPrefs.normalize((values["danmakuRows"] as? Number)?.toInt() ?: 1, DanmakuPrefs.rowCounts.size),
             DanmakuPrefs.normalize((values["danmakuAlpha"] as? Number)?.toInt() ?: 1, DanmakuPrefs.alphas.size),
             values["filterPortrait"] as? Boolean ?: false,
-            values["filterThemes"] as? Boolean ?: false)
+            values["filterThemes"] as? Boolean ?: false,
+            values["skipIntro"] as? Boolean ?: true,
+            SkipSegments.normalize((values["skipIntroMs"] as? Number)?.toLong() ?: SkipSegments.DEFAULT_INTRO_MS),
+            SkipSegments.normalize((values["skipOutroMs"] as? Number)?.toLong() ?: SkipSegments.DEFAULT_OUTRO_MS))
         return LibraryIndex(BackupData(series("favorites"), history, ids("watched"),
             SearchHistory.decode(values["searches"] as? String ?: "[]"), settings, series("later"), ids("hidden")), updates)
     }

@@ -263,6 +263,24 @@ class Library(context: Context) {
     var frameMode: VideoFrameMode
         get() = state().settings.frame
         set(value) { if (value != frameMode) { state().settings = state().settings.copy(frame = value); put("frameMode", value.name) } }
+    /** Global default for intro/outro skipping; a series may override it locally. */
+    var skipIntro: SkipSettings
+        get() = state().settings.skipSettings()
+        set(value) {
+            val next = value.normalized()
+            if (next != skipIntro) {
+                state().settings = state().settings.copy(
+                    skipIntro = next.enabled,
+                    skipIntroMs = next.introMs,
+                    skipOutroMs = next.outroMs,
+                )
+                writes.submit(mapOf(
+                    "skipIntro" to { next.enabled },
+                    "skipIntroMs" to { next.introMs },
+                    "skipOutroMs" to { next.outroMs },
+                ))
+            }
+        }
     var rankBoard: RankBoard
         get() = state().settings.rankBoard
         set(value) { if (value != rankBoard) { state().settings = state().settings.copy(rankBoard = value); put("rankBoard", value.storedValue) } }
@@ -276,7 +294,9 @@ class Library(context: Context) {
             "rankBoard" to { merged.settings.rankBoard.storedValue }, "danmaku" to { merged.settings.danmaku },
             "danmakuSize" to { merged.settings.danmakuSize }, "danmakuSpeed" to { merged.settings.danmakuSpeed },
             "danmakuRows" to { merged.settings.danmakuRows }, "danmakuAlpha" to { merged.settings.danmakuAlpha },
-            "filterPortrait" to { merged.settings.filterPortrait }, "filterThemes" to { merged.settings.filterThemes }))
+            "filterPortrait" to { merged.settings.filterPortrait }, "filterThemes" to { merged.settings.filterThemes },
+            "skipIntro" to { merged.settings.skipIntro }, "skipIntroMs" to { merged.settings.skipIntroMs },
+            "skipOutroMs" to { merged.settings.skipOutroMs }))
         flush()
     }
     /** Requests prompt background commit, without lifecycle-thread disk waits. */

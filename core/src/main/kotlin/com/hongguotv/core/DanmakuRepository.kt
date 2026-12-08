@@ -318,7 +318,10 @@ internal class DanmakuRepository(
         val payload = JSONObject()
             .put("comment_source", 601).put("server_channel", 1000)
             .put("group_id", videoId).put("group_type", 30)
-            .put("comment_type", 20).put("sort", 1).put("count", 90)
+            // sort=0 returns time-ordered comments. sort=1 surfaces repeated "hot"
+            // comments that the per-episode text dedupe consumes early, leaving the
+            // later part of an episode visibly empty.
+            .put("comment_type", 20).put("sort", 0).put("count", 90)
             .put("cursor", cursor).put("aid", 8662).put("compliance_status", 0)
             .put("business_param", JSONObject()
                 .put("book_id", seriesId)

@@ -1395,3 +1395,55 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | 遥控器长按/松开 | NOT_RUN | 用户要求本轮不测试；仅由按键分发逻辑保证，未在 S621 或物理遥控器上验证 |
 
 产物 SHA-256：`app-release.apk` `E3391AE5B695EF678DF8FDD510BAD22ABA6CDBE0037D0A5D613C573A6938DCC2`；`app-release.aab` `A426F61722CD54FEA191FF172DC2ECE62E1CCD359F20B889E06DC3CB140E3301`。
+
+## 2026-12-08 自动跳过片头片尾
+
+播放设置侧栏新增“片头片尾”分组：全局开关 + 片头/片尾两张时间卡片，点开卡片进入预设与按秒微调的弹层。默认开启，片头 15 秒、片尾 5 秒；设置对所有剧集生效，新剧沿用上次调整。
+
+### 实现
+
+| 位置 | 内容 |
+| --- | --- |
+| `core/SkipIntroOutro.kt` | `SkipSegments`（0–300 秒、1 秒步进、预设 0/5/10/15/30/45/60/90 秒、正片至少保留 10 秒）、`SkipSettings`（开关 + 片头 + 片尾）与 `EpisodeSkipGuard`（每集片头/片尾各只触发一次；时长未知时等下个 tick 重试） |
+| `core/LibraryBackup.kt`、`core/LibraryIndex.kt` | 备份、恢复和本地索引读写 `skipIntro/skipIntroMs/skipOutroMs`，旧备份缺字段时回落默认值 |
+| `app/Library.kt` | 全局 `skipIntro` 设置，三个 Preferences key 持久化 |
+| `app/PlayerSidebar.kt` | “片头片尾”分组：开关行、`片头 00:15 ›` / `片尾 00:05 ›` 时间卡片、遥控器焦点与反色高亮 |
+| `app/SkipTimeDialog.kt` | 时间设置弹层：预设按钮、`−`/`+` 1 秒调整（长按连调）、`使用当前进度`、取消/保存 |
+| `app/MainActivity.kt` | 播放页 1 秒 tick 轮询：片头越过目标位置即跳转并提示；进入片尾窗口按自然播完处理（尊重自动连播与定时停止）；手动回拖到片头后本集不再自动跳 |
+| `app/build.gradle.kts` | 版本升到 `1.1.39`，`versionCode` 推导为 `10139` |
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | PASS | `SkipIntroOutroTest` 7 项：标签、归一化、只跳一次、手动回看不重跳、时长未知延迟、片尾只触发一次、时长不足不跳；`:core:test` BUILD SUCCESSFUL |
+| app 单测 | PASS | `:app:testDebugUnitTest` BUILD SUCCESSFUL |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL |
+| 版本与签名 | PASS | `versionName=1.1.39`、`versionCode=10139`；`apksigner` 证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5` |
+| S621 侧栏分组 | PASS | Release 覆盖安装后 MENU →“播放设置”，可见“片头片尾 / 自动跳过，时间可调 / 全部剧集”，开关选中“开启”，卡片显示 `片头 00:15`、`片尾 00:05` |
+| S621 时间弹层 | PASS | 点“片头”卡片打开“跳过片头”，预设 15 秒高亮；切到 30 秒保存后，侧栏卡片变为 `片头 00:30` |
+| S621 片头自动跳过 | PASS | 播放新一集时出现提示“已跳过片头 15 秒” |
+| S621 片尾自动跳过 | NOT_RUN | 未单独构造片尾窗口；逻辑由 `EpisodeSkipGuard` 单测覆盖，实际连播中未记录到独立证据 |
+
+设备输入均为 ADB 注入的方向键/OK/MENU，不是物理遥控器。
+
+产物 SHA-256：`app-release.apk` `07E83BFA4B8BAE5455B69568420880A304861F78EBC5E4BA909EA4ECA8CA5438`；`app-release.aab` `2844BDEEE2717B3043962C3CA58093EF061E8430B87CC624455F03BB8667F88D`。
+
+## 2026-12-08 弹幕后段消失修复
+
+用户反馈“弹幕经常到后面就没有了”。用 JVM 直连探针逐窗口拉取同一集（`视频 7677804745699888153`，180 秒窗口），对比两种排序：
+
+| 排序 | 返回条数 | 唯一文本 | 说明 |
+| --- | --- | --- | --- |
+| `sort=1`（热评） | 218 | 103（47%） | 前段热评高度重复，每集“仅保留首次文本”的去重把后段重复文本全部吃掉 |
+| `sort=0`（按时间） | 200 | 182（91%） | 10 秒分布桶覆盖 0–137 秒，后段仍有稳定新文本 |
+
+修复：弹幕列表请求改用 `sort=0`，让每个时间窗口返回按时间排列的原始评论；保留每集文本去重，用于清掉同一文本的重复刷屏。`DanmakuRepositoryTest` 增加对 `sort=0` 的断言。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | PASS | `:core:test` BUILD SUCCESSFUL（含 `DanmakuRepositoryTest` 新增断言） |
+| 线上探针 | PASS | 同集 `sort=0` 200 条 / 182 唯一文本，10 秒桶 `0=19 … 12=25 13=8`，后段不再被去重清空 |
+| S621 实机 | PASS（链路） | Debug 包装机播放第 200 集，日志 `Danmaku append count=1 range=5..5s`、`window=0s items=1 next=55s more=false duration=55s`，拉取/追加/结束均正常、无异常；该集服务端本身仅有 1 条，排序收益由线上探针验证 |

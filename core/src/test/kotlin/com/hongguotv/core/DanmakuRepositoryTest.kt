@@ -35,6 +35,7 @@ class DanmakuRepositoryTest {
         assertEquals("", requests[0].getString("cursor"))
         assertEquals("next-page", requests[1].getString("cursor"))
         assertEquals(30_000, requests[1].getJSONObject("business_param").getLong("start_offset_time"))
+        assertEquals(0, requests[0].getInt("sort"))
     }
 
     @Test fun `absent list metadata remains a terminal page`() {
