@@ -284,6 +284,10 @@ class MainActivity: Activity() {
     private lateinit var mediaSession: TvMediaSession
     private val sleepTimer=SleepTimer { android.os.SystemClock.elapsedRealtime() }
     private var sleepStopped=false
+    private val skipGuard=com.hongguotv.core.EpisodeSkipGuard()
+    private var skipDialog: android.app.Dialog?=null
+    /** The user rewound into the intro manually; do not pull the playhead forward again. */
+    private var skipIntroSuppressed=false
     private var playerView: PlayerView?=null
     private var playbackPoster: ImageView?=null
     private var danmakuOverlay: DanmakuOverlay?=null
@@ -461,6 +465,7 @@ class MainActivity: Activity() {
             }
             if(screen=="player") {
                 if(sleepTimer.poll()) stopForSleep()
+                pollSkip()
                 if(panel && hud.visibility==View.VISIBLE) updatePlaybackText()
                 if(recommendationFeedMode) prefetchRecommendationFeedStream() else prefetchAhead()
                 danmakuOverlay?.let { overlay ->
@@ -2884,6 +2889,7 @@ class MainActivity: Activity() {
         retryPosition=startPosition
         if(autoplay) sleepStopped=false
         screen="player"; episodeIndex=selectedIndex; episodeSection=selectedIndex/20
+        skipGuard.reset(); skipIntroSuppressed=false
         panel=false; playError=false; playbackReady=false; quality=""; pausedForLifecycle=!autoplay
         danmakuDurationMs=0L; danmakuPlayheadMs=0L
         // A fresh episode resets the downgrade budget; automatic/recovery retries keep it.
@@ -3122,6 +3128,8 @@ class MainActivity: Activity() {
                         }
                         playbackReady=true
                         progressBar.visibility=View.VISIBLE
+                        if(firstReady) { skipGuard.reset(); skipIntroSuppressed=false }
+                        main.post { pollSkip() }
                         if(recovery.attempts>0 && recoveryStableSince==0L) {
                             recoveryStableSince=android.os.SystemClock.elapsedRealtime()
                         }
@@ -3685,7 +3693,67 @@ class MainActivity: Activity() {
     private fun seekTo(position: Long) {
         val p=player ?: return; if(!playbackReady || p.duration<=0) return
         main.removeCallbacks(seekRunnable); pendingSeek=null
+        val skip=currentSkipSettings()
+        if(skip!=null && skip.introMs>0 && position<skip.introMs) skipIntroSuppressed=true
         p.seekTo(position.coerceIn(0,(p.duration-500).coerceAtLeast(0))); updatePlaybackText(); syncMediaSession()
+    }
+
+    /** Effective skip config for the episode on screen, or null when it should not run. */
+    private fun currentSkipSettings(): com.hongguotv.core.SkipSettings? {
+        if(detail==null) return null
+        if(screen!="player" || recommendationFeedMode || playError) return null
+        val settings=library.skipIntro
+        return settings.takeIf { it.enabled }
+    }
+
+    /** Called when the episode or its skip settings change: re-arm and act on the current position. */
+    private fun applySkipWindow() {
+        skipGuard.reset()
+        val p=player ?: return
+        if(!playbackReady || p.duration<=0) return
+        val skip=currentSkipSettings() ?: return
+        val duration=p.duration
+        val intro=if(skipIntroSuppressed) null else skipGuard.introTarget(p.currentPosition,duration,skip.segments())
+        if(intro!=null) {
+            p.seekTo(intro)
+            Toast.makeText(this,"已跳过片头 ${com.hongguotv.core.SkipSegments.describe(skip.introMs)}",Toast.LENGTH_SHORT).show()
+            return
+        }
+        if(skipGuard.outroDue(p.currentPosition,duration,skip.segments())) finishEpisode()
+    }
+
+    /** Intro skip check, run from the 1s tick; deliberately cheap and idempotent. */
+    private fun pollSkip() {
+        val p=player ?: return
+        if(!playbackReady || playError || p.playbackState!=Player.STATE_READY) return
+        val duration=p.duration; if(duration<=0) return
+        val skip=currentSkipSettings() ?: return
+        val position=p.currentPosition
+        if(!skipIntroSuppressed) {
+            val target=skipGuard.introTarget(position,duration,skip.segments())
+            if(target!=null) {
+                p.seekTo(target)
+                if(hud.visibility==View.VISIBLE) updatePlaybackText()
+                Toast.makeText(this,"已跳过片头 ${com.hongguotv.core.SkipSegments.describe(skip.introMs)}",Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+        if(skipGuard.outroDue(position,duration,skip.segments())) finishEpisode()
+    }
+
+    /** Outro reached: behave exactly like a natural episode end. */
+    private fun finishEpisode() {
+        val p=player ?: return
+        saveProgress(true)
+        if(sleepTimer.episodeEnded()) { stopForSleep(); return }
+        val data=detail ?: return
+        if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) {
+            playEpisode(episodeIndex+1)
+        } else {
+            requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"
+            if(hud.visibility==View.VISIBLE) updatePlaybackText()
+            else Toast.makeText(this,"本集已结束",Toast.LENGTH_SHORT).show()
+        }
     }
     private fun skipEpisode(direction: Int) {
         if(!foreground || screen!="player") return
@@ -3902,6 +3970,7 @@ class MainActivity: Activity() {
                     if(fresh.size<page.items.size) android.util.Log.i("HongguoTV","Danmaku deduplicated raw=${page.items.size} unique=${fresh.size}")
                     if(fresh.isNotEmpty()) {
                         val batch=fresh.map { it.timeMs to it.text }
+                        android.util.Log.i("HongguoTV","Danmaku append episode=$videoId count=${batch.size} range=${batch.minOf { it.first }/1000}..${batch.maxOf { it.first }/1000}s")
                         main.post {
                             if(danmakuOverlay!=null && screen=="player" && detail?.series?.id==seriesId &&
                                 detail?.episodes?.getOrNull(episodeIndex)==videoId) {
@@ -4037,7 +4106,7 @@ class MainActivity: Activity() {
             data.episodes.size,episodeIndex,
             library.playbackSpeed,library.maxQuality,actualQualityText(),library.frameMode,
             library.danmaku,library.danmakuSize,library.danmakuSpeed,library.danmakuRows,library.danmakuAlpha,
-            sleepTimer.label(),data.series.id,
+            sleepTimer.label(),library.skipIntro,data.series.id,
         ),::loadCover,
             { current,view,located -> tvTools.episodePicker(data.episodes.size,current,view,located) },
             { selected ->
@@ -4094,6 +4163,33 @@ class MainActivity: Activity() {
             { index ->
                 library.danmakuAlpha=index
                 danmakuOverlay?.restyle(currentDanmakuParams())
+            },
+            { value ->
+                val changed=library.skipIntro!=value.normalized()
+                library.skipIntro=value
+                if(changed) {
+                    skipIntroSuppressed=false
+                    applySkipWindow()
+                }
+            },
+            { intro,anchor,done ->
+                val current=currentPosition()
+                skipDialog?.dismiss()
+                skipDialog=SkipTimeDialog.show(this,intro,if(intro) library.skipIntro.introMs else library.skipIntro.outroMs,
+                    if(intro) current else (player?.duration?.takeIf { it>0 && it!=C.TIME_UNSET }?.let { d -> (d-current).coerceAtLeast(0) } ?: 0L)
+                ) { value ->
+                    library.skipIntro=library.skipIntro.let { if(intro) it.copy(introMs=value) else it.copy(outroMs=value) }
+                    done(value)
+                    skipIntroSuppressed=false
+                    applySkipWindow()
+                    if(anchor.isAttachedToWindow) anchor.requestFocus()
+                }.apply {
+                    setOnDismissListener {
+                        skipDialog=null
+                        if(anchor.isAttachedToWindow) anchor.requestFocus()
+                    }
+                    show()
+                }
             },
             { view -> if(view is TextView) showSleepPicker(view) },
             {

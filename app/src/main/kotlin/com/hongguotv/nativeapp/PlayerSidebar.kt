@@ -20,6 +20,7 @@ import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.RelatedWork
+import com.hongguotv.core.SkipSettings
 import com.hongguotv.core.VideoFrameMode
 
 enum class PlayerSidebarTab { EPISODES, SETTINGS }
@@ -40,6 +41,7 @@ data class PlayerSidebarState(
     val danmakuRows: Int,
     val danmakuAlpha: Int,
     val sleepLabel: String,
+    val skip: SkipSettings = SkipSettings(),
     val seriesId: String = "",
     val series: List<RelatedWork> = emptyList(),
 )
@@ -63,6 +65,8 @@ class PlayerSidebar(
     private val setDanmakuSpeed: (Int) -> Unit,
     private val setDanmakuRows: (Int) -> Unit,
     private val setDanmakuAlpha: (Int) -> Unit,
+    private val setSkip: (SkipSettings) -> Unit,
+    private val openSkipPicker: (Boolean, View, (Long) -> Unit) -> Unit,
     private val openSleep: (View) -> Unit,
     private val restart: () -> Unit,
     private val resetCapabilities: () -> Unit,
@@ -563,6 +567,8 @@ class PlayerSidebar(
             setFrameMode(value)
         }
 
+        rows += buildSkipGroup(body)
+
         body.addView(label("弹幕", 11f, accentSoft).apply { setPadding(0, dp(13), 0, dp(7)) })
         rows += settingRow(body, "显示", listOf("关闭", "开启"), if (state.danmaku) 1 else 0) {
             state = state.copy(danmaku = it == 1)
@@ -631,6 +637,134 @@ class PlayerSidebar(
         firstFocus = qualityChoices.getOrNull(PlaybackQuality.options.indexOf(state.quality))
             ?: rows.firstOrNull()?.firstOrNull()
         return rows
+    }
+
+    /** "片头片尾": one switch row plus two tappable time cards, matching design A. */
+    private fun buildSkipGroup(body: LinearLayout): List<MutableList<View>> {
+        val heading = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(13), 0, dp(7))
+        }
+        heading.addView(label("片头片尾", 11f, accentSoft))
+        heading.addView(
+            label("自动跳过，时间可调", 10.5f, muted).apply { setPadding(dp(8), 0, 0, 0) },
+        )
+        val scope = label("全部剧集", 10f, muted).apply {
+            setPadding(dp(8), dp(1), dp(8), dp(1))
+            background = TvStyle.shape(activity, Color.TRANSPARENT, TvStyle.outline, 9)
+        }
+        heading.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        heading.addView(scope, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+        body.addView(heading)
+
+        val switchRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(38)
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        switchRow.addView(label("自动跳过", 12f, muted), LinearLayout.LayoutParams(dp(76), -2))
+        var enabled = state.skip.enabled
+        val off = chip("关闭", selected = !enabled, compact = true, focusKey = "skip:off") {
+            if (enabled) {
+                enabled = false
+                state = state.copy(skip = state.skip.copy(enabled = false))
+                setSkip(state.skip)
+                render()
+                restoreFocusAfterRender()
+            }
+        }
+        val on = chip("开启", selected = enabled, compact = true, focusKey = "skip:on") {
+            if (!enabled) {
+                enabled = true
+                state = state.copy(skip = state.skip.copy(enabled = true))
+                setSkip(state.skip)
+                render()
+                restoreFocusAfterRender()
+            }
+        }
+        switchRow.addView(off, LinearLayout.LayoutParams(0, dp(30), 1f).apply { rightMargin = dp(5) })
+        switchRow.addView(on, LinearLayout.LayoutParams(0, dp(30), 1f))
+        body.addView(switchRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(2) })
+
+        val timeRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(38)
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        timeRow.addView(label("跳过时长", 12f, muted), LinearLayout.LayoutParams(dp(76), -2))
+        lateinit var introCard: View
+        lateinit var outroCard: View
+        fun cardValue(ms: Long) = if (ms <= 0L) "关闭" else com.hongguotv.core.SkipSegments.label(ms)
+        introCard = timeCard("片头", cardValue(state.skip.introMs), "skip:intro") { anchor ->
+            openSkipPicker(true, anchor) { value ->
+                state = state.copy(skip = state.skip.copy(introMs = value))
+                setSkip(state.skip)
+                if (dialog.isShowing) { render(); restoreFocusAfterRender() }
+            }
+        }
+        outroCard = timeCard("片尾", cardValue(state.skip.outroMs), "skip:outro") { anchor ->
+            openSkipPicker(false, anchor) { value ->
+                state = state.copy(skip = state.skip.copy(outroMs = value))
+                setSkip(state.skip)
+                if (dialog.isShowing) { render(); restoreFocusAfterRender() }
+            }
+        }
+        timeRow.addView(introCard, LinearLayout.LayoutParams(0, dp(30), 1f).apply { rightMargin = dp(5) })
+        timeRow.addView(outroCard, LinearLayout.LayoutParams(0, dp(30), 1f))
+        body.addView(timeRow, LinearLayout.LayoutParams(-1, -2))
+
+        val hint = label(
+            "每集只自动跳一次，按返回键可立刻回到片头。新剧沿用上次设置。",
+            10.5f,
+            muted,
+        ).apply { setPadding(dp(2), dp(6), 0, 0); setLineSpacing(0f, 1.3f) }
+        body.addView(hint)
+        return listOf(mutableListOf(off, on), mutableListOf(introCard, outroCard))
+    }
+
+    private fun timeCard(tag: String, value: String, focusKey: String, open: (View) -> Unit): View {
+        val tagView = label(tag, 12f, muted)
+        val valueView = label(value, 12f, accentSoft).apply { typeface = TvStyle.typeface(true) }
+        val chevron = label("›", 15f, muted)
+        val card = LinearLayout(activity).apply {
+            id = View.generateViewId()
+            this.tag = focusKey
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            minimumHeight = dp(30)
+            setPadding(dp(10), dp(4), dp(9), dp(4))
+            background = TvStyle.shape(activity, chipColor, TvStyle.outline, 11)
+            contentDescription = "$tag $value"
+        }
+        card.addView(tagView, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(7) })
+        card.addView(valueView, LinearLayout.LayoutParams(-2, -2))
+        card.addView(chevron, LinearLayout.LayoutParams(-2, -2).apply {
+            weight = 1f
+            gravity = Gravity.END
+        })
+        fun paint(focused: Boolean) {
+            card.background = TvStyle.shape(
+                activity,
+                if (focused) Color.WHITE else chipColor,
+                if (focused) Color.WHITE else TvStyle.outline,
+                11,
+                if (focused) 2f else 1f,
+            )
+            tagView.setTextColor(if (focused) Color.BLACK else muted)
+            valueView.setTextColor(if (focused) Color.BLACK else accentSoft)
+            chevron.setTextColor(if (focused) Color.BLACK else muted)
+        }
+        card.setOnFocusChangeListener { _, focused ->
+            paint(focused)
+            if (focused) lastFocusTag = focusKey
+        }
+        card.setOnClickListener { open(card) }
+        return card
     }
 
     private fun wireNavigation(tabs: LinearLayout, rows: List<MutableList<View>>) {
