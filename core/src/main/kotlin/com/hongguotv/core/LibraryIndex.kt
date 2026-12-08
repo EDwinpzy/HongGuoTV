@@ -17,6 +17,7 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
     private var searchRows = data.searches.take(20)
     private var updateRows = updates.filterKeys { it in favoriteIds }
     private var updateCount = updateRows.values.count { it.added > 0 }
+    private var skipRows = data.skipBySeries.toMutableMap()
     var settings = data.settings
 
     fun favorites() = favoriteRows
@@ -25,6 +26,21 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
     fun queued(id: String) = id in laterIds
     fun history() = historyRows
     fun progress(id: String) = progressById[id]
+    private fun defaultSkip() = settings.skipSettings().copy(enabled = false)
+    fun skip(seriesId: String): SkipSettings = skipRows[seriesId] ?: defaultSkip()
+    fun setSkip(seriesId: String, value: SkipSettings): Boolean {
+        if (seriesId.isBlank()) return false
+        val next = value.normalized()
+        if (next == skip(seriesId)) return false
+        if (next == defaultSkip()) {
+            skipRows.remove(seriesId)
+        } else {
+            if (skipRows.size >= 1000 && seriesId !in skipRows) skipRows.remove(skipRows.keys.first())
+            skipRows[seriesId] = next
+        }
+        return true
+    }
+    fun skipOverrides() = skipRows.toMap()
     fun watched(id: String) = id in watchedIds
     fun watched() = watchedIds
     fun hidden() = hiddenIds
@@ -84,7 +100,7 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
         updateCount += (if (next.added > 0) 1 else 0) - (if ((previous?.added ?: 0) > 0) 1 else 0)
         return true
     }
-    fun snapshot() = BackupData(favoriteRows, historyRows, watchedIds, searchRows, settings, laterRows, hiddenIds)
+    fun snapshot() = BackupData(favoriteRows, historyRows, watchedIds, searchRows, settings, laterRows, hiddenIds, skipRows.toMap())
 }
 
 /** Keeps the native-library-v1 disk keys and rich local metadata compatible with older APKs. */
@@ -115,11 +131,19 @@ object LibraryDisk {
             DanmakuPrefs.normalize((values["danmakuAlpha"] as? Number)?.toInt() ?: 1, DanmakuPrefs.alphas.size),
             values["filterPortrait"] as? Boolean ?: false,
             values["filterThemes"] as? Boolean ?: false,
-            values["skipIntro"] as? Boolean ?: true,
+            values["skipIntro"] as? Boolean ?: false,
             SkipSegments.normalize((values["skipIntroMs"] as? Number)?.toLong() ?: SkipSegments.DEFAULT_INTRO_MS),
             SkipSegments.normalize((values["skipOutroMs"] as? Number)?.toLong() ?: SkipSegments.DEFAULT_OUTRO_MS))
+        val skipBySeries = runCatching {
+            val raw = JSONObject(values["skipBySeries"] as? String ?: "{}")
+            raw.keys().asSequence().mapNotNull { id ->
+                if (!id.matches(Regex("[0-9]{1,30}"))) return@mapNotNull null
+                val entry = raw.optJSONObject(id) ?: return@mapNotNull null
+                SkipSettings.decode(entry.toString())?.let { id to it }
+            }.toMap()
+        }.getOrDefault(emptyMap())
         return LibraryIndex(BackupData(series("favorites"), history, ids("watched"),
-            SearchHistory.decode(values["searches"] as? String ?: "[]"), settings, series("later"), ids("hidden")), updates)
+            SearchHistory.decode(values["searches"] as? String ?: "[]"), settings, series("later"), ids("hidden"), skipBySeries), updates)
     }
     fun series(rows: List<Series>) = JSONArray(rows.map { it.toJson() }).toString()
     fun history(rows: List<BackupProgress>) = JSONArray(rows.map { p ->
@@ -127,4 +151,9 @@ object LibraryDisk {
             .put("position", p.position).put("duration", p.duration).put("completed", p.completed).put("updatedAt", p.updatedAt)
     }).toString()
     fun updates(rows: Map<String, FavoriteUpdate>) = JSONObject().also { result -> rows.forEach { (id, update) -> result.put(id, update.json()) } }.toString()
+    fun skips(rows: Map<String, SkipSettings>) = JSONObject().also { result ->
+        rows.forEach { (id, value) ->
+            if (id.matches(Regex("[0-9]{1,30}")) && result.length() < 1000) result.put(id, value.normalized().json())
+        }
+    }.toString()
 }

@@ -142,6 +142,7 @@ class Library(context: Context) {
                 "searches" -> state.searches().let { rows -> { SearchHistory.encode(rows) } }
                 "watched" -> state.watched().let { ids -> { ids } }
                 "hidden" -> state.hidden().let { ids -> { ids } }
+                "skipBySeries" -> state.skipOverrides().let { rows -> { LibraryDisk.skips(rows) } }
                 else -> error("Unknown library partition")
             }
         }
@@ -263,24 +264,11 @@ class Library(context: Context) {
     var frameMode: VideoFrameMode
         get() = state().settings.frame
         set(value) { if (value != frameMode) { state().settings = state().settings.copy(frame = value); put("frameMode", value.name) } }
-    /** Global default for intro/outro skipping; a series may override it locally. */
-    var skipIntro: SkipSettings
-        get() = state().settings.skipSettings()
-        set(value) {
-            val next = value.normalized()
-            if (next != skipIntro) {
-                state().settings = state().settings.copy(
-                    skipIntro = next.enabled,
-                    skipIntroMs = next.introMs,
-                    skipOutroMs = next.outroMs,
-                )
-                writes.submit(mapOf(
-                    "skipIntro" to { next.enabled },
-                    "skipIntroMs" to { next.introMs },
-                    "skipOutroMs" to { next.outroMs },
-                ))
-            }
-        }
+    /** Per-series intro/outro settings; new series start disabled. */
+    fun skipSettings(seriesId: String) = state().skip(seriesId)
+    fun setSkipSettings(seriesId: String, value: SkipSettings) {
+        if (state().setSkip(seriesId, value)) persist("skipBySeries")
+    }
     var rankBoard: RankBoard
         get() = state().settings.rankBoard
         set(value) { if (value != rankBoard) { state().settings = state().settings.copy(rankBoard = value); put("rankBoard", value.storedValue) } }
@@ -288,7 +276,7 @@ class Library(context: Context) {
     fun restore(incoming: BackupData, restoreSettings: Boolean) {
         val merged = LibraryBackup.merge(snapshot(), incoming, restoreSettings)
         index = LibraryIndex(merged, state().updates())
-        persist("favorites", "later", "progress", "watched", "hidden", "searches", "favoriteUpdates")
+        persist("favorites", "later", "progress", "watched", "hidden", "searches", "favoriteUpdates", "skipBySeries")
         writes.submit(mapOf("quality" to { merged.settings.quality }, "playbackSpeed" to { merged.settings.speed },
             "autoNext" to { merged.settings.autoNext }, "contentType" to { merged.settings.type.storedValue }, "frameMode" to { merged.settings.frame.name },
             "rankBoard" to { merged.settings.rankBoard.storedValue }, "danmaku" to { merged.settings.danmaku },
@@ -296,7 +284,8 @@ class Library(context: Context) {
             "danmakuRows" to { merged.settings.danmakuRows }, "danmakuAlpha" to { merged.settings.danmakuAlpha },
             "filterPortrait" to { merged.settings.filterPortrait }, "filterThemes" to { merged.settings.filterThemes },
             "skipIntro" to { merged.settings.skipIntro }, "skipIntroMs" to { merged.settings.skipIntroMs },
-            "skipOutroMs" to { merged.settings.skipOutroMs }))
+            "skipOutroMs" to { merged.settings.skipOutroMs },
+            "skipBySeries" to { LibraryDisk.skips(merged.skipBySeries) }))
         flush()
     }
     /** Requests prompt background commit, without lifecycle-thread disk waits. */

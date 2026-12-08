@@ -28,6 +28,16 @@ class LibraryBackupTest {
         assertFalse(legacy.settings.filterPortrait)
         assertFalse(legacy.settings.filterThemes)
     }
+    @Test fun `per-series skip settings round trip and follow restore settings`() {
+        val original=data().copy(skipBySeries=mapOf("1" to SkipSettings(true,30_000L,8_000L)))
+        assertEquals(original,LibraryBackup.decode(LibraryBackup.encode(original)))
+        assertFalse(original.settings.skipSettings().enabled)
+        val incoming=data().copy(skipBySeries=mapOf("2" to SkipSettings(true,12_000L,4_000L)))
+        assertEquals(original.skipBySeries,LibraryBackup.merge(original,incoming,false).skipBySeries)
+        val merged=LibraryBackup.merge(original,incoming,true)
+        assertEquals(setOf("1","2"),merged.skipBySeries.keys)
+        assertEquals(30_000L,merged.skipBySeries.getValue("1").introMs)
+    }
     @Test fun `merge retains newer progress and watched state unless imported progress is newer`() {
         val local=data(); val incoming=data().copy(favorites=listOf(series("2"),series("1")),history=listOf(progress("1",50),progress("2",200)),watched=emptySet(),settings=BackupSettings(480,2f))
         val merged=LibraryBackup.merge(local,incoming,false)

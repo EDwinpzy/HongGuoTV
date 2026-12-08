@@ -8,12 +8,12 @@ import java.net.URI
 data class BackupProgress(val series: Series,val episodeId: String,val episodeIndex: Int,val position: Long,val duration: Long,val completed: Boolean,val updatedAt: Long) {
     fun json()=JSONObject().put("series",LibraryBackup.seriesJson(series)).put("episodeId",episodeId).put("episodeIndex",episodeIndex).put("position",position).put("duration",duration).put("completed",completed).put("updatedAt",updatedAt)
 }
-data class BackupSettings(val quality: Int=1080,val speed: Float=1f,val autoNext: Boolean=true,val type: ContentType=ContentType.COMIC,val frame: VideoFrameMode=VideoFrameMode.FIT,val rankBoard: RankBoard=RankBoard.COMIC,val danmaku: Boolean=false,val danmakuSize: Int=1,val danmakuSpeed: Int=1,val danmakuRows: Int=1,val danmakuAlpha: Int=1,val filterPortrait: Boolean=false,val filterThemes: Boolean=false,val skipIntro: Boolean=true,val skipIntroMs: Long=SkipSegments.DEFAULT_INTRO_MS,val skipOutroMs: Long=SkipSegments.DEFAULT_OUTRO_MS) {
+data class BackupSettings(val quality: Int=1080,val speed: Float=1f,val autoNext: Boolean=true,val type: ContentType=ContentType.COMIC,val frame: VideoFrameMode=VideoFrameMode.FIT,val rankBoard: RankBoard=RankBoard.COMIC,val danmaku: Boolean=false,val danmakuSize: Int=1,val danmakuSpeed: Int=1,val danmakuRows: Int=1,val danmakuAlpha: Int=1,val filterPortrait: Boolean=false,val filterThemes: Boolean=false,val skipIntro: Boolean=false,val skipIntroMs: Long=SkipSegments.DEFAULT_INTRO_MS,val skipOutroMs: Long=SkipSegments.DEFAULT_OUTRO_MS) {
     fun json()=JSONObject().put("quality",quality).put("speed",speed.toDouble()).put("autoNext",autoNext).put("type",type.storedValue).put("frame",frame.name).put("rankBoard",rankBoard.storedValue).put("danmaku",danmaku).put("danmakuSize",DanmakuPrefs.normalize(danmakuSize,DanmakuPrefs.textSizes.size)).put("danmakuSpeed",DanmakuPrefs.normalize(danmakuSpeed,DanmakuPrefs.travelSecs.size)).put("danmakuRows",DanmakuPrefs.normalize(danmakuRows,DanmakuPrefs.rowCounts.size)).put("danmakuAlpha",DanmakuPrefs.normalize(danmakuAlpha,DanmakuPrefs.alphas.size)).put("filterPortrait",filterPortrait).put("filterThemes",filterThemes).put("skipIntro",skipIntro).put("skipIntroMs",SkipSegments.normalize(skipIntroMs)).put("skipOutroMs",SkipSegments.normalize(skipOutroMs))
     /** The effective skip configuration this settings block describes. */
     fun skipSettings()=SkipSettings(skipIntro,skipIntroMs,skipOutroMs).normalized()
 }
-data class BackupData(val favorites: List<Series>,val history: List<BackupProgress>,val watched: Set<String>,val searches: List<RecentSearch>,val settings: BackupSettings,val later: List<Series> = emptyList(),val hidden: Set<String> = emptySet())
+data class BackupData(val favorites: List<Series>,val history: List<BackupProgress>,val watched: Set<String>,val searches: List<RecentSearch>,val settings: BackupSettings,val later: List<Series> = emptyList(),val hidden: Set<String> = emptySet(),val skipBySeries: Map<String, SkipSettings> = emptyMap())
 
 object LibraryBackup {
     const val MAX_BYTES=2*1024*1024
@@ -30,7 +30,9 @@ object LibraryBackup {
             .put("later",JSONArray(data.later.map(::seriesJson))).put("hidden",JSONArray(data.hidden.toList()))
             .put("favorites",JSONArray(data.favorites.map(::seriesJson))).put("history",JSONArray(data.history.map { it.json() }))
             .put("watched",JSONArray(data.watched.intersect((data.favorites.map { it.id }+data.history.map { it.series.id }).toSet()).take(500)))
-            .put("searches",JSONArray(SearchHistory.encode(data.searches.map { it.copy(query=cleanText(it.query,80)) }))).put("settings",data.settings.json()).toString()
+            .put("searches",JSONArray(SearchHistory.encode(data.searches.map { it.copy(query=cleanText(it.query,80)) })))
+            .put("skipBySeries",JSONObject().also { result -> data.skipBySeries.entries.take(1000).forEach { (id,value) -> if(idPattern.matches(id)) result.put(id,value.normalized().json()) } })
+            .put("settings",data.settings.json()).toString()
         require(result.toByteArray(Charsets.UTF_8).size<=MAX_BYTES) { "备份超过 2 MB 限制" }
         return result
     }
@@ -86,10 +88,17 @@ object LibraryBackup {
         val danmakuAlpha=DanmakuPrefs.normalize(settings.optInt("danmakuAlpha",1),DanmakuPrefs.alphas.size)
         val filterPortrait=settings.optBoolean("filterPortrait",false)
         val filterThemes=settings.optBoolean("filterThemes",false)
-        val skipIntro=settings.optBoolean("skipIntro",true)
+        val skipIntro=settings.optBoolean("skipIntro",false)
         val skipIntroMs=SkipSegments.normalize(settings.optLong("skipIntroMs",SkipSegments.DEFAULT_INTRO_MS))
         val skipOutroMs=SkipSegments.normalize(settings.optLong("skipOutroMs",SkipSegments.DEFAULT_OUTRO_MS))
-        return BackupData(favorites,history,watchedIds,searches,BackupSettings(quality,speed.toFloat(),autoNext,type,frame,rankBoard,danmaku,danmakuSize,danmakuSpeed,danmakuRows,danmakuAlpha,filterPortrait,filterThemes,skipIntro,skipIntroMs,skipOutroMs),later,hiddenIds)
+        val skipBySeries=if(o.has("skipBySeries")) {
+            val raw=o.getJSONObject("skipBySeries"); require(raw.length()<=1000) { "跳过设置数量超过上限" }
+            raw.keys().asSequence().associateWith { seriesId ->
+                id(seriesId)
+                SkipSettings.decode(raw.getJSONObject(seriesId).toString()) ?: error("跳过设置无效")
+            }
+        } else emptyMap()
+        return BackupData(favorites,history,watchedIds,searches,BackupSettings(quality,speed.toFloat(),autoNext,type,frame,rankBoard,danmaku,danmakuSize,danmakuSpeed,danmakuRows,danmakuAlpha,filterPortrait,filterThemes,skipIntro,skipIntroMs,skipOutroMs),later,hiddenIds,skipBySeries)
     }
     /** Existing favorites stay first; only newer imported progress replaces a local record. */
     fun merge(local: BackupData,incoming: BackupData,restoreSettings: Boolean): BackupData {
@@ -106,6 +115,7 @@ object LibraryBackup {
         incoming.watched.filter { id -> id !in records && local.favorites.none { it.id==id } }.forEach { watched.add(it) }
         val history=records.values.sortedByDescending { it.updatedAt }.take(200)
         val retained=(favorites.map { it.id }+history.map { it.series.id }).toSet()
-        return BackupData(favorites,history,watched.intersect(retained).take(500).toSet(),(local.searches+incoming.searches).distinct().take(20),if(restoreSettings) incoming.settings else local.settings,(local.later+incoming.later).distinctBy { it.id }.take(100),(local.hidden+incoming.hidden).take(500).toSet())
+        val skipBySeries=if(restoreSettings) (local.skipBySeries+incoming.skipBySeries).entries.toList().takeLast(1000).associate { it.key to it.value } else local.skipBySeries
+        return BackupData(favorites,history,watched.intersect(retained).take(500).toSet(),(local.searches+incoming.searches).distinct().take(20),if(restoreSettings) incoming.settings else local.settings,(local.later+incoming.later).distinctBy { it.id }.take(100),(local.hidden+incoming.hidden).take(500).toSet(),skipBySeries)
     }
 }
