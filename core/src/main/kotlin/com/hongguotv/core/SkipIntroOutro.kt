@@ -35,7 +35,7 @@ data class SkipSegments(
 
 /** One series' effective skip configuration. */
 data class SkipSettings(
-    val enabled: Boolean = true,
+    val enabled: Boolean = false,
     val introMs: Long = SkipSegments.DEFAULT_INTRO_MS,
     val outroMs: Long = SkipSegments.DEFAULT_OUTRO_MS,
 ) {
@@ -57,7 +57,7 @@ data class SkipSettings(
             if (raw.isNullOrBlank()) return null
             val o = JSONObject(raw)
             SkipSettings(
-                o.optBoolean("on", true),
+                o.optBoolean("on", false),
                 SkipSegments.normalize(o.optLong("intro", SkipSegments.DEFAULT_INTRO_MS)),
                 SkipSegments.normalize(o.optLong("outro", SkipSegments.DEFAULT_OUTRO_MS)),
             )

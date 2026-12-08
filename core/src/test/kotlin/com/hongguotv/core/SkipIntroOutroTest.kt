@@ -22,6 +22,8 @@ class SkipIntroOutroTest {
         assertEquals(SkipSegments.MAX_MS, clamped.introMs)
         assertEquals(0L, clamped.outroMs)
         assertEquals(clamped, SkipSettings.decode(clamped.json().toString()))
+        assertFalse(SkipSettings().enabled)
+        assertFalse(SkipSettings.decode("{}")!!.enabled)
         assertNull(SkipSettings.decode(null))
         assertNull(SkipSettings.decode("not json"))
     }

@@ -43,6 +43,23 @@ class LibraryIndexTest {
         assertEquals(9000L, state.history().first().position)
     }
 
+    @Test fun `skip settings are disabled by default and isolated per series`() {
+        val state = LibraryIndex(data())
+        assertFalse(state.skip("1").enabled)
+        assertEquals(SkipSegments.DEFAULT_INTRO_MS, state.skip("1").introMs)
+        assertTrue(state.setSkip("1", SkipSettings(true, 30_000L, 8_000L)))
+        assertTrue(state.skip("1").enabled)
+        assertEquals(30_000L, state.skip("1").introMs)
+        assertFalse(state.skip("2").enabled)
+        val decoded = LibraryDisk.decode(mapOf("skipBySeries" to LibraryDisk.skips(state.skipOverrides())))
+        assertEquals(state.skip("1"), decoded.skip("1"))
+        assertFalse(decoded.skip("2").enabled)
+        assertTrue(state.setSkip("1", SkipSettings(false)))
+        assertFalse("1" in state.skipOverrides())
+        val legacyGlobal = LibraryIndex(BackupData(emptyList(), emptyList(), emptySet(), emptyList(), BackupSettings(skipIntro = true)))
+        assertFalse(legacyGlobal.skip("9").enabled)
+    }
+
     @Test fun `history and favorite eviction remove corresponding indexes`() {
         val state = LibraryIndex(data(), (1..500).associate { "$it" to FavoriteUpdate(81, 80, 1) })
         assertEquals(500, state.updatedFavorites())

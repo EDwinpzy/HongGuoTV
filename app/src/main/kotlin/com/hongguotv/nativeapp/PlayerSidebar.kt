@@ -650,7 +650,7 @@ class PlayerSidebar(
         heading.addView(
             label("自动跳过，时间可调", 10.5f, muted).apply { setPadding(dp(8), 0, 0, 0) },
         )
-        val scope = label("全部剧集", 10f, muted).apply {
+        val scope = label("本剧", 10f, muted).apply {
             setPadding(dp(8), dp(1), dp(8), dp(1))
             background = TvStyle.shape(activity, Color.TRANSPARENT, TvStyle.outline, 9)
         }
@@ -717,7 +717,7 @@ class PlayerSidebar(
         body.addView(timeRow, LinearLayout.LayoutParams(-1, -2))
 
         val hint = label(
-            "每集只自动跳一次，按返回键可立刻回到片头。新剧沿用上次设置。",
+            "只对当前剧集生效，新剧默认关闭。每集只自动跳一次，按返回键可立刻回到片头。",
             10.5f,
             muted,
         ).apply { setPadding(dp(2), dp(6), 0, 0); setLineSpacing(0f, 1.3f) }

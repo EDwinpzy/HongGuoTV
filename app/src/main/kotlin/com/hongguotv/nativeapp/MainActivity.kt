@@ -3700,9 +3700,9 @@ class MainActivity: Activity() {
 
     /** Effective skip config for the episode on screen, or null when it should not run. */
     private fun currentSkipSettings(): com.hongguotv.core.SkipSettings? {
-        if(detail==null) return null
+        val data=detail ?: return null
         if(screen!="player" || recommendationFeedMode || playError) return null
-        val settings=library.skipIntro
+        val settings=library.skipSettings(data.series.id)
         return settings.takeIf { it.enabled }
     }
 
@@ -4107,7 +4107,7 @@ class MainActivity: Activity() {
             data.episodes.size,episodeIndex,
             library.playbackSpeed,library.maxQuality,actualQualityText(),library.frameMode,
             library.danmaku,library.danmakuSize,library.danmakuSpeed,library.danmakuRows,library.danmakuAlpha,
-            sleepTimer.label(),library.skipIntro,data.series.id,
+            sleepTimer.label(),library.skipSettings(data.series.id),data.series.id,
         ),::loadCover,
             { current,view,located -> tvTools.episodePicker(data.episodes.size,current,view,located) },
             { selected ->
@@ -4166,8 +4166,9 @@ class MainActivity: Activity() {
                 danmakuOverlay?.restyle(currentDanmakuParams())
             },
             { value ->
-                val changed=library.skipIntro!=value.normalized()
-                library.skipIntro=value
+                val next=value.normalized()
+                val changed=library.skipSettings(data.series.id)!=next
+                library.setSkipSettings(data.series.id,next)
                 if(changed) {
                     skipIntroSuppressed=false
                     applySkipWindow()
@@ -4175,11 +4176,12 @@ class MainActivity: Activity() {
             },
             { intro,anchor,done ->
                 val current=currentPosition()
+                val skip=library.skipSettings(data.series.id)
                 skipDialog?.dismiss()
-                skipDialog=SkipTimeDialog.show(this,intro,if(intro) library.skipIntro.introMs else library.skipIntro.outroMs,
+                skipDialog=SkipTimeDialog.show(this,intro,if(intro) skip.introMs else skip.outroMs,
                     if(intro) current else (player?.duration?.takeIf { it>0 && it!=C.TIME_UNSET }?.let { d -> (d-current).coerceAtLeast(0) } ?: 0L)
                 ) { value ->
-                    library.skipIntro=library.skipIntro.let { if(intro) it.copy(introMs=value) else it.copy(outroMs=value) }
+                    library.setSkipSettings(data.series.id,skip.let { if(intro) it.copy(introMs=value) else it.copy(outroMs=value) })
                     done(value)
                     skipIntroSuppressed=false
                     applySkipWindow()

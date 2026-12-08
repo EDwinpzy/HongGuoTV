@@ -1429,6 +1429,8 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 
 产物 SHA-256：`app-release.apk` `07E83BFA4B8BAE5455B69568420880A304861F78EBC5E4BA909EA4ECA8CA5438`；`app-release.aab` `2844BDEEE2717B3043962C3CA58093EF061E8430B87CC624455F03BB8667F88D`。
 
+> 后续 `1.1.41` 已改为默认关闭并按剧集保存；本节保留为 `1.1.39` 历史记录。
+
 ## 2026-12-08 弹幕后段消失修复
 
 用户反馈“弹幕经常到后面就没有了”。用 JVM 直连探针逐窗口拉取同一集（`视频 7677804745699888153`，180 秒窗口），对比两种排序：
@@ -1474,3 +1476,26 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 设备输入均为 ADB 注入的方向键/OK/MENU/媒体键，不是物理遥控器。
 
 产物 SHA-256：`app-release.apk` `B27E334A64F002F2AA0A7C268EAD3FE57A7FA5745F36CDF32C4513947ACFDB22`；`app-release.aab` `05E26130FBCA4C5887E5A9B1C26A1CE7E3EBAD74AB5FDE5DE78F691EC35298C7`。APK 已确认 `versionName=1.1.40`、`versionCode=10140`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。
+
+## 2026-12-08 片头片尾按剧集保存
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.41（versionCode 10141） |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB 注入方向键、OK、MENU 和媒体键；不是物理遥控器 |
+
+`1.1.41` 将片头片尾从全局配置改为按剧集保存：新剧默认关闭，首次打开显示 `本剧 / 关闭 / 片头 00:15 / 片尾 00:05`；每部剧的开关、片头和片尾时长独立持久化。旧的全局设置只保留时间作为新剧起点，不会自动为所有剧开启；本地索引与备份新增 `skipBySeries`，旧备份缺少该字段时仍按默认关闭读取。
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| S621 默认关闭 | PASS | 无双公子谋第五季首次打开侧栏，`本剧` 标记可见，`自动跳过` 选中 `关闭`，时长为 `00:15` / `00:05` |
+| S621 单剧自定义 | PASS | 第五季开启并保存自定义片头/片尾值；强制停止并重新启动后仍保持开启和该剧自定义值 |
+| S621 剧间隔离 | PASS | 切到无双公子谋第四季，侧栏仍显示 `本剧 / 关闭 / 00:15 / 00:05`，没有继承第五季设置 |
+| 索引与备份 | PASS（定向单测） | `SkipIntroOutroTest` 默认关闭断言、`LibraryIndexTest` 按剧集隔离/持久化断言、`LibraryBackupTest` 按剧集备份恢复断言通过 |
+| 全量测试 | SKIPPED | 按用户要求直接合并发布，未等待联网探针测试 |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL |
+
+设备输入均为 ADB 注入的方向键/OK/MENU/媒体键，不是物理遥控器。
+
+产物 SHA-256：`app-release.apk` `AC7CF99C570C91C3F496491F9D3D8B25B083CD0765B22A1E47882DC518392931`；`app-release.aab` `CC1EAA76B421EE1F019589C90426D879560281B4B425B7736932291236A1561D`。APK 已确认 `versionName=1.1.41`、`versionCode=10141`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。
