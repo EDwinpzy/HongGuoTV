@@ -3930,8 +3930,9 @@ class MainActivity: Activity() {
                     }
                     val request=fetchPlan.request()
                     val page=try {
-                        repository.danmakuPage(videoId,seriesId,request.timeMs,duration,request.cursor)
+                        repository.danmakuPage(videoId,seriesId,request.timeMs,duration,request.cursor,emptyPageRetries)
                     } catch(e: Exception) {
+                        if(emptyPageRetries in 1 until DANMAKU_EMPTY_PAGE_RETRIES) emptyPageRetries++
                         failures++
                         val delayMs=minOf(15_000L,2_000L*failures)
                         android.util.Log.w(
@@ -3959,7 +3960,7 @@ class MainActivity: Activity() {
                         Thread.sleep(delayMs)
                         continue
                     }
-                    if(page.items.isNotEmpty()) emptyPageRetries=0
+                    emptyPageRetries=0
                     val fresh=buildList {
                         for(item in page.items) {
                             if(!seen.add(item.id)) continue
@@ -3978,7 +3979,7 @@ class MainActivity: Activity() {
                             }
                         }
                     }
-                    val advance=fetchPlan.next(page,danmakuPlayheadMs)
+                    val advance=fetchPlan.next(page,danmakuPlayheadMs,duration)
                     android.util.Log.i("HongguoTV","Danmaku window=${request.timeMs/1000}s items=${fresh.size} next=${page.nextCursorMs/1000}s cursor=${page.cursor.isNotEmpty()} more=${page.hasMore} duration=${duration/1000}s")
                     if(advance==null) {
                         android.util.Log.i("HongguoTV","Danmaku fetch reached duration episode=$videoId window=${request.timeMs/1000}s duration=${duration/1000}s")

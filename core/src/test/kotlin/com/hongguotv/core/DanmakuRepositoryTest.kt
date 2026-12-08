@@ -85,5 +85,21 @@ class DanmakuRepositoryTest {
         assertEquals(0, page.total)
         assertEquals(1, page.windowCommentCount)
         assertTrue(page.isEmptyButHasComments())
+        val laterPage = DanmakuRepository(http, AppApiTransport(http)).page("123", "456", 32_000, 60_000)
+        assertEquals(9, laterPage.windowCommentCount)
+        assertEquals(listOf(0L, 30_000L), laterPage.populatedWindowOffsetsMs)
+    }
+
+    @Test fun `empty page retry uses another host without a stale cursor`() {
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val payload = JSONObject(okio.Buffer().also(request.body!!::writeTo).readUtf8())
+            assertEquals("api5-normal-sinfonlinea.fqnovel.com", request.url.host)
+            assertEquals("", payload.getString("cursor"))
+            assertEquals(30_000L, payload.getJSONObject("business_param").getLong("start_offset_time"))
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("""{"code":0,"data":{}}""".toResponseBody()).build()
+        }.build()
+        DanmakuRepository(http, AppApiTransport(http)).page("123", "456", 30_000, 60_000, "old-cursor", 1)
     }
 }
