@@ -1499,3 +1499,28 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 设备输入均为 ADB 注入的方向键/OK/MENU/媒体键，不是物理遥控器。
 
 产物 SHA-256：`app-release.apk` `AC7CF99C570C91C3F496491F9D3D8B25B083CD0765B22A1E47882DC518392931`；`app-release.aab` `CC1EAA76B421EE1F019589C90426D879560281B4B425B7736932291236A1561D`。APK 已确认 `versionName=1.1.41`、`versionCode=10141`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。
+
+## 2026-12-11 自动续播下一季
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.42（versionCode 10142） |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB 注入方向键、OK、快进键；不是物理遥控器 |
+
+`1.1.42` 在“自动连播”开启时补齐季间续播：最后一集进入 READY 后后台预取官方相关作品，只有 `RelatedWorks.nextSeason()` 判定为唯一、连续、可播放的同名下一季时才启动；本集自然结束或片尾跳过触发结束后直接切到下一季第 1 集，不额外跳详情页。预取失败、下一季不唯一或待上线时仍停在“本季已结束”，不猜剧。
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | PASS | `RelatedWorksTest` 10 项通过（唯一连续可播放判定、重复/跳季/待上线拒绝） |
+| 全量 core 测试 | 1 项环境失败 | 317 项中仅既有联网探针 `Ep46DiagTest` 失败：`IOException: 内容请求失败（HTTP 444）`，与本次改动无关 |
+| 编译 | PASS | `:app:compileDebugKotlin` BUILD SUCCESSFUL |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL |
+| 签名与版本 | PASS | `aapt2` 读取 `versionName=1.1.42`、`versionCode=10142`；`apksigner` 证书 SHA-256 `403bddbe...13a5`，与已发布版本一致 |
+| S621 覆盖安装 | PASS | `install -r` 返回 Success；`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留 |
+| S621 预取下一季 | PASS | 播放《天策大唐》第 81 集（末集）时日志出现 `Next season ready series=7700828865601489944 title=天策大唐第二季` |
+| S621 自动切季 | PASS | 第 81 集结束后日志出现 `Next season autoplay series=7700828865601489944 title=天策大唐第二季 episodes=117`，随后 `Playback first frame episode=1 ... elapsedMs=2545`，画面进入第二季第 1 集 |
+
+设备输入均为 ADB 注入的方向键/OK/快进键，不是物理遥控器。本轮未遍历所有剧集的季信息，也未验证无下一季/多候选时的实机停留表现；这些分支由 `RelatedWorksTest` 覆盖。
+
+产物 SHA-256：`app-release.apk` `1A5708DE72782925169CBA9D06C11D0ABF7EF7A65B9A8372771D3E5003EC39F7`；`app-release.aab` `E5D911C2365CFAC0E1834684A53107910AAFA02A4E6AFB517CF4E9D4F48F3653`。
