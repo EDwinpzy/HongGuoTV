@@ -301,6 +301,12 @@ class MainActivity: Activity() {
     private var favoriteCheck: TextView?=null
     private var playerSidebar: PlayerSidebar?=null
     private var playerSeriesJob: java.util.concurrent.Future<*>?=null
+    private var nextSeasonJob: java.util.concurrent.Future<*>?=null
+    private var nextSeasonPrepared: Detail?=null
+    private var nextSeasonPreparedFor: String?=null
+    private var nextSeasonProbedFor: String?=null
+    private var nextSeasonStarting=false
+    private var nextSeasonAwaitingStart=false
     private val recovery=RecoveryBudget()
     private var retryPending=false
     private var autoRecovery=false
@@ -2862,6 +2868,11 @@ class MainActivity: Activity() {
         val playQuality=qualityOverride ?: if(recommendationFeedMode) recommendationQuality else library.maxQuality
         val selectedKey="${data.episodes[selectedIndex]}:$playQuality"
         stopPrefetch()
+        if(selectedIndex!=data.episodes.lastIndex) {
+            nextSeasonJob?.cancel(true); nextSeasonJob=null
+            nextSeasonPrepared=null; nextSeasonPreparedFor=null; nextSeasonProbedFor=null
+            nextSeasonStarting=false; nextSeasonAwaitingStart=false
+        }
         val prepared=if(!recovering) preparedEpisodes.remove(selectedKey) else null
         val prefetched=prepared?.opened
         if(saveCurrent) saveProgress()
@@ -3140,6 +3151,7 @@ class MainActivity: Activity() {
                             main.postDelayed(watchdog, 12_000L)
                         }
                         if(firstReady) { firstReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
+                        if(episodeIndex==data.episodes.lastIndex) prefetchNextSeason(data)
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
                     if(state==Player.STATE_BUFFERING) {
@@ -3171,6 +3183,7 @@ class MainActivity: Activity() {
                             }
                         }
                         else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
+                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext) continueNextSeason(p)
                         else {
                             requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"
                             if(hud.visibility==View.VISIBLE) updatePlaybackText()
@@ -3749,11 +3762,127 @@ class MainActivity: Activity() {
         val data=detail ?: return
         if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) {
             playEpisode(episodeIndex+1)
+        } else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex==data.episodes.lastIndex) {
+            continueNextSeason(p)
         } else {
             requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"
             if(hud.visibility==View.VISIBLE) updatePlaybackText()
             else Toast.makeText(this,"本集已结束",Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /** Last episode ended: only a unique official next season is auto-started. */
+    private fun continueNextSeason(p: Player) {
+        if(nextSeasonStarting) return
+        val data=detail ?: return
+        val prepared=nextSeasonPrepared
+        if(prepared!=null && nextSeasonPreparedFor==data.series.id) {
+            startNextSeason(prepared)
+            return
+        }
+        nextSeasonStarting=true
+        p.pause()
+        playbackText.text="本季已结束 · 正在查找下一季…"
+        if(hud.visibility==View.VISIBLE) updatePlaybackText()
+        else Toast.makeText(this,"本季已结束，正在查找下一季…",Toast.LENGTH_SHORT).show()
+        if(nextSeasonJob?.isDone==false) {
+            nextSeasonAwaitingStart=true
+            return
+        }
+        val seriesId=data.series.id
+        val contentType=data.contentType
+        nextSeasonJob?.cancel(true)
+        nextSeasonJob=null
+        nextSeasonJob=relatedWorker.submit {
+            val next=runCatching {
+                val work=RelatedWorks.nextSeason(data.series,repository.related(seriesId))
+                work?.let { it to repository.detail(it.series.id,contentType) }
+            }.getOrNull()
+            main.post {
+                if(isDestroyed || screen!="player" || detail?.series?.id!=seriesId) return@post
+                if(next==null) {
+                    nextSeasonProbedFor=null
+                    nextSeasonAwaitingStart=false
+                    nextSeasonStarting=false
+                    requestedAutoplay=false
+                    playbackText.text="本季已结束"
+                    if(hud.visibility==View.VISIBLE) updatePlaybackText()
+                    else Toast.makeText(this,"本季已结束",Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                nextSeasonPrepared=next.second
+                nextSeasonPreparedFor=seriesId
+                startNextSeason(next.second)
+            }
+        }
+    }
+    /** Resolve the next season while the final episode is still playing. */
+    private fun prefetchNextSeason(data: Detail) {
+        if(!library.autoNext || nextSeasonStarting || nextSeasonAwaitingStart) return
+        if(nextSeasonPreparedFor==data.series.id && nextSeasonPrepared!=null) return
+        if(nextSeasonProbedFor==data.series.id) return
+        if(nextSeasonJob?.isDone==false) return
+        val seriesId=data.series.id
+        val contentType=data.contentType
+        nextSeasonProbedFor=seriesId
+        nextSeasonJob=relatedWorker.submit {
+            val next=runCatching {
+                RelatedWorks.nextSeason(data.series,repository.related(seriesId))
+                    ?.let { repository.detail(it.series.id,contentType) }
+            }.getOrNull()
+            if(Thread.currentThread().isInterrupted) return@submit
+            main.post {
+                if(isDestroyed || detail?.series?.id!=seriesId) return@post
+                if(next==null) {
+                    nextSeasonProbedFor=null
+                    if(nextSeasonAwaitingStart) {
+                        nextSeasonAwaitingStart=false
+                        nextSeasonStarting=false
+                        requestedAutoplay=false
+                        playbackText.text="本季已结束"
+                        if(hud.visibility==View.VISIBLE) updatePlaybackText()
+                        else Toast.makeText(this,"本集已结束",Toast.LENGTH_SHORT).show()
+                    }
+                    return@post
+                }
+                if(nextSeasonPreparedFor==seriesId) return@post
+                nextSeasonPrepared=next
+                nextSeasonPreparedFor=seriesId
+                android.util.Log.i("HongguoTV","Next season ready series=${next.series.id} title=${next.series.title}")
+                if(nextSeasonAwaitingStart) {
+                    nextSeasonAwaitingStart=false
+                    startNextSeason(next)
+                }
+            }
+        }
+    }
+    private fun startNextSeason(next: Detail) {
+        nextSeasonAwaitingStart=false
+        if(next.episodes.isEmpty()) {
+            nextSeasonProbedFor=null
+            nextSeasonStarting=false
+            requestedAutoplay=false
+            playbackText.text="本季已结束"
+            if(hud.visibility==View.VISIBLE) updatePlaybackText()
+            return
+        }
+        if(!foreground || !requestedAutoplay || pausedForLifecycle || !library.autoNext) {
+            nextSeasonStarting=false
+            playbackText.text="本季已结束"
+            if(hud.visibility==View.VISIBLE) updatePlaybackText()
+            return
+        }
+        android.util.Log.i("HongguoTV","Next season autoplay series=${next.series.id} title=${next.series.title} episodes=${next.episodes.size}")
+        nextSeasonJob?.cancel(true); nextSeasonJob=null
+        nextSeasonPrepared=null; nextSeasonPreparedFor=null; nextSeasonProbedFor=null
+        nextSeasonStarting=false; nextSeasonAwaitingStart=false
+        pendingDetail=next.series; detailAutoplay=true
+        detail=next
+        library.cacheDetail(next)
+        episodeIndex=0; episodeSection=0
+        directPlayback=true
+        requestedAutoplay=true
+        playEpisode(0,autoplay=true,saveCurrent=false)
     }
     private fun skipEpisode(direction: Int) {
         if(!foreground || screen!="player") return
@@ -4257,6 +4386,9 @@ class MainActivity: Activity() {
         val wasForeground=foreground; foreground=false
         val oldPanel=playerSidebar; playerSidebar=null; oldPanel?.dismiss(); foreground=wasForeground
         playerSeriesJob?.cancel(true); playerSeriesJob=null
+        nextSeasonJob?.cancel(true); nextSeasonJob=null
+        nextSeasonPrepared=null; nextSeasonPreparedFor=null; nextSeasonProbedFor=null
+        nextSeasonStarting=false; nextSeasonAwaitingStart=false
         speedDialog?.dismiss(); speedDialog=null
         main.removeCallbacks(seekRunnable); pendingSeek=null
         playerListener?.let { player?.removeListener(it) }; playerListener=null
