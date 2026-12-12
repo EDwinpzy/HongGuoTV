@@ -6,9 +6,11 @@ import androidx.media3.common.C
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
 import com.hongguotv.core.RemoteVideo
+import com.hongguotv.core.VideoReadAhead
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class VideoDataSource(private val video: RemoteVideo): BaseDataSource(true) {
+    private val readAhead=VideoReadAhead(video)
     private var position=0L
     private var remaining=0L
     private var buffer=byteArrayOf()
@@ -26,13 +28,11 @@ class VideoDataSource(private val video: RemoteVideo): BaseDataSource(true) {
         if(remaining==0L) return C.RESULT_END_OF_INPUT
         if(offset>=buffer.size) {
             val started=android.os.SystemClock.elapsedRealtime()
-            // Short blocking fetches keep the decoder fed; 768KB often took 1–2s on S621.
-            val requested=minOf(256*1024L,remaining).toInt()
-            buffer=video.read(position,requested)
+            buffer=readAhead.read(position,remaining)
             val elapsed=android.os.SystemClock.elapsedRealtime()-started
             if(elapsed>=750) android.util.Log.w(
                 "HongguoTV",
-                "VideoDataSource slow read position=$position requested=$requested bytes=${buffer.size} elapsedMs=$elapsed",
+                "VideoDataSource slow read position=$position bytes=${buffer.size} elapsedMs=$elapsed",
             )
             offset=0
         }
@@ -41,5 +41,5 @@ class VideoDataSource(private val video: RemoteVideo): BaseDataSource(true) {
         buffer.copyInto(target,targetOffset,offset,offset+count); offset+=count; position+=count; remaining-=count; bytesTransferred(count); return count
     }
     override fun getUri()=uri
-    override fun close() { buffer=byteArrayOf(); uri=null; if(opened) { opened=false; transferEnded() } }
+    override fun close() { readAhead.close(); buffer=byteArrayOf(); uri=null; if(opened) { opened=false; transferEnded() } }
 }

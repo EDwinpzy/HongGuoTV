@@ -5,9 +5,11 @@ import android.util.Log
 import androidx.media3.common.PlaybackException
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.ContentType
+import com.hongguotv.core.MediaRangeHttpException
 import com.hongguotv.core.PlaybackBudget
 import com.hongguotv.core.PlaybackSourceUnavailableException
 import com.hongguotv.core.RemoteVideo
+import com.hongguotv.core.RequestScope
 import com.hongguotv.core.StreamInfo
 import com.hongguotv.core.VideoTracks
 import okhttp3.OkHttpClient
@@ -15,7 +17,14 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * One opened playback tier (upstream OpenedStream, 2026-11-14 port). Carries the whole
@@ -185,7 +194,6 @@ private fun openStreamWithinBudget(
             "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps"
         },
     )
-    val primary = ladder.filterNot { it.isFallback }
     val fallback = ladder.filter { it.isFallback }
     Log.i(
         "HongguoTV",
@@ -203,12 +211,16 @@ private fun openStreamWithinBudget(
     )
     var primaryError: Exception? = null
     var primaryDeterministic: PlaybackSourceUnavailableException? = null
-    // Probe every primary candidate's MP4 header at once instead of one after
-    // another: each probe is an independent CDN read (up to 12s on a dead edge),
-    // and a serial walk made the user wait for the SUM. The winner is still the
-    // highest-priority candidate that decoded, so the selection is unchanged -
-    // only the wait collapses to the slowest single probe.
-    val probed = probeTiers(primaryOrder) { tier ->
+    // Start probes together, but hand back the highest-priority usable result
+    // as soon as it is known. Slower lower-priority tiers cannot gate first frame.
+    val probed = probeTiers(primaryOrder, accept = { attempt, outcome ->
+        val track = outcome.track
+        val supported = supportsTrack(track)
+        Log.i("HongguoTV", "Playback track: ${track?.fourcc}/${track?.width}x${track?.height} supported=$supported")
+        // Preserve the forced runtime attempt for the requested tier. Learned
+        // decoder failures are excluded when building primaryOrder.
+        attempt.forced || supported
+    }) { tier ->
         val video = RemoteVideo(http, tier)
         try {
             TierProbe.Opened(video, video.prepare().trackInfo())
@@ -217,50 +229,25 @@ private fun openStreamWithinBudget(
             TierProbe.Failed(error)
         }
     }
-    for ((tier, forced) in primaryOrder) {
-        val outcome = probed[tier] ?: continue
+    for ((tier, outcome) in probed) {
         when (outcome) {
             is TierProbe.Opened -> {
                 val track = outcome.track
                 Log.i(
                     "HongguoTV",
-                    "Playback track: ${track?.fourcc}/${track?.width}x${track?.height} " +
-                        "supported=${supportsTrack(track)}",
+                    "Playback selected(${android.os.SystemClock.elapsedRealtime()-resolveStartedAt}ms): " +
+                        "${tier.quality}/${tier.codec}/${track?.width}x${track?.height}/${tier.bitrate}bps",
                 )
-                // A requested primary tier gets one real ExoPlayer attempt even when the
-                // static probe rejects its portrait geometry. Learned runtime failures are
-                // excluded above, so this cannot loop on a tier the box already proved bad.
-                if (forced || supportsTrack(track)) {
-                    Log.i(
-                        "HongguoTV",
-                        "Playback selected(${android.os.SystemClock.elapsedRealtime()-resolveStartedAt}ms): " +
-                            "${tier.quality}/${tier.codec}/${track?.width}x${track?.height}" +
-                            "/${tier.bitrate}bps" +
-                            if (forced) " (forced best effort)" else "",
-                    )
-                    closeProbesExcept(probed, outcome.video)
-                    return OpenedStream(outcome.video, tier, ladder, track)
-                }
-                Log.i(
-                    "HongguoTV",
-                    "Skipped ${tier.quality} ${tier.codec}: coded ${track?.width}x${track?.height} beyond decoder capability",
-                )
-                outcome.video.close()
+                return OpenedStream(outcome.video, tier, ladder, track)
             }
             is TierProbe.Failed -> {
                 val error = outcome.error
-                if(cancelledPlayback(error)) {
-                    probed.values.forEach { (it as? TierProbe.Opened)?.video?.close() }
-                    throw error
-                }
                 if (error is PlaybackSourceUnavailableException) primaryDeterministic = error
                 else primaryError = error
                 Log.w("HongguoTV", "Playback tier failed: ${tier.quality}/${tier.codec}: ${error.message}")
             }
         }
     }
-    // Every opened probe that was not selected has served its purpose.
-    probed.values.forEach { (it as? TierProbe.Opened)?.video?.close() }
     // The website fallback is a continuation source, never proof that the signed
     // primary ladder failed capability checks. Only reach it after every primary
     // candidate was attempted.
@@ -300,70 +287,83 @@ internal sealed class TierProbe {
     class Failed(val error: Exception) : TierProbe()
 }
 
-/**
- * Reads every candidate's header concurrently on a small daemon pool. Returns the
- * outcomes keyed by tier (a tier whose probe never completed is absent). The
- * caller picks the winner by priority and closes the rest. [probe] does the real
- * I/O for one tier; tests inject a fake to verify the concurrency and cleanup.
- */
+/** Returns observed failures and at most one opened tier, in priority order. */
 internal fun probeTiers(
     attempts: List<PlaybackAttempt>,
-    pool: java.util.concurrent.ExecutorService = probePool,
+    pool: Executor = probePool,
+    accept: (PlaybackAttempt, TierProbe.Opened) -> Boolean,
     probe: (StreamInfo) -> TierProbe,
 ): Map<StreamInfo, TierProbe> {
-    if (attempts.isEmpty()) return emptyMap()
-    val futures = attempts.associate { attempt ->
-        attempt.tier to pool.submit<TierProbe?> {
-            if (Thread.currentThread().isInterrupted) return@submit null
-            // Diagnostics only: a logging failure (e.g. the JVM test harness) must
-            // never turn into a tier failure.
-            runCatching {
-                Log.i(
-                    "HongguoTV",
-                    "Playback trying: ${attempt.tier.quality}/${attempt.tier.codec}/" +
-                        "${attempt.tier.width}x${attempt.tier.height}" +
-                        if (attempt.forced) " (best effort)" else "",
-                )
-            }
-            probe(attempt.tier)
-        }
-    }
+    val remaining = PlaybackBudget.remainingMillis()
+    val deadline = remaining?.let { System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(it) }
+    val tasks = mutableListOf<Pair<PlaybackAttempt, TierProbeTask>>()
     val outcomes = linkedMapOf<StreamInfo, TierProbe>()
-    var firstCancellation: Exception? = null
-    for ((tier, future) in futures) {
-        val outcome = try {
-            future.get()
-        } catch (error: java.util.concurrent.ExecutionException) {
-            (error.cause as? Exception)?.let { TierProbe.Failed(it) }
-        }
-        if (outcome != null) {
-            outcomes[tier] = outcome
-            if (outcome is TierProbe.Failed && cancelledPlayback(outcome.error) && firstCancellation == null) {
-                firstCancellation = outcome.error
+    var winner: TierProbeTask? = null
+    try {
+        for (attempt in attempts) {
+            val task = TierProbeTask()
+            tasks += attempt to task
+            pool.execute {
+                if (!task.result.isDone) {
+                    val outcome = try {
+                        task.scope.run {
+                            if (deadline == null) probe(attempt.tier)
+                            else PlaybackBudget.run(
+                                TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()),
+                            ) { probe(attempt.tier) }
+                        }
+                    } catch (error: Exception) {
+                        TierProbe.Failed(error)
+                    } catch (error: Error) {
+                        task.result.completeExceptionally(error)
+                        throw error
+                    }
+                    if (!task.result.complete(outcome)) (outcome as? TierProbe.Opened)?.video?.close()
+                }
             }
         }
+        for ((attempt, task) in tasks) {
+            val outcome = try {
+                if (deadline == null) task.result.get()
+                else task.result.get((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+            } catch (error: TimeoutException) {
+                TierProbe.Failed(SocketTimeoutException("视频片头探测超时").apply { initCause(error) })
+            } catch (error: ExecutionException) {
+                throw error.cause ?: error
+            }
+            when (outcome) {
+                is TierProbe.Opened -> if (accept(attempt, outcome)) {
+                    outcomes[attempt.tier] = outcome
+                    winner = task
+                    return outcomes
+                } else outcome.video.close()
+                is TierProbe.Failed -> {
+                    if (cancelledPlayback(outcome.error)) throw outcome.error
+                    outcomes[attempt.tier] = outcome
+                }
+            }
+        }
+        return outcomes
+    } finally {
+        for ((_, task) in tasks) if (task !== winner) task.cancel()
     }
-    // A cancelled probe cancels the whole selection: close everything that opened
-    // and let the caller observe the cancellation instead of a half-probed ladder.
-    if (firstCancellation != null) {
-        outcomes.values.forEach { (it as? TierProbe.Opened)?.video?.close() }
-        futures.values.forEach { it.cancel(true) }
-        throw firstCancellation
-    }
-    return outcomes
 }
 
-private fun closeProbesExcept(probed: Map<StreamInfo, TierProbe>, keep: RemoteVideo) {
-    probed.values.forEach { probe ->
-        (probe as? TierProbe.Opened)?.video?.takeIf { it !== keep }?.close()
+private class TierProbeTask {
+    val scope = RequestScope()
+    val result = CompletableFuture<TierProbe>()
+
+    fun cancel() {
+        scope.cancel()
+        if (!result.cancel(false) && !result.isCompletedExceptionally) {
+            (result.getNow(null) as? TierProbe.Opened)?.video?.close()
+        }
     }
 }
 
-/** Shared daemon pool: header probes are short and bursty, one burst per episode switch. */
-private val probePool: java.util.concurrent.ExecutorService =
-    java.util.concurrent.Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "hongguotv-tier-probe").apply { isDaemon = true }
-    }
+private val probePool = Executors.newFixedThreadPool(4) { runnable ->
+    Thread(runnable, "hongguotv-tier-probe").apply { isDaemon = true }
+}
 
 internal fun throwNoOpenedStream(ladder: List<StreamInfo>, lastError: Exception?): Nothing {
     // No candidate was opened: preserve the actual transport failure so the
@@ -418,6 +418,7 @@ internal fun isTransientPlaybackFailure(problem: Throwable): Boolean =
             is java.net.SocketException,
             is java.io.InterruptedIOException,
             is java.io.EOFException -> true
+            is MediaRangeHttpException -> cause.needsNewUrl
             is java.io.IOException -> cause.message?.let { message ->
                 message.contains("超时") ||
                     message.contains("timeout", ignoreCase=true) ||
@@ -434,6 +435,11 @@ internal fun isTransientPlaybackFailure(problem: Throwable): Boolean =
             } == true
             else -> false
         }
+    }
+
+internal fun needsFreshPlaybackUrl(problem: Throwable): Boolean =
+    generateSequence(problem) { it.cause }.take(8).any {
+        it is MediaRangeHttpException && it.needsNewUrl
     }
 
 /** Last-resort quality for a decoder timeout when the ladder exposed no lower tier. */
