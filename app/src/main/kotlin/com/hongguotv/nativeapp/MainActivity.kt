@@ -150,8 +150,6 @@ class MainActivity: Activity() {
     private var rebuildingGrid=false
     /** Refresh button + status line for the global short/comic drama tabs. */
     private var tabRefresh: View?=null
-    /** Account/source identity behind the recommendation feed. */
-    private var recommendationIdentity=""
     /** Immersive recommendation feed: one series episode at a time, D-pad up/down switches items. */
     private var recommendationFeedMode=false
     /** Formal playback was entered from the preview; BACK restores that same feed item. */
@@ -470,10 +468,6 @@ class MainActivity: Activity() {
             if(::cloudAccount.isInitialized) {
                 cloudAccount.syncIfStale()
                 cloudAccount.syncReservationsIfStale()
-                if(screen=="catalog" && tab==TAB_RECOMMEND && !cloudAccount.recommendationLoading &&
-                    recommendationIdentity!=cloudAccount.recommendationIdentity) {
-                    showCatalog(true)
-                }
             }
             if(screen=="player") {
                 if(sleepTimer.poll()) stopForSleep()
@@ -578,11 +572,6 @@ class MainActivity: Activity() {
         super.onCreate(state)
         window.decorView.systemUiVisibility=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         library=Library(this); artwork=ArtworkLoader(this); tvTools=TvTools(this); root=FrameLayout(this).apply { background=TvStyle.pageBackground(this@MainActivity) }; setContentView(root)
-        repository.recommendationSeenStore = object : RecommendationSeenStore {
-            override fun load() = library.recommendationSeen()
-            override fun save(seen: RecommendationSeen) = library.saveRecommendationSeen(seen)
-        }
-        refreshRecommendationHistory()
         // Decoder capability probe + learned runtime failures (upstream 2026-11-14 port).
         // TV boxes over-report AVC sizes; the log line makes a TV screenshot diagnostic.
         CodecCapabilities.init(this); CodecCapabilities.logDeviceCapabilities()
@@ -596,7 +585,6 @@ class MainActivity: Activity() {
         // local shelves; TV-side favorite toggles mirror to the account immediately.
         cloudAccount.onHistoryChanged={
             accountButton?.text="红果账号  ·  ${cloudAccount.accountLabel}"
-            refreshRecommendationHistory()
             refreshLibraryCards("",false)
         }
         updater=AppUpdater(this) { foreground && library.isLoaded && screen=="catalog" && !tvTools.showing && !cloudAccount.showing }
@@ -610,15 +598,6 @@ class MainActivity: Activity() {
     private fun showLibraryError(problem: Throwable) {
         val body=base(); error(body,problem) { base(); loadLibrary() }
     }
-    /**
-     * Publish a main-thread history snapshot for the worker-side feed ranking.
-     * Called after library load, after every checkpoint, and when cloud history
-     * merges; reading Library from the feed worker would violate its ownership.
-     */
-    private fun refreshRecommendationHistory() {
-        if(!::library.isInitialized || !library.isLoaded) return
-        repository.recommendationHistory=RecommendationRanking.fromHistory(library.history())
-    }
     private fun loadLibrary() {
         libraryLoadError=null
         library.        loadAsync(onFailure={ problem ->
@@ -626,7 +605,6 @@ class MainActivity: Activity() {
         }) {
             // App start: the first screen is the home tab with focus on the top nav "首页".
             if(!isDestroyed && foreground) {
-                refreshRecommendationHistory()
                 showCatalog(load=true,focusNav=true); favoriteMonitor.check()
             }
         }
@@ -664,17 +642,6 @@ class MainActivity: Activity() {
         catalogPrefetchJob?.cancel(true)
         catalogPrefetchJob=null
     }
-    private fun fetchRecommendationPage(
-        repositoryPage: Int,
-        account: AccountCredentials?,
-        identity: String,
-    ): CatalogPage = try {
-            filterPage(repository.recommendations(repositoryPage,account,identity))
-        } catch(problem: java.io.IOException) {
-            if(problem.message?.contains("推荐已刷新")!=true) throw problem
-            repository.beginRecommendationBatch(account,identity)
-            filterPage(repository.recommendations(1,account,identity))
-        }
     private fun base(title: String?=null): LinearLayout {
         root.removeAllViews(); root.background=TvStyle.backdrop()
         loadingOverlay=null
@@ -885,8 +852,8 @@ class MainActivity: Activity() {
         if(next==4) { tvQuery=""; tvSuggests=emptyList(); tvResultQuery=""; catalog=emptyList(); hasMore=false; query="" }
         // Focus arrived on another nav button (D-pad left/right): the page switches under
         // it, focus stays on that nav button. focusNav keeps the grid from stealing focus.
-        if(navSwitchFocus) { navSwitchFocus=false; showCatalog(load=(next!=4 && catalog.isEmpty() && !localCatalog()),focusNav=true,freshRecommendation=next==TAB_RECOMMEND) }
-        else showCatalog(load=(next!=4 && next!=9 && !localCatalog() && catalog.isEmpty()),freshRecommendation=next==TAB_RECOMMEND)
+        if(navSwitchFocus) { navSwitchFocus=false; showCatalog(load=(next!=4 && catalog.isEmpty() && !localCatalog()),focusNav=true) }
+        else showCatalog(load=(next!=4 && next!=9 && !localCatalog() && catalog.isEmpty()))
     }
     private fun leaveCollection() {
         if(collection==null) return
@@ -905,18 +872,19 @@ class MainActivity: Activity() {
      * field, so unknown must stay visible); theme rows are dropped by keyword when the
      * theme filter is on. Both switches live in settings and default to off.
      */
-    private fun filterItems(items: List<Series>): List<Series> {
+    private fun filterItems(items: List<Series>, applyThemeFilter: Boolean=true): List<Series> {
+        val filterThemes=applyThemeFilter && library.filterThemes
         // Both switches off: no probe verdict can change what is visible, so keep the
         // list untouched (this is the hot path on every grid render).
-        if(!library.filterPortrait && !library.filterThemes) return items
+        if(!library.filterPortrait && !filterThemes) return items
         return ContentFilter.apply(items.map { series ->
             // A playback probe already settled this series' orientation: the list
             // payload had no field, so apply the verified verdict to the row.
             if(series.landscape==null && series.id in library.portraitIds()) series.copy(landscape=false) else series
-        }, library.filterPortrait, library.filterThemes)
+        }, library.filterPortrait, filterThemes)
     }
-    private fun filterPage(page: CatalogPage): CatalogPage =
-        page.copy(items=filterItems(page.items))
+    private fun filterPage(page: CatalogPage, applyThemeFilter: Boolean=true): CatalogPage =
+        page.copy(items=filterItems(page.items,applyThemeFilter))
     /**
      * Re-apply the filter after a settings toggle. Every list surface reads its rows
      * through [filterItems]/[filterPage], so dropping the session caches and
@@ -984,12 +952,12 @@ class MainActivity: Activity() {
             setPadding(0,dp(8),0,dp(14)); gravity=Gravity.CENTER
         })
         val actions=row()
-        val retry=addButton(actions,"重试") { enterRecommendationFeed(fresh=true) }
+        val retry=addButton(actions,"重试") { enterRecommendationFeed() }
         panel.addView(actions)
         root.addView(panel,FrameLayout.LayoutParams(dp(560),-2,Gravity.CENTER))
         retry.requestFocus()
     }
-    private fun enterRecommendationFeed(fresh: Boolean=false) {
+    private fun enterRecommendationFeed() {
         recommendationFeedMode=false
         recommendationReturnToPreview=false
         cancelRecommendationFeedJobs()
@@ -1004,30 +972,20 @@ class MainActivity: Activity() {
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         directPlayback=false; detail=null
         showRecommendationFeedLoading()
-        recommendationIdentity=cloudAccount.recommendationIdentity
-        val account=cloudAccount.recommendationCredentials(); val identity=recommendationIdentity
         val session=recommendationFeedSession
         val started=android.os.SystemClock.elapsedRealtime()
-        // A finished drama from the previous visit must be demoted in this batch.
-        // The snapshot is published on the main thread before the worker builds
-        // the feed; the worker only reads the volatile value.
-        refreshRecommendationHistory()
-        fun accept(page: CatalogPage,advancePage: Boolean) {
+        fun accept(page: CatalogPage) {
             if(!recommendationFeedMode || tab!=TAB_RECOMMEND || session!=recommendationFeedSession) return
-            if(identity!=cloudAccount.recommendationIdentity) {
-                enterRecommendationFeed(fresh=true)
-                return
-            }
-            val items=page.items.filter { it.landscape==true }.distinctBy { it.id }
+            val items=filterItems(page.items,applyThemeFilter=false).distinctBy { it.id }
             if(items.isEmpty()) {
                 if(recommendationFeedItems.isNotEmpty()) return
-                showRecommendationFeedError(java.io.IOException("暂时没有可播放的横屏 AI 剧，请稍后刷新"))
+                showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐，请稍后刷新"))
                 return
             }
-            library.cacheRecommendation(page.copy(items=items))
+            library.cacheRecommendation(page)
             android.util.Log.i(
                 "HongguoTV",
-                "Recommendation start items=${items.size} fresh=$fresh first=${items.first().id} "+
+                "Recommendation start items=${items.size} first=${items.first().id} "+
                     "elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}",
             )
             val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
@@ -1035,7 +993,7 @@ class MainActivity: Activity() {
             recommendationFeedHasMore=page.hasMore
             if(recommendationFeedItems.isEmpty()) {
                 recommendationFeedItems=items
-                if(advancePage) recommendationFeedPage=1
+                recommendationFeedPage=1
                 playRecommendationFeedItem(0)
             } else if(appended.isNotEmpty()) {
                 // The cached first row is already playing. Keep its index stable and
@@ -1057,18 +1015,11 @@ class MainActivity: Activity() {
         }
         // First entry used to wait for feed -> detail -> stream serially. A cached
         // first page paints and starts the same path immediately, while the live
-        // feed refreshes underneath; the refresh replaces rows only when it lands.
-        // A cold start may enter the tab with fresh=true; that flag only means the
-        // server batch should restart, not that the disk snapshot must be ignored.
+        // live refresh appends rows while keeping the currently playing index.
         val cached=if(recommendationCacheConsumed) null else library.cachedRecommendation()
         if(cached!=null && cached.items.isNotEmpty()) {
             recommendationCacheConsumed=true
-            val watched=repository.recommendationHistory
-            recommendationFeedItems=RecommendationRanking.demoteWatched(
-                cached.items.filter { it.landscape==true }.distinctBy { it.id },
-                watched.ids,
-                watched.families,
-            )
+            recommendationFeedItems=filterItems(cached.items,applyThemeFilter=false).distinctBy { it.id }
             if(recommendationFeedItems.isNotEmpty()) {
                 recommendationFeedPage=1
                 recommendationFeedHasMore=cached.hasMore
@@ -1082,50 +1033,34 @@ class MainActivity: Activity() {
             // playRecommendationFeedItem uses the shared work lane for detail; the
             // live refresh must not call cancelWork() and kill that request.
             io.submit {
-                val page=runCatching {
-                    if(fresh) repository.beginRecommendationBatch(account,identity)
-                    fetchRecommendationPage(1,account,identity)
-                }
+                val page=runCatching { repository.recommendations(1) }
                 main.post {
+                    if(session!=recommendationFeedSession) return@post
                     recommendationStartupRefresh=false
-                    page.onSuccess { live ->
-                        // Page 1 is a refresh of the cached rows, not a new server
-                        // batch: keep the cursor at page 1 so the first DOWN still
-                        // loads page 2 instead of skipping it.
-                        accept(live, advancePage=false)
-                    }.onFailure(::fail)
+                    page.onSuccess(::accept).onFailure(::fail)
                 }
             }
             return
         }
         work({
-            if(fresh) repository.beginRecommendationBatch(account,identity)
-            fetchRecommendationPage(1,account,identity)
-        }, { page -> accept(page, advancePage=true) }, ::fail)
+            repository.recommendations(1)
+        }, ::accept, ::fail)
     }
     private fun loadNextRecommendationFeedPage() {
         if(!recommendationFeedMode || !recommendationFeedHasMore || recommendationFeedPageJob!=null) return
-        // The cached-row refresh already occupies the feed session on page 1. Its
-        // result will be appended as page 1; loading page 2 concurrently would
-        // advance the server cursor twice.
+        // Merge the refreshed first page before appending later pages.
         if(recommendationStartupRefresh) return
         val session=recommendationFeedSession; val nextPage=recommendationFeedPage+1
-        val account=cloudAccount.recommendationCredentials(); val identity=cloudAccount.recommendationIdentity
         recommendationFeedPageJob=io.submit {
             try {
-                val page=filterPage(repository.recommendations(nextPage,account,identity))
+                val page=repository.recommendations(nextPage)
                 main.post {
                     val feedActive=recommendationFeedMode || recommendationReturnToPreview
                     if(!feedActive || session!=recommendationFeedSession) return@post
-                    if(identity!=cloudAccount.recommendationIdentity) {
-                        if(recommendationFeedMode) enterRecommendationFeed(fresh=true)
-                        else { recommendationFeedPageJob=null; recommendationFeedHasMore=false }
-                        return@post
-                    }
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
                     val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
-                    val fresh=page.items.filter { it.landscape==true && known.add(it.id) }
+                    val fresh=filterItems(page.items,applyThemeFilter=false).filter { known.add(it.id) }
                     val freshIds=fresh.mapTo(mutableSetOf()) { it.id }
                     val duplicates=page.items.filterNot { it.id in freshIds }
                     android.util.Log.i(
@@ -1134,34 +1069,33 @@ class MainActivity: Activity() {
                             "duplicates=${duplicates.joinToString(",") { it.id }}",
                     )
                     recommendationFeedItems=recommendationFeedItems+fresh
-                    recommendationFeedHasMore=page.hasMore && fresh.isNotEmpty()
+                    recommendationFeedHasMore=page.hasMore
                     val direction=recommendationFeedPendingDirection; recommendationFeedPendingDirection=0
                     if(direction!=0 && fresh.isNotEmpty()) {
                         if(direction<0) playRecommendationFeedItem(recommendationFeedItems.size-fresh.size)
                         else switchRecommendationFeed(direction)
                     }
                     else if(fresh.isEmpty()) {
-                        recommendationFeedHasMore=false
-                        playbackSpinner?.visibility=View.GONE
-                        if(recommendationFeedMode) Toast.makeText(this@MainActivity,"没有更多推荐了",Toast.LENGTH_SHORT).show()
+                        if(direction!=0 && page.hasMore) {
+                            recommendationFeedPendingDirection=direction
+                            loadNextRecommendationFeedPage()
+                        } else {
+                            playbackSpinner?.visibility=View.GONE
+                            if(direction!=0 && recommendationFeedMode) {
+                                Toast.makeText(this@MainActivity,"没有更多推荐了",Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 }
-            } catch(problem: Exception) {
+            } catch(_: Exception) {
                 main.post {
                     val feedActive=recommendationFeedMode || recommendationReturnToPreview
                     if(!feedActive || session!=recommendationFeedSession) return@post
-                    if(identity!=cloudAccount.recommendationIdentity) {
-                        if(recommendationFeedMode) enterRecommendationFeed(fresh=true)
-                        else { recommendationFeedPageJob=null; recommendationFeedHasMore=false }
-                        return@post
-                    }
                     recommendationFeedPageJob=null
                     recommendationFeedPendingDirection=0; playbackSpinner?.visibility=View.GONE
-                    val exhausted=problem is com.hongguotv.core.NoNewRecommendationsException
-                    if(exhausted) recommendationFeedHasMore=false
                     if(recommendationFeedMode) Toast.makeText(
                         this@MainActivity,
-                        if(exhausted) "没有更多推荐了" else "加载更多推荐失败，请稍后重试",
+                        "加载更多推荐失败，请稍后重试",
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
@@ -1190,7 +1124,7 @@ class MainActivity: Activity() {
             return
         }
         work({
-            library.cachedDetail(item.id) ?: repository.detail(item.id,ContentType.SHORT)
+            recommendationDetail(item)
         }, { data ->
             if(!recommendationFeedMode) return@work
             library.cacheDetail(data)
@@ -1202,6 +1136,11 @@ class MainActivity: Activity() {
                 Toast.makeText(this@MainActivity,"推荐视频加载失败，按上下键切换",Toast.LENGTH_SHORT).show()
             } else showRecommendationFeedError(problem)
         })
+    }
+    private fun recommendationDetail(item: Series): Detail {
+        val type=item.contentType ?: ContentType.SHORT
+        val data=library.cachedDetail(item.id)?.takeIf { it.contentType==type } ?: repository.detail(item.id,type)
+        return data.copy(series=data.series.copy(contentType=type))
     }
     private fun recommendationResumeTarget(data: Detail): ResumeTarget {
         val progress=library.progress(data.series.id)
@@ -1257,7 +1196,7 @@ class MainActivity: Activity() {
             // Detail snapshots are metadata-only and survive upstream outages; using
             // one here removes a full website+directory round trip from the switch path.
             val fetched=runCatching {
-                library.cachedDetail(item.id) ?: repository.detail(item.id,ContentType.SHORT)
+                recommendationDetail(item)
             }
             main.post {
                 if(recommendationFeedDetailTokens[item.id]!=token) return@post
@@ -1430,8 +1369,8 @@ class MainActivity: Activity() {
         showCatalog(load=catalog.isEmpty(),focusNav=true)
         navFor(0).requestFocus()
     }
-    private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false,freshRecommendation: Boolean=false) {
-        if(tab==TAB_RECOMMEND) { enterRecommendationFeed(freshRecommendation); return }
+    private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false) {
+        if(tab==TAB_RECOMMEND) { enterRecommendationFeed(); return }
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         // A playback probe can settle a row's orientation while the catalog is off
         // screen (the player block writes it back). Re-apply the filter to the rows
@@ -1658,15 +1597,13 @@ class MainActivity: Activity() {
             }
             val requestTab=tab; val requestPage=page; val requestQuery=query; val requestType=tabContentType(); val requestBoard=library.rankBoard
             val requestTheme=themeSlug; val requestThemeObj=if(requestTheme.isBlank()) null else themesByType[requestType]?.firstOrNull { it.slug==requestTheme }
-            val requestRecommendationAccount=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationCredentials() else null
-            val requestRecommendationIdentity=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationIdentity else ""
             work({
                 // The home tab fetches every content type at once so its shelves
                 // (热门发现·短剧 / 漫剧 / AI剧) refresh together.
                 val pages=when(requestTab) {
                     0 -> Triple(repository.home(requestPage,ContentType.SHORT), repository.home(requestPage,ContentType.COMIC), repository.home(requestPage,ContentType.AI))
                     TAB_RECOMMEND -> Triple(
-                        repository.recommendations(requestPage,requestRecommendationAccount,requestRecommendationIdentity),
+                        repository.recommendations(requestPage),
                         CatalogPage(emptyList(),false),
                         CatalogPage(emptyList(),false),
                     )
@@ -1681,9 +1618,8 @@ class MainActivity: Activity() {
                     5 -> Triple(CatalogPage(emptyList(),false), CatalogPage(emptyList(),false), repository.ranking(requestBoard,requestPage))
                     else -> Triple(repository.search(requestQuery,requestPage,requestType), CatalogPage(emptyList(),false), CatalogPage(emptyList(),false))
                 }
-                Triple(filterPage(pages.first),filterPage(pages.second),filterPage(pages.third))
+                Triple(filterPage(pages.first,applyThemeFilter=requestTab!=TAB_RECOMMEND),filterPage(pages.second),filterPage(pages.third))
             }, { (shortResult,comicResult,aiResult) ->
-                if(requestTab==TAB_RECOMMEND && requestRecommendationIdentity!=cloudAccount.recommendationIdentity) return@work
                 if(requestPage==1) {
                     // Session cache: remember the fetched page so tab/board switches within
                     // the TTL re-render instead of re-fetching.
@@ -1989,25 +1925,22 @@ class MainActivity: Activity() {
         loadingMore=true
         val requestTab=tab; val requestBoard=library.rankBoard; val nextPage=page+1
         val requestType=tabContentType(); val requestTheme=themeSlug
-        val requestRecommendationAccount=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationCredentials() else null
-        val requestRecommendationIdentity=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationIdentity else ""
         val requestThemeObj=if(requestTheme.isBlank() || (requestTab!=1 && requestTab!=2 && requestTab!=3)) null else themesByType[requestType]?.firstOrNull { it.slug==requestTheme }
         work({
             filterPage(when(requestTab) {
-                TAB_RECOMMEND -> repository.recommendations(nextPage,requestRecommendationAccount,requestRecommendationIdentity)
+                TAB_RECOMMEND -> repository.recommendations(nextPage)
                 1 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.SHORT,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.SHORT)
                 2 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.COMIC,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.COMIC)
                 3 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.AI,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.AI)
                 5 -> repository.ranking(requestBoard,nextPage)
                 else -> CatalogPage(emptyList(),false)
-            })
+            }, applyThemeFilter=requestTab!=TAB_RECOMMEND)
         }, { result ->
             loadingMore=false
             if(requestTab!=tab || screen!="catalog") return@work
             // Board/theme switched while the request was in flight: drop the stale result.
             if(requestTab==5 && requestBoard!=library.rankBoard) return@work
             if((requestTab==1 || requestTab==2 || requestTab==3) && requestTheme!=themeSlug) return@work
-            if(requestTab==TAB_RECOMMEND && requestRecommendationIdentity!=cloudAccount.recommendationIdentity) return@work
             // Ranking pages carry only their own heat/rank rows. Merge them before
             // appending so the newly built cards get the same badges as page 1.
             if(requestTab==5) {
@@ -2671,7 +2604,7 @@ class MainActivity: Activity() {
         // Detail is the last surface that can still surface a blocked row (deep links,
         // cached cards, related-series taps). Block it here so no path reaches a
         // filtered drama; the list surfaces already dropped it.
-        if(ContentFilter.blocked(series,library.filterPortrait,library.filterThemes)) {
+        if(ContentFilter.blocked(series,library.filterPortrait,tab!=TAB_RECOMMEND && library.filterThemes)) {
             tvTools.info("已过滤","《${series.title}》命中内容过滤设置（竖屏或题材），已在设置中关闭过滤后可查看。",catalogCards[series.id])
             return
         }
@@ -2708,7 +2641,7 @@ class MainActivity: Activity() {
     private fun refreshDetailInBackground(series: Series) {
         val ticket=generation
         io.submit {
-            val fresh=runCatching { repository.detail(series.id,tabContentType()) }.getOrNull()
+            val fresh=runCatching { repository.detail(series.id,series.contentType ?: tabContentType()) }.getOrNull()
             fresh?.let { library.cacheDetail(it) }
             main.post {
                 if(fresh!=null && !isDestroyed && generation==ticket && screen=="detail" && detail?.series?.id==series.id) {
@@ -2729,7 +2662,7 @@ class MainActivity: Activity() {
         body.addView(text("正在获取剧集…",18f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
         if(attempt>0) body.addView(text("接口暂时没有响应，正在自动重试（第 $attempt 次）…",13f,muted).apply { setPadding(0,0,0,dp(10)) },lp(-2,-2))
         body.addView(TvLoadingUi.inline(this,""),lp(-2,-2))
-        work({ repository.detail(series.id,tabContentType()) }, { result ->
+        work({ repository.detail(series.id,series.contentType ?: tabContentType()) }, { result ->
             library.cacheDetail(result)
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(series.id)
@@ -3158,6 +3091,12 @@ class MainActivity: Activity() {
                 detail=flagged
                 library.cacheDetail(flagged)
                 releasePlayer()
+                if(recommendationFeedMode) {
+                    if(!switchRecommendationFeed(1)) {
+                        showRecommendationFeedError(java.io.IOException("当前推荐已按竖屏设置过滤"))
+                    }
+                    return@done
+                }
                 showDetail(true)
                 tvTools.info("已过滤","《${data.series.title}》的画面为 ${codedWidth}×${codedHeight} 竖屏，已按设置拦截播放；该剧已从列表隐藏，可在设置中关闭“过滤竖屏视频”后查看。",catalogCards[data.series.id])
                 return@done
@@ -4507,7 +4446,6 @@ class MainActivity: Activity() {
         val p=player ?: return; val data=detail ?: return; if(!playbackReady || episodeIndex !in data.episodes.indices) return
         val duration=p.duration.takeIf { it!=C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
         library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,p.currentPosition.coerceAtLeast(0),duration,completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
-        refreshRecommendationHistory()
         // Logged-in sessions mirror the same checkpoint to the account (upstream 0.1.26):
         // throttled to one upload per 30s while playing, forced on pause/exit/episode end.
         cloudAccount.upload(
