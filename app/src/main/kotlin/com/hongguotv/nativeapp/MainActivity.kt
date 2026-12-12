@@ -3080,7 +3080,7 @@ class MainActivity: Activity() {
                     if(!switchRecommendationFeed(1)) {
                         showRecommendationFeedError(java.io.IOException("当前推荐已按竖屏设置过滤"))
                     }
-                    return@done
+                    return
                 }
                 showDetail(true)
                 tvTools.info("已过滤","《${data.series.title}》的画面为 ${codedWidth}×${codedHeight} 竖屏，已按设置拦截播放；该剧已从列表隐藏，可在设置中关闭“过滤竖屏视频”后查看。",catalogCards[data.series.id])
