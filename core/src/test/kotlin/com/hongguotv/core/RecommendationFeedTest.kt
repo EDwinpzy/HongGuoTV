@@ -124,6 +124,28 @@ class RecommendationFeedTest {
         assertEquals(2,feed.cursor.expectedPage)
     }
 
+    @Test fun firstPageStopsAfterOneUnseenRoundOnlyForTheTvDefaultTarget() {
+        var calls=0
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            calls++
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(feedBody(listOf("211","212")).toResponseBody()).build()
+        }.build()
+        val feed=RecommendationFeed(
+            http,
+            AccountCredentials("session=real-account"),
+            playbackSession=PlaybackDeviceSession {
+                DeviceRegister.Registered("1905892595378490","1905892595382586")
+            },
+            clock={ 1_760_000_000_000L },
+        )
+
+        val result=feed.page(1)
+
+        assertEquals(listOf("211","212"),result.items.map { it.id })
+        assertEquals(1,calls)
+    }
+
     @Test fun resetStartsNewBatchWithoutReplayingSeenItems() {
         val requests=mutableListOf<Request>()
         var calls=0
@@ -337,5 +359,115 @@ class RecommendationFeedTest {
         assertEquals(base, recommendationFamilyKey("我在古代当团宠·前传"))
         assertEquals(base, recommendationFamilyKey("我在古代当团宠 续集"))
         assertEquals(base, recommendationFamilyKey("我在古代当团宠特别篇"))
+    }
+
+    @Test fun watchedRowsAreDemotedBehindFreshRowsWithoutBeingDropped() {
+        val items = listOf(
+            Series("701", "看过的剧第一季", landscape = true),
+            Series("702", "新剧甲", landscape = true),
+            Series("703", "新剧乙", landscape = true),
+        )
+
+        val ranked = RecommendationRanking.demoteWatched(
+            items,
+            watchedIds = setOf("701"),
+            watchedFamilies = emptySet(),
+        )
+
+        assertEquals(listOf("702", "703", "701"), ranked.map { it.id })
+    }
+
+    @Test fun watchedFamilyDemotesAnotherSeasonWithADifferentId() {
+        val items = listOf(
+            Series("711", "大明，李景隆的别样人生第二季", landscape = true),
+            Series("712", "独立新剧", landscape = true),
+        )
+
+        val ranked = RecommendationRanking.demoteWatched(
+            items,
+            watchedIds = emptySet(),
+            watchedFamilies = setOf(recommendationFamilyKey("大明李景隆的别样人生 第2部")),
+        )
+
+        assertEquals(listOf("712", "711"), ranked.map { it.id })
+    }
+
+    @Test fun noHistoryLeavesFeedOrderUntouched() {
+        val items = listOf(
+            Series("721", "甲", landscape = true),
+            Series("722", "乙", landscape = true),
+        )
+
+        assertEquals(
+            items,
+            RecommendationRanking.demoteWatched(items, emptySet(), emptySet()),
+        )
+    }
+
+    @Test fun historySnapshotUsesIdsAndSeasonInsensitiveFamilies() {
+        val history = listOf(
+            BackupProgress(
+                Series("731", "母凭子贵后被皇家宠上天3"),
+                "9001",
+                0,
+                10_000,
+                60_000,
+                false,
+                1_760_000_000_000L,
+            ),
+        )
+
+        val snapshot = RecommendationRanking.fromHistory(history)
+
+        assertTrue(snapshot.ids.contains("731"))
+        assertTrue(snapshot.families.contains(recommendationFamilyKey("母凭子贵后被皇家宠上天 2")))
+    }
+
+    @Test fun accountFeedDemotesWatchedRowsWithinTheSameBatch() {
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            val body=feedBody(listOf("741","742","743"))
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody()).build()
+        }.build()
+        val feed=RecommendationFeed(
+            http,
+            AccountCredentials("session=real-account"),
+            pageTarget=3,
+            maxRounds=1,
+            playbackSession=PlaybackDeviceSession {
+                DeviceRegister.Registered("1905892595378490","1905892595382586")
+            },
+            clock={ 1_760_000_000_000L },
+            history={ RecommendationSeen(ids=setOf("741")) },
+        )
+
+        val result=feed.page(1)
+
+        assertEquals(listOf("742","743","741"),result.items.map { it.id })
+    }
+
+    @Test fun recommendationSnapshotKeepsOnlyFeedMetadata() {
+        val page = CatalogPage(
+            listOf(
+                Series(
+                    "751",
+                    "缓存剧",
+                    "https://example.com/cover.jpg",
+                    "简介",
+                    "共 10 集",
+                    "都市",
+                    landscape = true,
+                ),
+            ),
+            hasMore = true,
+        )
+
+        val decoded = CatalogSnapshot.decode(
+            CatalogSnapshot.encode(page.items, page.hasMore, 1_760_000_000_000L),
+            1_760_000_000_000L,
+        )
+
+        assertEquals(listOf("751"), decoded?.items?.map { it.id })
+        assertEquals(true, decoded?.hasMore)
     }
 }

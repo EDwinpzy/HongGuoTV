@@ -65,6 +65,40 @@ data class RecommendationSeen(
     val families: Set<String> = emptySet(),
 )
 
+/**
+ * Ranking for a freshly fetched recommendation batch.
+ *
+ * A drama that already has watch history is not hidden: it stays playable, but it
+ * moves behind every unseen row in the same batch. The first few feed positions are
+ * the ones a TV user actually reaches before pressing DOWN, so demoting instead of
+ * dropping keeps the batch useful while making "already watched" rows unlikely to
+ * lead the tab. History is matched by series id and by the season-insensitive family
+ * key, because the feed may expose another season under a different id.
+ */
+object RecommendationRanking {
+    fun demoteWatched(
+        items: List<Series>,
+        watchedIds: Set<String>,
+        watchedFamilies: Set<String>,
+    ): List<Series> {
+        if (items.isEmpty() || (watchedIds.isEmpty() && watchedFamilies.isEmpty())) return items
+        val (fresh, watched) = items.partition { series ->
+            series.id !in watchedIds && recommendationFamilyKey(series.title) !in watchedFamilies
+        }
+        return fresh + watched
+    }
+
+    /** History rows as the two keys the feed can match: series ids and title families. */
+    fun fromHistory(history: List<BackupProgress>): RecommendationSeen {
+        if (history.isEmpty()) return RecommendationSeen()
+        return RecommendationSeen(
+            ids = history.mapTo(linkedSetOf()) { it.series.id },
+            families = history.mapTo(linkedSetOf()) { recommendationFamilyKey(it.series.title) }
+                .filterTo(linkedSetOf()) { it.isNotBlank() },
+        )
+    }
+}
+
 interface RecommendationSeenStore {
     fun load(): RecommendationSeen = RecommendationSeen()
     fun save(seen: RecommendationSeen) {}
@@ -109,6 +143,7 @@ class RecommendationFeed(
     private val playbackSession: PlaybackDeviceSession = PlaybackDeviceSession.shared,
     private val clock: () -> Long = System::currentTimeMillis,
     private val seenStore: RecommendationSeenStore = IgnoreRecommendationSeenStore,
+    private val history: () -> RecommendationSeen = { RecommendationSeen() },
 ) {
     private val accountHttp = http.newBuilder()
         .followRedirects(false)
@@ -140,6 +175,7 @@ class RecommendationFeed(
         if (page == cursor.lastPage) return@synchronized checkNotNull(cursor.lastResult)
         if (page != cursor.expectedPage) throw IOException("推荐已刷新，请重新获取")
 
+        val watched = runCatching { history() }.getOrDefault(RecommendationSeen())
         val collected = linkedMapOf<String, Series>()
         var rounds = 0
         while (collected.size < pageTarget && rounds < maxRounds) {
@@ -216,15 +252,32 @@ class RecommendationFeed(
                 if (collected.isNotEmpty()) break
                 throw lastProblem ?: IOException("推荐加载失败，请稍后重试")
             }
+            // First entry only needs one fresh row to start playing. Stop after the
+            // first round that already produced an unseen item instead of spending
+            // another 2s server round just to fill PAGE_TARGET. If the round only
+            // produced already-watched rows, keep going so the demotion still has a
+            // fresh row to put in front.
+            if (page == 1 && pageTarget <= 2 && collected.isNotEmpty() &&
+                collected.values.none { it.isWatched(watched) }) break
         }
         if (collected.isEmpty()) throw NoNewRecommendationsException(cursor.seenIds().size)
-        val result = CatalogPage(collected.values.toList(), true)
+        val result = CatalogPage(
+            RecommendationRanking.demoteWatched(
+                collected.values.toList(),
+                watched.ids,
+                watched.families,
+            ),
+            true,
+        )
         cursor.expectedPage = page + 1
         cursor.lastPage = page
         cursor.lastResult = result
         pageCache[page] = result
         result
     }
+
+    private fun Series.isWatched(watched: RecommendationSeen): Boolean =
+        id in watched.ids || recommendationFamilyKey(title) in watched.families
 
     private fun buildRequest(
         attempt: Int,
