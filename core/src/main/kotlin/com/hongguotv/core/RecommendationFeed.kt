@@ -83,10 +83,13 @@ object RecommendationRanking {
     ): List<Series> {
         if (items.isEmpty() || (watchedIds.isEmpty() && watchedFamilies.isEmpty())) return items
         val (fresh, watched) = items.partition { series ->
-            series.id !in watchedIds && recommendationFamilyKey(series.title) !in watchedFamilies
+            !isWatched(series.id, recommendationFamilyKey(series.title), watchedIds, watchedFamilies)
         }
         return fresh + watched
     }
+
+    internal fun isWatched(id: String, family: String, watchedIds: Set<String>, watchedFamilies: Set<String>): Boolean =
+        id in watchedIds || family in watchedFamilies
 
     /** History rows as the two keys the feed can match: series ids and title families. */
     fun fromHistory(history: List<BackupProgress>): RecommendationSeen {
@@ -97,6 +100,28 @@ object RecommendationRanking {
                 .filterTo(linkedSetOf()) { it.isNotBlank() },
         )
     }
+}
+
+/** Keeps watched rows available after fresh rows from later pages. One queue per recommendation visit. */
+class RecommendationQueue {
+    private val offeredIds = mutableSetOf<String>()
+    private val offeredFamilies = mutableSetOf<String>()
+    private val deferred = ArrayDeque<Series>()
+
+    fun offer(items: List<Series>, watched: RecommendationSeen): List<Series> = buildList {
+        for (item in items) {
+            if (!offeredIds.add(item.id)) continue
+            val family = recommendationFamilyKey(item.title)
+            if (family.isNotBlank() && !offeredFamilies.add(family)) continue
+            if (RecommendationRanking.isWatched(item.id, family, watched.ids, watched.families)) {
+                deferred.addLast(item)
+            } else {
+                add(item)
+            }
+        }
+    }
+
+    fun takeDeferred(limit: Int): List<Series> = List(minOf(limit, deferred.size)) { deferred.removeFirst() }
 }
 
 interface RecommendationSeenStore {

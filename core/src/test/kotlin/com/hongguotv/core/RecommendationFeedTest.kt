@@ -15,6 +15,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecommendationFeedTest {
+    @Test fun publicRecommendationsPreferNewRowsAcrossCacheAndLivePages() {
+        val watchedDrama=Series("100","一念江湖",tags="武侠")
+        val newDrama=Series("200","风起长安",tags="武侠")
+        val watched=RecommendationRanking.fromHistory(
+            listOf(BackupProgress(watchedDrama,"101",0,14_000,60_000,false,1)),
+        )
+        val queue=RecommendationQueue()
+        assertEquals(emptyList<Series>(),queue.offer(listOf(watchedDrama),watched))
+        assertEquals(
+            listOf(newDrama),
+            queue.offer(listOf(watchedDrama,Series("102","一念江湖第2季",tags="武侠"),newDrama),watched),
+        )
+        assertEquals(emptyList<Series>(),queue.offer(listOf(newDrama,Series("201","风起长安·番外篇")),watched))
+        assertEquals(listOf(watchedDrama),queue.takeDeferred(1))
+        assertEquals(emptyList<Series>(),queue.takeDeferred(1))
+    }
+
+    @Test fun publicRecommendationsCanReleaseOneWatchedFallbackWithoutDrainingTheQueue() {
+        val first=Series("100","星落人间")
+        val second=Series("200","山河之约")
+        val newDrama=Series("300","明月来时")
+        val history=RecommendationSeen(ids=setOf("100","200"))
+        val queue=RecommendationQueue()
+        assertEquals(emptyList<Series>(),queue.offer(listOf(first,second),history))
+        assertEquals(listOf(first),queue.takeDeferred(1))
+        assertEquals(listOf(newDrama),queue.offer(listOf(first,second,newDrama),history))
+        assertEquals(listOf(second),queue.takeDeferred(Int.MAX_VALUE))
+    }
+
     private fun feedBody(
         ids: List<String>,
         session: String = "recommend-session",
