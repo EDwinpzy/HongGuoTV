@@ -33,6 +33,7 @@ import java.util.concurrent.Executors
 class MainActivity: Activity() {
     private companion object {
         const val TAB_RECOMMEND=10
+        const val RECOMMENDATION_PAGE_LOOKAHEAD=3
         const val PREFETCH_AHEAD=20
         const val PREFETCH_NEAR=3
         /** Feed rows kept warm behind the playing one (detail + stream). */
@@ -171,8 +172,8 @@ class MainActivity: Activity() {
     private var recommendationFeedDetailToken=0
     /** The disk snapshot is a cold-start shortcut; later entries use the live feed. */
     private var recommendationCacheConsumed=false
-    /** While the cached row plays, the live page-1 refresh owns the feed cursor. */
-    private var recommendationStartupRefresh=false
+    private var recommendationQueue=RecommendationQueue()
+    private var recommendationPagesWithoutFresh=0
     private val recommendationFeedDetails=linkedMapOf<String,Detail>()
     private var recommendationStreamJob: java.util.concurrent.Future<*>?=null
     private var recommendationStreamScope: RequestScope?=null
@@ -909,7 +910,6 @@ class MainActivity: Activity() {
         recommendationFeedSwitching=false; recommendationFeedPendingDirection=0
         playbackSpinner?.visibility=View.GONE
         recommendationFeedPageJob?.cancel(true); recommendationFeedPageJob=null
-        recommendationStartupRefresh=false
         recommendationFeedDetailJobs.values.forEach { it.cancel(true) }
         recommendationFeedDetailJobs.clear(); recommendationFeedDetailTokens.clear()
         recommendationFeedDetailToken++
@@ -964,7 +964,8 @@ class MainActivity: Activity() {
         recommendationReturnToPreview=false
         cancelRecommendationFeedJobs()
         recommendationFeedItems=emptyList(); recommendationFeedIndex=-1
-        recommendationFeedPage=0; recommendationFeedHasMore=false
+        recommendationFeedPage=0; recommendationFeedHasMore=true
+        recommendationQueue=RecommendationQueue(); recommendationPagesWithoutFresh=0
         recommendationFeedSwitching=false; recommendationFeedPendingDirection=0
         recommendationFeedDetails.clear()
         recommendationQuality=1080
@@ -974,132 +975,89 @@ class MainActivity: Activity() {
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         directPlayback=false; detail=null
         showRecommendationFeedLoading()
-        val session=recommendationFeedSession
-        val started=android.os.SystemClock.elapsedRealtime()
-        fun accept(page: CatalogPage) {
-            if(!recommendationFeedMode || tab!=TAB_RECOMMEND || session!=recommendationFeedSession) return
-            val items=filterItems(page.items,applyThemeFilter=false).distinctBy { it.id }
-            if(items.isEmpty()) {
-                if(recommendationFeedItems.isNotEmpty()) return
-                showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐，请稍后刷新"))
-                return
-            }
-            library.cacheRecommendation(page)
-            android.util.Log.i(
-                "HongguoTV",
-                "Recommendation start items=${items.size} first=${items.first().id} "+
-                    "elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}",
-            )
-            val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
-            val appended=items.filter { known.add(it.id) }
-            recommendationFeedHasMore=page.hasMore
-            if(recommendationFeedItems.isEmpty()) {
-                recommendationFeedItems=items
-                recommendationFeedPage=1
-                playRecommendationFeedItem(0)
-            } else if(appended.isNotEmpty()) {
-                // The cached first row is already playing. Keep its index stable and
-                // append unseen live rows, so the next DOWN moves to fresh content.
-                recommendationFeedItems=recommendationFeedItems+appended
-                if(recommendationFeedIndex<0) playRecommendationFeedItem(0)
-                // The refresh's page 1 is now in memory and the cursor still sits at
-                // page 1's boundary; a pending DOWN can continue with page 2.
-                maybeLoadNextRecommendationFeedPage(recommendationFeedIndex)
-            }
-            // Cached rows are merged with the live page above; warm the row after
-            // the playing one now, not on the next idle tick.
-            prefetchRecommendationFeedWindow()
-        }
-        fun fail(problem: Throwable) {
-            // A cached row may already be playing; a failed background refresh must
-            // not replace it with an error panel. The next tab entry retries.
-            if(recommendationFeedMode && recommendationFeedItems.isEmpty()) showRecommendationFeedError(problem)
-        }
-        // First entry used to wait for feed -> detail -> stream serially. A cached
-        // first page paints and starts the same path immediately, while the live
-        // live refresh appends rows while keeping the currently playing index.
-        val cached=if(recommendationCacheConsumed) null else library.cachedRecommendation()
-        if(cached!=null && cached.items.isNotEmpty()) {
+        if(!recommendationCacheConsumed) {
             recommendationCacheConsumed=true
-            recommendationFeedItems=filterItems(cached.items,applyThemeFilter=false).distinctBy { it.id }
-            if(recommendationFeedItems.isNotEmpty()) {
-                recommendationFeedPage=1
-                recommendationFeedHasMore=cached.hasMore
-                recommendationStartupRefresh=true
-                android.util.Log.i(
-                    "HongguoTV",
-                    "Recommendation cached start items=${recommendationFeedItems.size} first=${recommendationFeedItems.first().id}",
-                )
-                playRecommendationFeedItem(0)
-            }
-            // playRecommendationFeedItem uses the shared work lane for detail; the
-            // live refresh must not call cancelWork() and kill that request.
-            io.submit {
-                val page=runCatching { repository.recommendations(1) }
-                main.post {
-                    if(session!=recommendationFeedSession) return@post
-                    recommendationStartupRefresh=false
-                    page.onSuccess(::accept).onFailure(::fail)
+            library.cachedRecommendation()?.let {
+                recommendationFeedItems=offerRecommendationRows(it)
+                if(recommendationFeedItems.isNotEmpty()) {
+                    android.util.Log.i("HongguoTV","Recommendation cached start items=${recommendationFeedItems.size}")
                 }
             }
-            return
         }
-        work({
-            repository.recommendations(1)
-        }, ::accept, ::fail)
+        loadNextRecommendationFeedPage()
+        if(recommendationFeedItems.isNotEmpty()) playRecommendationFeedItem(0)
     }
+    private fun offerRecommendationRows(page: CatalogPage): List<Series> =
+        recommendationQueue.offer(
+            filterItems(page.items,applyThemeFilter=false),
+            RecommendationRanking.fromHistory(library.history()),
+        )
+
     private fun loadNextRecommendationFeedPage() {
         if(!recommendationFeedMode || !recommendationFeedHasMore || recommendationFeedPageJob!=null) return
-        // Merge the refreshed first page before appending later pages.
-        if(recommendationStartupRefresh) return
-        val session=recommendationFeedSession; val nextPage=recommendationFeedPage+1
+        val session=recommendationFeedSession
+        val nextPage=recommendationFeedPage+1
         recommendationFeedPageJob=io.submit {
             try {
                 val page=repository.recommendations(nextPage)
                 main.post {
-                    val feedActive=recommendationFeedMode || recommendationReturnToPreview
-                    if(!feedActive || session!=recommendationFeedSession) return@post
+                    if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return@post
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
-                    val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
-                    val fresh=filterItems(page.items,applyThemeFilter=false).filter { known.add(it.id) }
-                    val freshIds=fresh.mapTo(mutableSetOf()) { it.id }
-                    val duplicates=page.items.filterNot { it.id in freshIds }
+                    recommendationFeedHasMore=page.hasMore
+                    if(nextPage==1) library.cacheRecommendation(page)
+                    val fresh=offerRecommendationRows(page)
+                    recommendationPagesWithoutFresh=if(fresh.isEmpty()) recommendationPagesWithoutFresh+1 else 0
+                    val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
+                    val direction=recommendationFeedPendingDirection
+                    val waiting=starting || direction!=0
+                    val reachedLimit=recommendationPagesWithoutFresh>=RECOMMENDATION_PAGE_LOOKAHEAD
+                    val replay=when {
+                        !page.hasMore -> recommendationQueue.takeDeferred(Int.MAX_VALUE)
+                        waiting && reachedLimit -> recommendationQueue.takeDeferred(1)
+                        else -> emptyList()
+                    }
+                    val appended=fresh+replay
+                    recommendationFeedItems+=appended
                     android.util.Log.i(
                         "HongguoTV",
-                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} "+
-                            "duplicates=${duplicates.joinToString(",") { it.id }}",
+                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} replay=${replay.size}",
                     )
-                    recommendationFeedItems=recommendationFeedItems+fresh
-                    recommendationFeedHasMore=page.hasMore
-                    val direction=recommendationFeedPendingDirection; recommendationFeedPendingDirection=0
-                    if(direction!=0 && fresh.isNotEmpty()) {
-                        if(direction<0) playRecommendationFeedItem(recommendationFeedItems.size-fresh.size)
-                        else switchRecommendationFeed(direction)
+                    if(appended.isEmpty() && waiting && page.hasMore && !reachedLimit) {
+                        loadNextRecommendationFeedPage()
+                        return@post
                     }
-                    else if(fresh.isEmpty()) {
-                        if(direction!=0 && page.hasMore) {
-                            recommendationFeedPendingDirection=direction
-                            loadNextRecommendationFeedPage()
-                        } else {
-                            playbackSpinner?.visibility=View.GONE
-                            if(direction!=0 && recommendationFeedMode) {
-                                Toast.makeText(this@MainActivity,"没有更多推荐了",Toast.LENGTH_SHORT).show()
-                            }
+                    recommendationFeedPendingDirection=0
+                    if(waiting) recommendationPagesWithoutFresh=0
+                    when {
+                        starting && recommendationFeedItems.isNotEmpty() -> playRecommendationFeedItem(0)
+                        starting -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐，请稍后刷新"))
+                        direction!=0 && appended.isNotEmpty() -> {
+                            if(direction<0) playRecommendationFeedItem(recommendationFeedItems.size-appended.size)
+                            else switchRecommendationFeed(direction)
                         }
+                        direction!=0 -> {
+                            playbackSpinner?.visibility=View.GONE
+                            val message=if(page.hasMore) "暂时没有新的推荐，再按下键继续查找" else "没有更多推荐了"
+                            Toast.makeText(this@MainActivity,message,Toast.LENGTH_SHORT).show()
+                        }
+                        appended.isNotEmpty() -> prefetchRecommendationFeedWindow()
                     }
                 }
-            } catch(_: Exception) {
+            } catch(problem: Exception) {
                 main.post {
-                    val feedActive=recommendationFeedMode || recommendationReturnToPreview
-                    if(!feedActive || session!=recommendationFeedSession) return@post
+                    if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return@post
                     recommendationFeedPageJob=null
-                    recommendationFeedPendingDirection=0; playbackSpinner?.visibility=View.GONE
-                    if(recommendationFeedMode) Toast.makeText(
-                        this@MainActivity,
-                        "加载更多推荐失败，请稍后重试",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    recommendationFeedPendingDirection=0
+                    val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
+                    if(starting) {
+                        recommendationFeedItems+=recommendationQueue.takeDeferred(1)
+                        if(recommendationFeedItems.isNotEmpty()) playRecommendationFeedItem(0)
+                        else showRecommendationFeedError(problem)
+                    } else if(recommendationFeedMode) {
+                        playbackSpinner?.visibility=View.GONE
+                        Toast.makeText(this@MainActivity,"加载更多推荐失败，请稍后重试",Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
