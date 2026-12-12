@@ -1524,3 +1524,28 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 设备输入均为 ADB 注入的方向键/OK/快进键，不是物理遥控器。本轮未遍历所有剧集的季信息，也未验证无下一季/多候选时的实机停留表现；这些分支由 `RelatedWorksTest` 覆盖。
 
 产物 SHA-256：`app-release.apk` `1A5708DE72782925169CBA9D06C11D0ABF7EF7A65B9A8372771D3E5003EC39F7`；`app-release.aab` `E5D911C2365CFAC0E1834684A53107910AAFA02A4E6AFB517CF4E9D4F48F3653`。
+
+## 2026-12-12 推荐降权、首屏缓存与预加载
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.43（versionCode 10143） |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB 注入方向键、OK 与顶部导航点击；不是物理遥控器 |
+
+`1.1.43` 调整推荐页：本地观看历史只降权、不隐藏，按剧集 id 与季号不敏感标题族把看过的剧排到同批未看内容之后；首屏保存 24 小时元数据快照，冷启动先播缓存并在后台刷新在线批次；播放时并行解析后 2 条推荐详情并依次预热播放流，`DOWN` 切条可直接认领已准备流。
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| 推荐排序单测 | PASS | `RecommendationFeedTest` 覆盖已看降权不删除、跨季标题族降权、无历史保持原序、历史快照、账号页降权、缓存只存元数据、TV 默认首屏一轮即停 |
+| app 单测 / 编译 | PASS | `:app:testDebugUnitTest`、`:app:compileDebugKotlin` BUILD SUCCESSFUL |
+| 全量 core 测试 | 1 项环境失败 | 323 项中仅既有联网探针 `Ep46DiagTest` 失败：实时接口 `HTTP 444`，与本次改动无关 |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease` BUILD SUCCESSFUL |
+| S621 冷启动缓存 | PASS | 强停后启动并进入推荐页，日志出现 `Recommendation cached start items=...`，随后 `Recommendation start ... fresh=true` 在线刷新落地 |
+| S621 首屏耗时 | PASS（改进） | Debug 冷启动首条首帧 7149ms；Release 1.1.43 覆盖安装后 5113ms，在线刷新约 11.8s 落地 |
+| S621 连续预加载 | PASS | 日志连续出现 `Prepared recommendation ... episode=1 quality=1080P` |
+| S621 预加载命中 | PASS | Debug 连续两次按 `DOWN`：`preloaded=true warmed=true`，首帧 672ms、724ms；Release 1.1.43 按 `DOWN` 首帧 982ms |
+
+设备输入均为 ADB 注入的方向键与导航点击，不是物理遥控器。冷启动首条仍受上游详情与播放接口影响，缓存只保存元数据、不保存播放 URL；弱网、断网与真实遥控器连按未验证。
+
+产物 SHA-256：`app-release.apk` `DED9D5F072F0D831FC656535A19CB910F3989F0B74E3AF7913AC73AA5E2E9E6E`；`app-release.aab` `86B1D20F3E3683CFC18FFB9466B031665CD4319964323C18BF38EE8012D7AF24`。APK 已确认 `versionName=1.1.43`、`versionCode=10143`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。S621 覆盖安装返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留。

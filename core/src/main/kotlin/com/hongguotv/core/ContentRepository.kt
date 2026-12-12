@@ -178,6 +178,11 @@ class ContentRepository(
     /** Guest feed's own seen set: the ai_series channel repeats rows across calls. */
     private val guestRecommendationCursor = RecommendationCursor()
     @Volatile var recommendationSeenStore: RecommendationSeenStore = IgnoreRecommendationSeenStore
+    /**
+     * Main-thread snapshot of local watch history. Feed pages are built on a worker,
+     * so this must never read the main-thread-owned Library from that worker.
+     */
+    @Volatile var recommendationHistory: RecommendationSeen = RecommendationSeen()
 
     private fun card(item: JSONObject): Series {
         val o = if (item.optJSONObject("video_data") != null) item.optJSONObject("video_data")!! else item
@@ -251,7 +256,13 @@ class ContentRepository(
     ): CatalogPage {
         if (account == null) return popularRecommendations(page)
         val feed = recommendationFeed?.takeIf { recommendationIdentity == identity }
-            ?: RecommendationFeed(http, account, clock = clock, seenStore = recommendationSeenStore).also {
+            ?: RecommendationFeed(
+                http,
+                account,
+                clock = clock,
+                seenStore = recommendationSeenStore,
+                history = { recommendationHistory },
+            ).also {
                 recommendationFeed = it
                 recommendationIdentity = identity
             }
@@ -273,6 +284,7 @@ class ContentRepository(
                 account,
                 clock = clock,
                 seenStore = recommendationSeenStore,
+                history = { recommendationHistory },
             )
             recommendationIdentity = identity
         } else {
@@ -322,7 +334,8 @@ class ContentRepository(
             freshRow
         }
         runCatching { recommendationSeenStore.save(guestRecommendationCursor.snapshot()) }
-        return fresh
+        val watched = recommendationHistory
+        return fresh.copy(items = RecommendationRanking.demoteWatched(fresh.items, watched.ids, watched.families))
     }
 
     /** One landpage feed page.

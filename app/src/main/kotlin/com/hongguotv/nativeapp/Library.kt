@@ -20,6 +20,8 @@ class Library(context: Context) {
         val retiredWrites = mutableListOf<LatestWriteQueue<String, () -> Any?>>()
         // Solid dedupe memory for a week; older entries expire so the feed never dries up permanently.
         const val RECOMMENDATION_SEEN_TTL_MS = 7L * 24 * 60 * 60 * 1000
+        // The first-page snapshot is only a speed-up; a day-old recommendation is not useful.
+        const val RECOMMENDATION_PAGE_TTL_MS = 24L * 60 * 60 * 1000
     }
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -225,6 +227,23 @@ class Library(context: Context) {
             .putStringSet("seenFamilies", seen.families.take(540).toSet())
             .putLong("seenSavedAt", System.currentTimeMillis())
             .commit()
+    }
+    /**
+     * Last successfully fetched recommendation page. Metadata only (no playback URLs),
+     * so entering the tab can play immediately while the live feed refreshes. It is
+     * deliberately short-lived: a stale row is worse than one extra loading second.
+     */
+    fun cachedRecommendation(): CatalogPage? {
+        val savedAt = recommendationPrefs.getLong("pageSavedAt", 0L)
+        if (savedAt <= 0L || System.currentTimeMillis() - savedAt > RECOMMENDATION_PAGE_TTL_MS) return null
+        return CatalogSnapshot.decode(recommendationPrefs.getString("page", null).orEmpty(), System.currentTimeMillis())
+    }
+    fun cacheRecommendation(page: CatalogPage) {
+        if (page.items.isEmpty()) return
+        recommendationPrefs.edit()
+            .putString("page", CatalogSnapshot.encode(page.items, page.hasMore, System.currentTimeMillis()))
+            .putLong("pageSavedAt", System.currentTimeMillis())
+            .apply()
     }
     var maxQuality: Int
         get() = state().settings.quality
