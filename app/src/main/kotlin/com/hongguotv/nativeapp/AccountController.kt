@@ -1,8 +1,4 @@
 // Adapted 2026-11-07 from tsukiyo-zero/hongguoTV 0.1.26 (GPL-3.0-only).
-// Port note: recommendation/feed-integration members (recommendationCredentials,
-// recommendationLoading, recommendationStartupCache, recommendationIdentity) and
-// the FeedStartupCache dependency were intentionally dropped - our home feed does
-// not integrate account-driven recommendations yet.
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
 
@@ -166,7 +162,6 @@ class AccountController(
     private val store = AccountStore(activity)
     @Volatile private var generation = 0
     @Volatile private var closed = false
-    private var accountRestored = false
     private var accountRestoreFailed = false
     private var credentials: AccountCredentials? = null
     private var profile: CloudProfile? = null
@@ -190,14 +185,6 @@ class AccountController(
     private var choiceDialog: Dialog? = null
     private var qrDialog: Dialog? = null
     var onHistoryChanged: (() -> Unit)? = null
-
-    internal fun recommendationCredentials() = credentials?.takeIf { profile != null }
-
-    internal val recommendationLoading
-        get() = !accountRestored || (credentials != null && profile == null && busy)
-
-    internal val recommendationIdentity
-        get() = "$generation:${profile?.id.orEmpty()}:$recommendationLoading"
 
     val signedIn
         get() = credentials != null
@@ -448,7 +435,6 @@ class AccountController(
             val saved = runCatching { store.read() }
             main.post {
                 if (closed || token != generation) return@post
-                accountRestored = true
                 accountRestoreFailed = saved.isFailure
                 credentials = saved.getOrNull()
                 status =
@@ -888,7 +874,6 @@ class AccountController(
     }
 
     private fun acceptAccount(next: AccountCredentials, account: CloudProfile) {
-        accountRestored = true
         accountRestoreFailed = false
         credentials = next
         profile = account
@@ -1427,7 +1412,6 @@ class AccountController(
     }
 
     private fun logout() {
-        accountRestored = true
         accountRestoreFailed = false
         generation++
         busy = false

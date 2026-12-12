@@ -11,6 +11,11 @@ import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
+class MediaRangeHttpException(val status: Int) :
+    IOException("视频服务器不支持分段读取（HTTP $status）") {
+    val needsNewUrl: Boolean get() = status == 401 || status == 403 || status == 404 || status == 410 || status == 416
+}
+
 /** One playback stream. No listening socket or local HTTP service. */
 class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeable {
     @Volatile private var closed=false
@@ -64,7 +69,7 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
                     val message="视频服务器不支持分段读取（HTTP ${response.code}）"
                     if(response.code>=500 || response.code==408 || response.code==429)
                         throw RetryableRangeException(message)
-                    throw IOException(message)
+                    throw MediaRangeHttpException(response.code)
                 }
                 val body=response.body ?: throw RetryableRangeException("视频分段为空")
                 val bytes=ByteArray(expected)
@@ -82,6 +87,7 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
                     if(read==0) throw RetryableRangeException("视频分段读取中断",e)
                 }
                 if(read==0) throw RetryableRangeException("视频分段为空")
+                if(closed) throw InterruptedIOException("播放请求已取消")
                 Range(if(read==expected) bytes else bytes.copyOf(read),full)
             }
         } finally { synchronized(calls) { calls-=call } }
@@ -93,7 +99,7 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
      */
     private fun range(start: Long,end: Long): Range {
         require(start>=0 && end>=start && end-start<8*1024*1024)
-        val output=ByteArrayOutputStream((end-start+1).coerceAtMost(1024*1024L).toInt())
+        var output: ByteArrayOutputStream?=null
         var position=start
         var full=0L
         var requests=0
@@ -106,16 +112,19 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
         while(true) {
             val target=if(full>0) minOf(end,full-1) else end
             if(position>target) break
-            if(requests>=MAX_REQUESTS) throw IOException("视频分段请求过多")
-            if(System.nanoTime()>=deadline) throw SocketTimeoutException("视频读取超时")
             var retries=0
             while(true) {
+                if(closed || Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
+                if(requests>=MAX_REQUESTS) throw IOException("视频分段请求过多")
+                if(System.nanoTime()>=deadline) throw SocketTimeoutException("视频读取超时")
+                requests++
                 try {
                     val chunk=rangeOnce(position,target,deadline)
                     if(full==0L) full=chunk.total else if(full!=chunk.total) throw IOException("视频资源已变化，请重试")
+                    if(position==start && chunk.bytes.size.toLong()==minOf(end,full-1)-start+1) return chunk
+                    if(output==null) output=ByteArrayOutputStream((end-start+1).coerceAtMost(1024*1024L).toInt())
                     output.write(chunk.bytes)
                     position+=chunk.bytes.size
-                    requests++
                     break
                 } catch(e: IOException) {
                     if(closed || Thread.currentThread().isInterrupted)
@@ -132,7 +141,7 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
                 }
             }
         }
-        return Range(output.toByteArray(),full)
+        return Range(output?.toByteArray() ?: byteArrayOf(),full)
     }
 
     /** Retry only transport resets; a deterministic HTTP 4xx must surface at once. */
@@ -167,8 +176,9 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
         prefix=first.bytes
         val end=MediaCrypto.headerEnd(first.bytes,total)
         val header=if(end>first.bytes.size) first.bytes+range(first.bytes.size.toLong(),end-1L).bytes else first.bytes.copyOf(end)
-        prepared=MediaCrypto.prepare(header,info.key)
-        if(prepared.samples.any { it.end>total }) throw IOException("视频样本超出资源大小")
+        val parsed=MediaCrypto.prepare(header,info.key)
+        if(parsed.samples.any { it.end>total }) throw IOException("视频样本超出资源大小")
+        prepared=parsed
         return this
     }
     /** Bounded warm-up. Retains raw bytes so decryption still uses the absolute sample offset. */
@@ -203,6 +213,11 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
         val first=if(available>0) cached.copyOfRange(start.toInt(),start.toInt()+available) else byteArrayOf()
         val raw=if(start+available<end) first+range(start+available,end-1).bytes else first
         return MediaCrypto.decrypt(raw,start,info.key,prepared)
+    }
+    /** A decoder can consume the remaining cached bytes while the next Range is in flight. */
+    internal fun readBlock(start: Long,length: Int): ByteArray {
+        val cachedRemaining=(prefix.size.toLong()-start).coerceAtLeast(0)
+        return read(start,if(cachedRemaining>0) minOf(length.toLong(),cachedRemaining).toInt() else length)
     }
     /** Coded video size from the prepared (decrypted) MP4 header; null before prepare(). */
     @Synchronized fun trackInfo(): com.hongguotv.core.VideoTracks.Track? {

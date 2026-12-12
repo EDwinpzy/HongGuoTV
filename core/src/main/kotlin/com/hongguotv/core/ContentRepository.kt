@@ -41,9 +41,27 @@ internal fun coverUrl(s: String): String {
     if (!hash.matches(Regex("[0-9a-f]{16,64}"))) return url
     return "https://p3-novel.byteimg.com/novel-pic/$hash~tplv-shrink:640:0.image"
 }
-data class Series(val id: String, val title: String, val cover: String = "", val description: String = "", val badge: String = "", val tags: String = "", val landscape: Boolean? = null) {
-    fun toJson() = JSONObject().put("id",id).put("title",title).put("cover",cover).put("description",description).put("badge",badge).put("tags",tags).put("landscape",landscape ?: JSONObject.NULL)
-    companion object { fun fromJson(o: JSONObject) = Series(o.str("id"),o.str("title"),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags"),if(o.has("landscape")&&!o.isNull("landscape")) o.optBoolean("landscape") else null) }
+data class Series(
+    val id: String,
+    val title: String,
+    val cover: String = "",
+    val description: String = "",
+    val badge: String = "",
+    val tags: String = "",
+    val landscape: Boolean? = null,
+    val contentType: ContentType? = null,
+) {
+    fun toJson() = JSONObject().put("id",id).put("title",title).put("cover",cover)
+        .put("description",description).put("badge",badge).put("tags",tags)
+        .put("landscape",landscape ?: JSONObject.NULL).put("contentType",contentType?.storedValue)
+
+    companion object {
+        fun fromJson(o: JSONObject) = Series(
+            o.str("id"),o.str("title"),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags"),
+            if(o.has("landscape") && !o.isNull("landscape")) o.optBoolean("landscape") else null,
+            ContentType.entries.firstOrNull { it.storedValue == o.str("contentType") },
+        )
+    }
 }
 data class Detail(val series: Series, val episodes: List<String>, val contentType: ContentType = ContentType.SHORT)
 data class RankPosition(val rank: Int?, val heat: String)
@@ -173,16 +191,6 @@ class ContentRepository(
     // ---------- catalog (App landpage) ----------
 
     private val catalogCursors = linkedMapOf<String, Pair<Int,String>>() // genre key -> (offset, session)
-    private var recommendationFeed: RecommendationFeed? = null
-    private var recommendationIdentity = ""
-    /** Guest feed's own seen set: the ai_series channel repeats rows across calls. */
-    private val guestRecommendationCursor = RecommendationCursor()
-    @Volatile var recommendationSeenStore: RecommendationSeenStore = IgnoreRecommendationSeenStore
-    /**
-     * Main-thread snapshot of local watch history. Feed pages are built on a worker,
-     * so this must never read the main-thread-owned Library from that worker.
-     */
-    @Volatile var recommendationHistory: RecommendationSeen = RecommendationSeen()
 
     private fun card(item: JSONObject): Series {
         val o = if (item.optJSONObject("video_data") != null) item.optJSONObject("video_data")!! else item
@@ -244,100 +252,31 @@ class ContentRepository(
             Theme("all","全部"),type)
     }
 
-    /**
-     * Recommendation tab. A verified account uses the official account feed; a guest
-     * gets a mixed popular feed so the tab is useful before login.
-     */
-    @Synchronized
-    fun recommendations(
-        page: Int = 1,
-        account: AccountCredentials? = null,
-        identity: String = "",
-    ): CatalogPage {
-        if (account == null) return popularRecommendations(page)
-        val feed = recommendationFeed?.takeIf { recommendationIdentity == identity }
-            ?: RecommendationFeed(
-                http,
-                account,
-                clock = clock,
-                seenStore = recommendationSeenStore,
-                history = { recommendationHistory },
-            ).also {
-                recommendationFeed = it
-                recommendationIdentity = identity
+    /** Mix the public, unfiltered catalogs without sending account data or watch history. */
+    fun recommendations(page: Int = 1): CatalogPage {
+        require(page in 1..100)
+        var firstFailure: IOException? = null
+        val pages = linkedMapOf<ContentType,CatalogPage>()
+        for (type in listOf(ContentType.SHORT, ContentType.COMIC, ContentType.AI)) {
+            try {
+                pages[type] = home(page, type)
+            } catch (error: IOException) {
+                if (Thread.currentThread().isInterrupted ||
+                    (error is java.io.InterruptedIOException && error.message == "请求已取消")) throw error
+                if (firstFailure == null) firstFailure = error
             }
-        return feed.page(page)
-    }
-
-    /**
-     * Start a fresh recommendation batch for the tab entry. The seen-id set is retained
-     * inside the existing feed, so even if the server repeats its first rows the UI gets
-     * the next unseen items instead of replaying the previous batch.
-     */
-    @Synchronized
-    fun beginRecommendationBatch(account: AccountCredentials?, identity: String) {
-        if (account == null) return
-        val feed = recommendationFeed?.takeIf { recommendationIdentity == identity }
-        if (feed == null) {
-            recommendationFeed = RecommendationFeed(
-                http,
-                account,
-                clock = clock,
-                seenStore = recommendationSeenStore,
-                history = { recommendationHistory },
-            )
-            recommendationIdentity = identity
-        } else {
-            feed.reset()
         }
-    }
-
-    @Synchronized
-    fun resetRecommendations() {
-        recommendationFeed = null
-        recommendationIdentity = ""
-    }
-
-    /**
-     * Guest feed: landscape AI dramas only, from the App's own ai_series channel.
-     * Rows already served (by id or by title family) are never served again: the
-     * seen set is persisted through [recommendationSeenStore], so it survives a
-     * restart exactly like the account feed. One server round usually yields only
-     * a couple of eligible rows, so the first page keeps pulling (bounded) until
-     * the guest batch has enough unseen items.
-     */
-    private fun popularRecommendations(page: Int): CatalogPage {
-        runCatching { recommendationSeenStore.load() }.getOrNull()?.let { remembered ->
-            guestRecommendationCursor.remember(remembered.ids)
-            guestRecommendationCursor.rememberFamilies(remembered.families)
-        }
-        // Decided inside feedPage's collection loop so it keeps pulling until
-        // enough UNSEEN rows are gathered, instead of filling a page and then
-        // dropping most of it.
-        val seenIds = guestRecommendationCursor.seenIds().toMutableSet()
-        val seenFamilies = guestRecommendationCursor.seenFamilyKeys().toMutableSet()
-        val fresh = feedPage(
-            page,
-            feedGenre(ContentType.AI),
-            feedScene(ContentType.AI),
-            emptyList(),
-            "recommend:ai_series",
-            target = if (page == 1) 4 else 1,
-        ) { item ->
-            val family = recommendationFamilyKey(item.title)
-            val freshRow = item.landscape == true && seenIds.add(item.id) &&
-                (family.isBlank() || seenFamilies.add(family))
-            if (freshRow) {
-                guestRecommendationCursor.markSeen(item.id)
-                if (family.isNotBlank()) guestRecommendationCursor.rememberFamilies(listOf(family))
+        val rows = buildList {
+            val rowCount = pages.values.maxOfOrNull { it.items.size } ?: 0
+            for (index in 0 until rowCount) {
+                for ((type, catalog) in pages) {
+                    catalog.items.getOrNull(index)?.let { add(it.copy(contentType = type)) }
+                }
             }
-            freshRow
-        }
-        runCatching { recommendationSeenStore.save(guestRecommendationCursor.snapshot()) }
-        val watched = recommendationHistory
-        return fresh.copy(items = RecommendationRanking.demoteWatched(fresh.items, watched.ids, watched.families))
+        }.distinctBy { it.id }
+        if (rows.isEmpty()) firstFailure?.let { throw it }
+        return CatalogPage(rows, pages.values.any { it.hasMore })
     }
-
     /** One landpage feed page.
      *  [themeIds] carries a numeric category_dim_theme filter (e.g. "37" for 穿越) —
      *  honoured on the short_play and comic_series channels. (The ai_series channel
@@ -348,10 +287,9 @@ class ContentRepository(
         genre: String,
         scene: String,
         themeIds: List<String>,
-        cursorKey: String = "category:$genre${if(themeIds.isEmpty()) "" else ":theme${themeIds.joinToString(",")}"}",
-        target: Int = if (page == 1) 12 else 1,
-        accept: (Series) -> Boolean = { true },
     ): CatalogPage {
+        val cursorKey = "category:$genre:theme${themeIds.joinToString(",")}"
+        val target = if (page == 1) 12 else 1
         // The App feed is cursor-based: the server returns next_offset + session_id and
         // may return ANY number of items per call (5, 14, 23… — it used to be a fixed 18).
         // Page 1 keeps fetching forward until a full shelf (12+) is collected, so the home
@@ -389,16 +327,14 @@ class ContentRepository(
             }
             val rows = data.optJSONObject("data")?.optJSONArray("video_data")
                 ?: if (round == 0) throw IOException("首页数据暂不可用") else { hasMore = false; break }
-            all += valid(rows.objects().map(::card)).filter(accept)
+            all += valid(rows.objects().map(::card))
             hasMore = data.optJSONObject("data")?.optBoolean("has_more", false) ?: false
             offset = data.optJSONObject("data")?.optInt("next_offset", offset + 18) ?: offset + 18
             sessionId = data.optJSONObject("data")?.str("session_id") ?: sessionId
             synchronized(catalogCursors) { catalogCursors[cursorKey] = offset to sessionId }
             round++
             // Enough content, nothing more, or a safety cap on follow-up rounds.
-            // Catalog grids: page 1 fills a 12-row shelf, later pages take one
-            // round. The guest recommendation feed passes target 4/1 so it keeps
-            // pulling past rounds that only contain seen rows.
+            // Catalog grids: page 1 fills a 12-row shelf, later pages take one round.
             if (all.size >= target || !hasMore || round >= 3) break
         }
         return CatalogPage(all, hasMore && page < 100)

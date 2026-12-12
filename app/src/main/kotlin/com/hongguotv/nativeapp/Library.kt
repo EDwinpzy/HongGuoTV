@@ -18,8 +18,6 @@ class Library(context: Context) {
     private companion object {
         // A replacement Activity must not load before its predecessor's final checkpoint commits.
         val retiredWrites = mutableListOf<LatestWriteQueue<String, () -> Any?>>()
-        // Solid dedupe memory for a week; older entries expire so the feed never dries up permanently.
-        const val RECOMMENDATION_SEEN_TTL_MS = 7L * 24 * 60 * 60 * 1000
         // The first-page snapshot is only a speed-up; a day-old recommendation is not useful.
         const val RECOMMENDATION_PAGE_TTL_MS = 24L * 60 * 60 * 1000
     }
@@ -29,7 +27,7 @@ class Library(context: Context) {
     private val prefs by lazy { app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE) }
     private val homePrefs by lazy { app.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE) }
     private val recommendationPrefs by lazy {
-        app.getSharedPreferences("native-recommendation-v1", Context.MODE_PRIVATE)
+        app.getSharedPreferences("native-public-recommendation-v1", Context.MODE_PRIVATE)
     }
     private val writes = LatestWriteQueue<String, () -> Any?>("hongguotv-library-write", write = { batch -> commit(prefs, batch) },
         failed = { Log.w("HongguoTV", "Local library commit failed; pending changes retained for retry") })
@@ -210,23 +208,6 @@ class Library(context: Context) {
         themes[key] = CatalogPage(retained, hasMore)
         themeSavedAt[key] = now
         homeWrites.submit(mapOf("theme-$key" to { CatalogSnapshot.encode(retained, hasMore, now) }))
-    }
-    fun recommendationSeen(): RecommendationSeen {
-        val savedAt = recommendationPrefs.getLong("seenSavedAt", 0L)
-        if (savedAt <= 0L || System.currentTimeMillis() - savedAt > RECOMMENDATION_SEEN_TTL_MS) {
-            return RecommendationSeen()
-        }
-        return RecommendationSeen(
-            ids = recommendationPrefs.getStringSet("seenIds", emptySet()).orEmpty().toSet(),
-            families = recommendationPrefs.getStringSet("seenFamilies", emptySet()).orEmpty().toSet(),
-        )
-    }
-    fun saveRecommendationSeen(seen: RecommendationSeen) {
-        recommendationPrefs.edit()
-            .putStringSet("seenIds", seen.ids.take(540).toSet())
-            .putStringSet("seenFamilies", seen.families.take(540).toSet())
-            .putLong("seenSavedAt", System.currentTimeMillis())
-            .commit()
     }
     /**
      * Last successfully fetched recommendation page. Metadata only (no playback URLs),

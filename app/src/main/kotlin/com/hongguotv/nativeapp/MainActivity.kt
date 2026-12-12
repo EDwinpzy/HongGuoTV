@@ -20,6 +20,8 @@ import android.text.TextUtils
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -38,6 +40,7 @@ class MainActivity: Activity() {
         const val PREFETCH_COOLDOWN_MS=8_000L
         const val PREFETCH_BUFFER_NEAR_MS=10_000L
         const val PREFETCH_BUFFER_FAR_MS=25_000L
+        const val PREFETCH_RECOMMEND_BUFFER_MS=4_000L
         const val PREFETCH_BUFFER_PAUSE_MS=15_000L
         const val PLAYER_CONTROLS_AUTO_HIDE_MS=4_000L
         const val DANMAKU_EMPTY_PAGE_RETRIES=3
@@ -150,8 +153,6 @@ class MainActivity: Activity() {
     private var rebuildingGrid=false
     /** Refresh button + status line for the global short/comic drama tabs. */
     private var tabRefresh: View?=null
-    /** Account/source identity behind the recommendation feed. */
-    private var recommendationIdentity=""
     /** Immersive recommendation feed: one series episode at a time, D-pad up/down switches items. */
     private var recommendationFeedMode=false
     /** Formal playback was entered from the preview; BACK restores that same feed item. */
@@ -321,6 +322,7 @@ class MainActivity: Activity() {
     private var retryPosition=0L
     private var requestedAutoplay=true
     private var retryAutoplay=true
+    private var refreshPlaybackUrl=false
     private var foreground=false
     private lateinit var connectivity: ConnectivityManager
     private var networkRegistered=false
@@ -337,7 +339,7 @@ class MainActivity: Activity() {
             if(!networkAvailable()) scheduleRecovery()
             else if(recovery.consume()) {
                 android.util.Log.i("HongguoTV","Automatic playback recovery ${recovery.attempts}/3 at ${retryPosition}ms")
-                if(!retryPlaybackInPlace()) {
+                if(recovery.attempts!=1 || refreshPlaybackUrl || !retryPlaybackInPlace()) {
                     playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true)
                 }
             }
@@ -355,9 +357,7 @@ class MainActivity: Activity() {
             else {
                 recovery.reset()
                 android.util.Log.i("HongguoTV","Silent playback restart cycle at ${retryPosition}ms")
-                if(!retryPlaybackInPlace()) {
-                    playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true)
-                }
+                playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true)
             }
         }
     }
@@ -470,10 +470,6 @@ class MainActivity: Activity() {
             if(::cloudAccount.isInitialized) {
                 cloudAccount.syncIfStale()
                 cloudAccount.syncReservationsIfStale()
-                if(screen=="catalog" && tab==TAB_RECOMMEND && !cloudAccount.recommendationLoading &&
-                    recommendationIdentity!=cloudAccount.recommendationIdentity) {
-                    showCatalog(true)
-                }
             }
             if(screen=="player") {
                 if(sleepTimer.poll()) stopForSleep()
@@ -578,11 +574,6 @@ class MainActivity: Activity() {
         super.onCreate(state)
         window.decorView.systemUiVisibility=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         library=Library(this); artwork=ArtworkLoader(this); tvTools=TvTools(this); root=FrameLayout(this).apply { background=TvStyle.pageBackground(this@MainActivity) }; setContentView(root)
-        repository.recommendationSeenStore = object : RecommendationSeenStore {
-            override fun load() = library.recommendationSeen()
-            override fun save(seen: RecommendationSeen) = library.saveRecommendationSeen(seen)
-        }
-        refreshRecommendationHistory()
         // Decoder capability probe + learned runtime failures (upstream 2026-11-14 port).
         // TV boxes over-report AVC sizes; the log line makes a TV screenshot diagnostic.
         CodecCapabilities.init(this); CodecCapabilities.logDeviceCapabilities()
@@ -596,7 +587,6 @@ class MainActivity: Activity() {
         // local shelves; TV-side favorite toggles mirror to the account immediately.
         cloudAccount.onHistoryChanged={
             accountButton?.text="红果账号  ·  ${cloudAccount.accountLabel}"
-            refreshRecommendationHistory()
             refreshLibraryCards("",false)
         }
         updater=AppUpdater(this) { foreground && library.isLoaded && screen=="catalog" && !tvTools.showing && !cloudAccount.showing }
@@ -610,15 +600,6 @@ class MainActivity: Activity() {
     private fun showLibraryError(problem: Throwable) {
         val body=base(); error(body,problem) { base(); loadLibrary() }
     }
-    /**
-     * Publish a main-thread history snapshot for the worker-side feed ranking.
-     * Called after library load, after every checkpoint, and when cloud history
-     * merges; reading Library from the feed worker would violate its ownership.
-     */
-    private fun refreshRecommendationHistory() {
-        if(!::library.isInitialized || !library.isLoaded) return
-        repository.recommendationHistory=RecommendationRanking.fromHistory(library.history())
-    }
     private fun loadLibrary() {
         libraryLoadError=null
         library.        loadAsync(onFailure={ problem ->
@@ -626,7 +607,6 @@ class MainActivity: Activity() {
         }) {
             // App start: the first screen is the home tab with focus on the top nav "首页".
             if(!isDestroyed && foreground) {
-                refreshRecommendationHistory()
                 showCatalog(load=true,focusNav=true); favoriteMonitor.check()
             }
         }
@@ -664,17 +644,6 @@ class MainActivity: Activity() {
         catalogPrefetchJob?.cancel(true)
         catalogPrefetchJob=null
     }
-    private fun fetchRecommendationPage(
-        repositoryPage: Int,
-        account: AccountCredentials?,
-        identity: String,
-    ): CatalogPage = try {
-            filterPage(repository.recommendations(repositoryPage,account,identity))
-        } catch(problem: java.io.IOException) {
-            if(problem.message?.contains("推荐已刷新")!=true) throw problem
-            repository.beginRecommendationBatch(account,identity)
-            filterPage(repository.recommendations(1,account,identity))
-        }
     private fun base(title: String?=null): LinearLayout {
         root.removeAllViews(); root.background=TvStyle.backdrop()
         loadingOverlay=null
@@ -885,8 +854,8 @@ class MainActivity: Activity() {
         if(next==4) { tvQuery=""; tvSuggests=emptyList(); tvResultQuery=""; catalog=emptyList(); hasMore=false; query="" }
         // Focus arrived on another nav button (D-pad left/right): the page switches under
         // it, focus stays on that nav button. focusNav keeps the grid from stealing focus.
-        if(navSwitchFocus) { navSwitchFocus=false; showCatalog(load=(next!=4 && catalog.isEmpty() && !localCatalog()),focusNav=true,freshRecommendation=next==TAB_RECOMMEND) }
-        else showCatalog(load=(next!=4 && next!=9 && !localCatalog() && catalog.isEmpty()),freshRecommendation=next==TAB_RECOMMEND)
+        if(navSwitchFocus) { navSwitchFocus=false; showCatalog(load=(next!=4 && catalog.isEmpty() && !localCatalog()),focusNav=true) }
+        else showCatalog(load=(next!=4 && next!=9 && !localCatalog() && catalog.isEmpty()))
     }
     private fun leaveCollection() {
         if(collection==null) return
@@ -905,18 +874,19 @@ class MainActivity: Activity() {
      * field, so unknown must stay visible); theme rows are dropped by keyword when the
      * theme filter is on. Both switches live in settings and default to off.
      */
-    private fun filterItems(items: List<Series>): List<Series> {
+    private fun filterItems(items: List<Series>, applyThemeFilter: Boolean=true): List<Series> {
+        val filterThemes=applyThemeFilter && library.filterThemes
         // Both switches off: no probe verdict can change what is visible, so keep the
         // list untouched (this is the hot path on every grid render).
-        if(!library.filterPortrait && !library.filterThemes) return items
+        if(!library.filterPortrait && !filterThemes) return items
         return ContentFilter.apply(items.map { series ->
             // A playback probe already settled this series' orientation: the list
             // payload had no field, so apply the verified verdict to the row.
             if(series.landscape==null && series.id in library.portraitIds()) series.copy(landscape=false) else series
-        }, library.filterPortrait, library.filterThemes)
+        }, library.filterPortrait, filterThemes)
     }
-    private fun filterPage(page: CatalogPage): CatalogPage =
-        page.copy(items=filterItems(page.items))
+    private fun filterPage(page: CatalogPage, applyThemeFilter: Boolean=true): CatalogPage =
+        page.copy(items=filterItems(page.items,applyThemeFilter))
     /**
      * Re-apply the filter after a settings toggle. Every list surface reads its rows
      * through [filterItems]/[filterPage], so dropping the session caches and
@@ -984,12 +954,12 @@ class MainActivity: Activity() {
             setPadding(0,dp(8),0,dp(14)); gravity=Gravity.CENTER
         })
         val actions=row()
-        val retry=addButton(actions,"重试") { enterRecommendationFeed(fresh=true) }
+        val retry=addButton(actions,"重试") { enterRecommendationFeed() }
         panel.addView(actions)
         root.addView(panel,FrameLayout.LayoutParams(dp(560),-2,Gravity.CENTER))
         retry.requestFocus()
     }
-    private fun enterRecommendationFeed(fresh: Boolean=false) {
+    private fun enterRecommendationFeed() {
         recommendationFeedMode=false
         recommendationReturnToPreview=false
         cancelRecommendationFeedJobs()
@@ -1004,30 +974,20 @@ class MainActivity: Activity() {
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         directPlayback=false; detail=null
         showRecommendationFeedLoading()
-        recommendationIdentity=cloudAccount.recommendationIdentity
-        val account=cloudAccount.recommendationCredentials(); val identity=recommendationIdentity
         val session=recommendationFeedSession
         val started=android.os.SystemClock.elapsedRealtime()
-        // A finished drama from the previous visit must be demoted in this batch.
-        // The snapshot is published on the main thread before the worker builds
-        // the feed; the worker only reads the volatile value.
-        refreshRecommendationHistory()
-        fun accept(page: CatalogPage,advancePage: Boolean) {
+        fun accept(page: CatalogPage) {
             if(!recommendationFeedMode || tab!=TAB_RECOMMEND || session!=recommendationFeedSession) return
-            if(identity!=cloudAccount.recommendationIdentity) {
-                enterRecommendationFeed(fresh=true)
-                return
-            }
-            val items=page.items.filter { it.landscape==true }.distinctBy { it.id }
+            val items=filterItems(page.items,applyThemeFilter=false).distinctBy { it.id }
             if(items.isEmpty()) {
                 if(recommendationFeedItems.isNotEmpty()) return
-                showRecommendationFeedError(java.io.IOException("暂时没有可播放的横屏 AI 剧，请稍后刷新"))
+                showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐，请稍后刷新"))
                 return
             }
-            library.cacheRecommendation(page.copy(items=items))
+            library.cacheRecommendation(page)
             android.util.Log.i(
                 "HongguoTV",
-                "Recommendation start items=${items.size} fresh=$fresh first=${items.first().id} "+
+                "Recommendation start items=${items.size} first=${items.first().id} "+
                     "elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}",
             )
             val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
@@ -1035,7 +995,7 @@ class MainActivity: Activity() {
             recommendationFeedHasMore=page.hasMore
             if(recommendationFeedItems.isEmpty()) {
                 recommendationFeedItems=items
-                if(advancePage) recommendationFeedPage=1
+                recommendationFeedPage=1
                 playRecommendationFeedItem(0)
             } else if(appended.isNotEmpty()) {
                 // The cached first row is already playing. Keep its index stable and
@@ -1057,18 +1017,11 @@ class MainActivity: Activity() {
         }
         // First entry used to wait for feed -> detail -> stream serially. A cached
         // first page paints and starts the same path immediately, while the live
-        // feed refreshes underneath; the refresh replaces rows only when it lands.
-        // A cold start may enter the tab with fresh=true; that flag only means the
-        // server batch should restart, not that the disk snapshot must be ignored.
+        // live refresh appends rows while keeping the currently playing index.
         val cached=if(recommendationCacheConsumed) null else library.cachedRecommendation()
         if(cached!=null && cached.items.isNotEmpty()) {
             recommendationCacheConsumed=true
-            val watched=repository.recommendationHistory
-            recommendationFeedItems=RecommendationRanking.demoteWatched(
-                cached.items.filter { it.landscape==true }.distinctBy { it.id },
-                watched.ids,
-                watched.families,
-            )
+            recommendationFeedItems=filterItems(cached.items,applyThemeFilter=false).distinctBy { it.id }
             if(recommendationFeedItems.isNotEmpty()) {
                 recommendationFeedPage=1
                 recommendationFeedHasMore=cached.hasMore
@@ -1082,50 +1035,34 @@ class MainActivity: Activity() {
             // playRecommendationFeedItem uses the shared work lane for detail; the
             // live refresh must not call cancelWork() and kill that request.
             io.submit {
-                val page=runCatching {
-                    if(fresh) repository.beginRecommendationBatch(account,identity)
-                    fetchRecommendationPage(1,account,identity)
-                }
+                val page=runCatching { repository.recommendations(1) }
                 main.post {
+                    if(session!=recommendationFeedSession) return@post
                     recommendationStartupRefresh=false
-                    page.onSuccess { live ->
-                        // Page 1 is a refresh of the cached rows, not a new server
-                        // batch: keep the cursor at page 1 so the first DOWN still
-                        // loads page 2 instead of skipping it.
-                        accept(live, advancePage=false)
-                    }.onFailure(::fail)
+                    page.onSuccess(::accept).onFailure(::fail)
                 }
             }
             return
         }
         work({
-            if(fresh) repository.beginRecommendationBatch(account,identity)
-            fetchRecommendationPage(1,account,identity)
-        }, { page -> accept(page, advancePage=true) }, ::fail)
+            repository.recommendations(1)
+        }, ::accept, ::fail)
     }
     private fun loadNextRecommendationFeedPage() {
         if(!recommendationFeedMode || !recommendationFeedHasMore || recommendationFeedPageJob!=null) return
-        // The cached-row refresh already occupies the feed session on page 1. Its
-        // result will be appended as page 1; loading page 2 concurrently would
-        // advance the server cursor twice.
+        // Merge the refreshed first page before appending later pages.
         if(recommendationStartupRefresh) return
         val session=recommendationFeedSession; val nextPage=recommendationFeedPage+1
-        val account=cloudAccount.recommendationCredentials(); val identity=cloudAccount.recommendationIdentity
         recommendationFeedPageJob=io.submit {
             try {
-                val page=filterPage(repository.recommendations(nextPage,account,identity))
+                val page=repository.recommendations(nextPage)
                 main.post {
                     val feedActive=recommendationFeedMode || recommendationReturnToPreview
                     if(!feedActive || session!=recommendationFeedSession) return@post
-                    if(identity!=cloudAccount.recommendationIdentity) {
-                        if(recommendationFeedMode) enterRecommendationFeed(fresh=true)
-                        else { recommendationFeedPageJob=null; recommendationFeedHasMore=false }
-                        return@post
-                    }
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
                     val known=recommendationFeedItems.mapTo(mutableSetOf()) { it.id }
-                    val fresh=page.items.filter { it.landscape==true && known.add(it.id) }
+                    val fresh=filterItems(page.items,applyThemeFilter=false).filter { known.add(it.id) }
                     val freshIds=fresh.mapTo(mutableSetOf()) { it.id }
                     val duplicates=page.items.filterNot { it.id in freshIds }
                     android.util.Log.i(
@@ -1134,34 +1071,33 @@ class MainActivity: Activity() {
                             "duplicates=${duplicates.joinToString(",") { it.id }}",
                     )
                     recommendationFeedItems=recommendationFeedItems+fresh
-                    recommendationFeedHasMore=page.hasMore && fresh.isNotEmpty()
+                    recommendationFeedHasMore=page.hasMore
                     val direction=recommendationFeedPendingDirection; recommendationFeedPendingDirection=0
                     if(direction!=0 && fresh.isNotEmpty()) {
                         if(direction<0) playRecommendationFeedItem(recommendationFeedItems.size-fresh.size)
                         else switchRecommendationFeed(direction)
                     }
                     else if(fresh.isEmpty()) {
-                        recommendationFeedHasMore=false
-                        playbackSpinner?.visibility=View.GONE
-                        if(recommendationFeedMode) Toast.makeText(this@MainActivity,"没有更多推荐了",Toast.LENGTH_SHORT).show()
+                        if(direction!=0 && page.hasMore) {
+                            recommendationFeedPendingDirection=direction
+                            loadNextRecommendationFeedPage()
+                        } else {
+                            playbackSpinner?.visibility=View.GONE
+                            if(direction!=0 && recommendationFeedMode) {
+                                Toast.makeText(this@MainActivity,"没有更多推荐了",Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 }
-            } catch(problem: Exception) {
+            } catch(_: Exception) {
                 main.post {
                     val feedActive=recommendationFeedMode || recommendationReturnToPreview
                     if(!feedActive || session!=recommendationFeedSession) return@post
-                    if(identity!=cloudAccount.recommendationIdentity) {
-                        if(recommendationFeedMode) enterRecommendationFeed(fresh=true)
-                        else { recommendationFeedPageJob=null; recommendationFeedHasMore=false }
-                        return@post
-                    }
                     recommendationFeedPageJob=null
                     recommendationFeedPendingDirection=0; playbackSpinner?.visibility=View.GONE
-                    val exhausted=problem is com.hongguotv.core.NoNewRecommendationsException
-                    if(exhausted) recommendationFeedHasMore=false
                     if(recommendationFeedMode) Toast.makeText(
                         this@MainActivity,
-                        if(exhausted) "没有更多推荐了" else "加载更多推荐失败，请稍后重试",
+                        "加载更多推荐失败，请稍后重试",
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
@@ -1190,7 +1126,7 @@ class MainActivity: Activity() {
             return
         }
         work({
-            library.cachedDetail(item.id) ?: repository.detail(item.id,ContentType.SHORT)
+            recommendationDetail(item)
         }, { data ->
             if(!recommendationFeedMode) return@work
             library.cacheDetail(data)
@@ -1202,6 +1138,11 @@ class MainActivity: Activity() {
                 Toast.makeText(this@MainActivity,"推荐视频加载失败，按上下键切换",Toast.LENGTH_SHORT).show()
             } else showRecommendationFeedError(problem)
         })
+    }
+    private fun recommendationDetail(item: Series): Detail {
+        val type=item.contentType ?: ContentType.SHORT
+        val data=library.cachedDetail(item.id)?.takeIf { it.contentType==type } ?: repository.detail(item.id,type)
+        return data.copy(series=data.series.copy(contentType=type))
     }
     private fun recommendationResumeTarget(data: Detail): ResumeTarget {
         val progress=library.progress(data.series.id)
@@ -1257,7 +1198,7 @@ class MainActivity: Activity() {
             // Detail snapshots are metadata-only and survive upstream outages; using
             // one here removes a full website+directory round trip from the switch path.
             val fetched=runCatching {
-                library.cachedDetail(item.id) ?: repository.detail(item.id,ContentType.SHORT)
+                recommendationDetail(item)
             }
             main.post {
                 if(recommendationFeedDetailTokens[item.id]!=token) return@post
@@ -1282,13 +1223,10 @@ class MainActivity: Activity() {
      */
     private fun prefetchRecommendationFeedStream() {
         if(!recommendationFeedMode || screen!="player" || !foreground || playError || sleepStopped) return
-        // Do not wait for playbackReady: a cold resolve on S621 costs 2-4s and
-        // the next item's probe costs about the same, so a preload that only
-        // starts once the current episode is on screen never finishes before the
-        // user presses DOWN. The speculative read is one MP4 header + 256KB; the
-        // buffering guard below is what actually protects the current stream.
         val p=player ?: return
-        if(p.playbackState==Player.STATE_BUFFERING) return
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(!playbackReady || p.playbackState!=Player.STATE_READY || now<prefetchNextAt) return
+        if(!canSparePlaybackBandwidth(p,PREFETCH_RECOMMEND_BUFFER_MS)) return
         if(recommendationStreamJob?.isDone==false) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
         val windowEnd=minOf(recommendationFeedItems.lastIndex,recommendationFeedIndex+PREFETCH_RECOMMEND_ITEMS)
@@ -1325,7 +1263,6 @@ class MainActivity: Activity() {
         }
         prunePreparedEpisodes(windowKeep)
         val plan="$nextIndex:$key"
-        val now=android.os.SystemClock.elapsedRealtime()
         if(plan==recommendationStreamPlan && recommendationStreamRetryAt>now) return
         val epoch=++recommendationStreamEpoch
         val scope=RequestScope(); recommendationStreamScope=scope
@@ -1353,7 +1290,7 @@ class MainActivity: Activity() {
                 // Same as prefetchAhead(): warm to 2MB so the next feed item starts
                 // from memory. The current stream's buffering guard above is what
                 // protects the playing video, not a tiny prefix.
-                runCatching { opened?.video?.warmForPlayback() }
+                runCatching { scope.run { opened?.video?.warmForPlayback() } }
                 val ready=opened
                 opened=null
                 succeeded=true
@@ -1430,8 +1367,8 @@ class MainActivity: Activity() {
         showCatalog(load=catalog.isEmpty(),focusNav=true)
         navFor(0).requestFocus()
     }
-    private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false,freshRecommendation: Boolean=false) {
-        if(tab==TAB_RECOMMEND) { enterRecommendationFeed(freshRecommendation); return }
+    private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false) {
+        if(tab==TAB_RECOMMEND) { enterRecommendationFeed(); return }
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         // A playback probe can settle a row's orientation while the catalog is off
         // screen (the player block writes it back). Re-apply the filter to the rows
@@ -1658,15 +1595,13 @@ class MainActivity: Activity() {
             }
             val requestTab=tab; val requestPage=page; val requestQuery=query; val requestType=tabContentType(); val requestBoard=library.rankBoard
             val requestTheme=themeSlug; val requestThemeObj=if(requestTheme.isBlank()) null else themesByType[requestType]?.firstOrNull { it.slug==requestTheme }
-            val requestRecommendationAccount=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationCredentials() else null
-            val requestRecommendationIdentity=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationIdentity else ""
             work({
                 // The home tab fetches every content type at once so its shelves
                 // (热门发现·短剧 / 漫剧 / AI剧) refresh together.
                 val pages=when(requestTab) {
                     0 -> Triple(repository.home(requestPage,ContentType.SHORT), repository.home(requestPage,ContentType.COMIC), repository.home(requestPage,ContentType.AI))
                     TAB_RECOMMEND -> Triple(
-                        repository.recommendations(requestPage,requestRecommendationAccount,requestRecommendationIdentity),
+                        repository.recommendations(requestPage),
                         CatalogPage(emptyList(),false),
                         CatalogPage(emptyList(),false),
                     )
@@ -1681,9 +1616,8 @@ class MainActivity: Activity() {
                     5 -> Triple(CatalogPage(emptyList(),false), CatalogPage(emptyList(),false), repository.ranking(requestBoard,requestPage))
                     else -> Triple(repository.search(requestQuery,requestPage,requestType), CatalogPage(emptyList(),false), CatalogPage(emptyList(),false))
                 }
-                Triple(filterPage(pages.first),filterPage(pages.second),filterPage(pages.third))
+                Triple(filterPage(pages.first,applyThemeFilter=requestTab!=TAB_RECOMMEND),filterPage(pages.second),filterPage(pages.third))
             }, { (shortResult,comicResult,aiResult) ->
-                if(requestTab==TAB_RECOMMEND && requestRecommendationIdentity!=cloudAccount.recommendationIdentity) return@work
                 if(requestPage==1) {
                     // Session cache: remember the fetched page so tab/board switches within
                     // the TTL re-render instead of re-fetching.
@@ -1989,25 +1923,22 @@ class MainActivity: Activity() {
         loadingMore=true
         val requestTab=tab; val requestBoard=library.rankBoard; val nextPage=page+1
         val requestType=tabContentType(); val requestTheme=themeSlug
-        val requestRecommendationAccount=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationCredentials() else null
-        val requestRecommendationIdentity=if(requestTab==TAB_RECOMMEND) cloudAccount.recommendationIdentity else ""
         val requestThemeObj=if(requestTheme.isBlank() || (requestTab!=1 && requestTab!=2 && requestTab!=3)) null else themesByType[requestType]?.firstOrNull { it.slug==requestTheme }
         work({
             filterPage(when(requestTab) {
-                TAB_RECOMMEND -> repository.recommendations(nextPage,requestRecommendationAccount,requestRecommendationIdentity)
+                TAB_RECOMMEND -> repository.recommendations(nextPage)
                 1 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.SHORT,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.SHORT)
                 2 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.COMIC,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.COMIC)
                 3 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.AI,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.AI)
                 5 -> repository.ranking(requestBoard,nextPage)
                 else -> CatalogPage(emptyList(),false)
-            })
+            }, applyThemeFilter=requestTab!=TAB_RECOMMEND)
         }, { result ->
             loadingMore=false
             if(requestTab!=tab || screen!="catalog") return@work
             // Board/theme switched while the request was in flight: drop the stale result.
             if(requestTab==5 && requestBoard!=library.rankBoard) return@work
             if((requestTab==1 || requestTab==2 || requestTab==3) && requestTheme!=themeSlug) return@work
-            if(requestTab==TAB_RECOMMEND && requestRecommendationIdentity!=cloudAccount.recommendationIdentity) return@work
             // Ranking pages carry only their own heat/rank rows. Merge them before
             // appending so the newly built cards get the same badges as page 1.
             if(requestTab==5) {
@@ -2671,7 +2602,7 @@ class MainActivity: Activity() {
         // Detail is the last surface that can still surface a blocked row (deep links,
         // cached cards, related-series taps). Block it here so no path reaches a
         // filtered drama; the list surfaces already dropped it.
-        if(ContentFilter.blocked(series,library.filterPortrait,library.filterThemes)) {
+        if(ContentFilter.blocked(series,library.filterPortrait,tab!=TAB_RECOMMEND && library.filterThemes)) {
             tvTools.info("已过滤","《${series.title}》命中内容过滤设置（竖屏或题材），已在设置中关闭过滤后可查看。",catalogCards[series.id])
             return
         }
@@ -2708,7 +2639,7 @@ class MainActivity: Activity() {
     private fun refreshDetailInBackground(series: Series) {
         val ticket=generation
         io.submit {
-            val fresh=runCatching { repository.detail(series.id,tabContentType()) }.getOrNull()
+            val fresh=runCatching { repository.detail(series.id,series.contentType ?: tabContentType()) }.getOrNull()
             fresh?.let { library.cacheDetail(it) }
             main.post {
                 if(fresh!=null && !isDestroyed && generation==ticket && screen=="detail" && detail?.series?.id==series.id) {
@@ -2729,7 +2660,7 @@ class MainActivity: Activity() {
         body.addView(text("正在获取剧集…",18f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
         if(attempt>0) body.addView(text("接口暂时没有响应，正在自动重试（第 $attempt 次）…",13f,muted).apply { setPadding(0,0,0,dp(10)) },lp(-2,-2))
         body.addView(TvLoadingUi.inline(this,""),lp(-2,-2))
-        work({ repository.detail(series.id,tabContentType()) }, { result ->
+        work({ repository.detail(series.id,series.contentType ?: tabContentType()) }, { result ->
             library.cacheDetail(result)
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(series.id)
@@ -3018,19 +2949,16 @@ class MainActivity: Activity() {
         // Episode switches keep the current decoder and its last rendered frame alive
         // until the next source is ready. Stopping the player up-front was the source
         // of the black screen between episodes.
-        var previousVideo: RemoteVideo?=null
-        var previousHttp: okhttp3.OkHttpClient?=null
         if(reuse) {
             cancelRecovery(); tvTools.close()
             playerSidebar?.dismiss(); playerSidebar=null; speedDialog?.dismiss(); speedDialog=null
             playerListener?.let { player?.removeListener(it) }; playerListener=null
             player?.pause()
-            previousVideo=video; video=null
-            previousHttp=playbackHttp; playbackHttp=null
             main.removeCallbacks(seekRunnable); pendingSeek=null
         } else releasePlayer()
+        val previousVideo=video
+        val previousHttp=playbackHttp
         artwork.cancelPage(clearMemory=true)
-        playbackHttp=prepared?.http; video=prefetched?.video
         var firstReady=true; var firstFrame=true
         if(!recovering) recovery.reset()
         autoRecovery=false; recoveryStableSince=0L
@@ -3048,7 +2976,6 @@ class MainActivity: Activity() {
         }
         attemptedQuality=0; currentTrack=null; currentTier=null; currentTiers=emptyList()
         failureLearnedForAttempt=false; capabilityConfirmedForAttempt=false
-        player?.playWhenReady=requestedAutoplay
         prefetchRetryAt=0; prefetchNextAt=0
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if(!reuse) {
@@ -3132,16 +3059,7 @@ class MainActivity: Activity() {
         // against the device's real decoder capabilities BEFORE the player sees it.
         // This fixes "some episodes play only ~10 seconds": boxes advertise AVC sizes
         // (portrait 1080x1920 > the 1088 height cap) they cannot actually decode.
-        work({
-            prefetched ?: openStream(repository.http,repository,requestedId,maxQuality,data.contentType,
-                    supportsTier={ CodecCapabilities.supports(it) },
-                    metadataAhead=ahead,
-                    supportsTrack={ it==null || CodecCapabilities.supports(it) },
-                    learnedFailure={ CodecCapabilities.learnedFailure(it) },
-                    retryLearned=forceBest,
-                    seriesId=data.series.id)
-                ?: throw java.io.IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
-        }, done@{ opened ->
+        fun onOpened(opened: OpenedStream) {
             // Plan D: the list payloads carry no orientation, but the playback model's
             // coded size (already read from the MP4 header by openStream for the decoder
             // capability check) is the ground truth. Reject a portrait stream here, before
@@ -3151,19 +3069,26 @@ class MainActivity: Activity() {
             val codedHeight=opened.track?.height?.takeIf { it>0 } ?: opened.info.height
             if(library.filterPortrait && ContentFilter.isPortrait(codedWidth,codedHeight)) {
                 opened.close()
-                previousVideo?.close(); closeTransport(previousHttp)
+                closeTransport(prepared?.http)
                 android.util.Log.i("HongguoTV","Playback blocked portrait series=${data.series.id} size=${codedWidth}x${codedHeight}")
                 library.markPortrait(data.series.id)
                 val flagged=data.copy(series=data.series.copy(landscape=false))
                 detail=flagged
                 library.cacheDetail(flagged)
                 releasePlayer()
+                if(recommendationFeedMode) {
+                    if(!switchRecommendationFeed(1)) {
+                        showRecommendationFeedError(java.io.IOException("当前推荐已按竖屏设置过滤"))
+                    }
+                    return
+                }
                 showDetail(true)
                 tvTools.info("已过滤","《${data.series.title}》的画面为 ${codedWidth}×${codedHeight} 竖屏，已按设置拦截播放；该剧已从列表隐藏，可在设置中关闭“过滤竖屏视频”后查看。",catalogCards[data.series.id])
-                return@done
+                return
             }
             val remote=opened.video
             video=remote
+            playbackHttp=prepared?.http
             quality=when {
                 opened.info.isFallback -> "${opened.info.quality}（网页兜底）"
                 opened.info.qualityValue>maxQuality -> "${opened.info.quality}（兼容资源）"
@@ -3279,9 +3204,6 @@ class MainActivity: Activity() {
                         progressBar.visibility=View.VISIBLE
                         if(firstReady) { skipGuard.reset(); skipIntroSuppressed=false }
                         main.post { pollSkip() }
-                        if(recovery.attempts>0 && recoveryStableSince==0L) {
-                            recoveryStableSince=android.os.SystemClock.elapsedRealtime()
-                        }
                         danmakuDurationMs=p.duration.takeIf { it>0 && it!=C.TIME_UNSET } ?: 0L
                         playbackSpinner?.visibility=View.GONE
                         if(firstFrame && firstFrameWatchdog==null) {
@@ -3293,17 +3215,20 @@ class MainActivity: Activity() {
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
                     if(state==Player.STATE_BUFFERING) {
+                        val wasPrefetching=prefetchJob?.isDone==false || recommendationStreamJob?.isDone==false
                         if(bufferingSince==0L) {
                             bufferingSince=android.os.SystemClock.elapsedRealtime()
                             android.util.Log.i(
                                 "HongguoTV",
                                 "Playback buffering started position=${p.currentPosition} buffered=${p.bufferedPosition} "+
-                                    "prefetching=${prefetchJob?.isDone==false}",
+                                    "prefetching=$wasPrefetching",
                             )
                         }
-                        val wasPrefetching=prefetchJob?.isDone==false
                         stopPrefetch()
-                        prefetchNextAt=android.os.SystemClock.elapsedRealtime()+PREFETCH_BUFFER_PAUSE_MS
+                        if(recommendationStreamJob!=null) cancelRecommendationStreamPrefetch()
+                        if(!firstReady || wasPrefetching) {
+                            prefetchNextAt=android.os.SystemClock.elapsedRealtime()+PREFETCH_BUFFER_PAUSE_MS
+                        }
                         if(wasPrefetching) android.util.Log.i(
                             "HongguoTV",
                             "Paused episode prefetch while buffering: position=${p.currentPosition} buffered=${p.bufferedPosition}",
@@ -3344,6 +3269,7 @@ class MainActivity: Activity() {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     if(!active()) return
                     if(playing) schedulePlaybackControlsAutoHide() else cancelPlaybackControlsAutoHide()
+                    recoveryStableSince=if(playing && recovery.attempts>0) android.os.SystemClock.elapsedRealtime() else 0L
                     if(playing && firstFrame && firstFrameWatchdog==null) {
                         firstFrameWatchdog=watchdog
                         main.postDelayed(watchdog, 12_000L)
@@ -3360,17 +3286,31 @@ class MainActivity: Activity() {
             // Set playWhenReady BEFORE prepare(): when the source is a prepared
             // episode the first frame can land within the same main-loop pass, and
             // the old order (prepare then set playWhenReady) cost one extra frame.
+            p.setMediaSource(source,position.coerceAtLeast(0))
             p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && playerSidebar==null
-            p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0)); p.prepare()
+            p.prepare()
             // The new source owns the surface now. Only then detach the previous
             // stream; until this point its decoded frame stayed visible on screen.
             previousVideo?.close()
             closeTransport(previousHttp)
-        }, { problem ->
+        }
+        val onFailed: (Throwable)->Unit={ problem ->
+            video=null; playbackHttp=null
             previousVideo?.close()
             closeTransport(previousHttp)
             playerFailure(problem)
-        })
+        }
+        if(prefetched!=null) onOpened(prefetched)
+        else work({
+            openStream(repository.http,repository,requestedId,maxQuality,data.contentType,
+                    supportsTier={ CodecCapabilities.supports(it) },
+                    metadataAhead=ahead,
+                    supportsTrack={ it==null || CodecCapabilities.supports(it) },
+                    learnedFailure={ CodecCapabilities.learnedFailure(it) },
+                    retryLearned=forceBest,
+                    seriesId=data.series.id)
+                ?: throw java.io.IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
+        }, ::onOpened, onFailed)
     }
     private fun closeTransport(http: okhttp3.OkHttpClient?) {
         if(http==null) return
@@ -3485,10 +3425,9 @@ class MainActivity: Activity() {
         prunePreparedEpisodes(targets.toSet())
         val key=targets.firstOrNull { it !in preparedEpisodes }
         if(key==null) { prefetchRetryAt=0; return }
-        val bufferedAhead=p.bufferedPosition-p.currentPosition
         val nearReady=targets.take(PREFETCH_NEAR).count { it in preparedEpisodes }
         val requiredBuffer=if(nearReady<PREFETCH_NEAR) PREFETCH_BUFFER_NEAR_MS else PREFETCH_BUFFER_FAR_MS
-        if(bufferedAhead<requiredBuffer) return
+        if(!canSparePlaybackBandwidth(p,requiredBuffer)) return
         val plan=key
         if(plan==prefetchPlan && prefetchRetryAt>now) return
         val epoch=++prefetchEpoch
@@ -3525,7 +3464,7 @@ class MainActivity: Activity() {
                     // path. Warm to 2MB in the background instead so a prepared
                     // episode starts from memory. A warm failure is not fatal: the
                     // header is still prepared and the stream remains playable.
-                    runCatching { opened?.video?.warmForPlayback() }
+                    runCatching { scope.run { opened?.video?.warmForPlayback() } }
                     val ready=opened
                     opened=null
                     val scheduled=main.post {
@@ -3565,10 +3504,19 @@ class MainActivity: Activity() {
             }
         }
     }
+    private fun canSparePlaybackBandwidth(p: Player, requiredBufferMs: Long): Boolean {
+        val fullyBuffered=p.duration>0 && !p.isLoading && p.bufferedPosition>=p.duration
+        return fullyBuffered || p.bufferedPosition-p.currentPosition>=requiredBufferMs*p.playbackParameters.speed
+    }
     private fun networkAvailable(): Boolean = connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
     private fun currentPosition(): Long = pendingSeek ?: player?.currentPosition?.takeIf { playbackReady } ?: startPosition
     private fun playbackSource(remote: RemoteVideo,id: String) =
         ProgressiveMediaSource.Factory { VideoDataSource(remote) }
+            .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(1) {
+                override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+                    if(needsFreshPlaybackUrl(info.exception)) C.TIME_UNSET
+                    else super.getRetryDelayMsFor(info)
+            })
             .createMediaSource(
                 MediaItem.Builder()
                     .setMediaId(id)
@@ -3589,10 +3537,9 @@ class MainActivity: Activity() {
         if(panel) hidePlaybackOverlay()
         playbackText.visibility=View.GONE
         progressBar.visibility=View.GONE
-        p.setMediaSource(playbackSource(remote,id))
-        p.seekTo(retryPosition.coerceAtLeast(0))
-        p.prepare()
+        p.setMediaSource(playbackSource(remote,id),retryPosition.coerceAtLeast(0))
         p.playWhenReady=foreground && retryAutoplay && !sleepStopped && playerSidebar==null
+        p.prepare()
         syncMediaSession()
         android.util.Log.i(
             "HongguoTV",
@@ -3629,6 +3576,8 @@ class MainActivity: Activity() {
         recoveryStableSince=0L
         if(playbackReady) retryPosition=currentPosition().coerceAtLeast(0)
         retryAutoplay=requestedAutoplay && !sleepStopped
+        refreshPlaybackUrl=needsFreshPlaybackUrl(problem)
+        player?.pause()
         saveProgress(); cancelRecovery(); cancelPrefetch()
         // Deterministic failure (no decodable tier on this box): retrying and
         // downgrading only reproduce it, so no auto-recovery budget / lower button.
@@ -3833,7 +3782,7 @@ class MainActivity: Activity() {
         if(play) sleepStopped=false
         if(!play) { player?.pause(); retryAutoplay=false; saveProgress() }
         else if(playError) { playEpisode(episodeIndex,retryPosition,true); return }
-        else if(playerSidebar==null) { if(player?.playbackState==Player.STATE_ENDED) player?.seekTo(0); player?.play() }
+        else if(playerSidebar==null && playerListener!=null) { if(player?.playbackState==Player.STATE_ENDED) player?.seekTo(0); player?.play() }
         if(!play) cancelPlaybackControlsAutoHide()
         if(!play) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -4507,7 +4456,6 @@ class MainActivity: Activity() {
         val p=player ?: return; val data=detail ?: return; if(!playbackReady || episodeIndex !in data.episodes.indices) return
         val duration=p.duration.takeIf { it!=C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
         library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,p.currentPosition.coerceAtLeast(0),duration,completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
-        refreshRecommendationHistory()
         // Logged-in sessions mirror the same checkpoint to the account (upstream 0.1.26):
         // throttled to one upload per 30s while playing, forced on pause/exit/episode end.
         cloudAccount.upload(
