@@ -45,6 +45,13 @@ object ContentFilter {
      */
     fun isPortrait(width: Int, height: Int): Boolean = width > 0 && height > width
 
+    fun recommendationLandscape(trackWidth: Int, trackHeight: Int, width: Int, height: Int): Boolean? =
+        when {
+            trackWidth > 0 && trackHeight > 0 -> trackWidth > trackHeight
+            width > 0 && height > 0 -> width > height
+            else -> null
+        }
+
     /** Keeps the rows this filter allows; order and duplicates are preserved. */
     fun apply(items: List<Series>, filterPortrait: Boolean, filterThemes: Boolean): List<Series> {
         if (!filterPortrait && !filterThemes) return items
