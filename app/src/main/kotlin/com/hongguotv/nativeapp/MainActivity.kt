@@ -424,10 +424,7 @@ class MainActivity: Activity() {
     private var episodeIndex=0
     private var episodeSection=0
     private var synopsisExpanded=false
-    /** Related-seasons row for the detail page: loaded async after the detail itself. */
-    private var relatedRow: LinearLayout?=null
-    private var relatedScroll: HorizontalScrollView?=null
-    private var relatedCards=mutableListOf<View>()
+    private var renderDetailSeries: ((List<RelatedWork>)->Unit)?=null
     private var player: ExoPlayer?=null
     private var video: RemoteVideo?=null
     private var playbackReady=false
@@ -675,6 +672,7 @@ class MainActivity: Activity() {
         (io as? java.util.concurrent.ThreadPoolExecutor)?.purge()
     }
     private fun invalidatePage() {
+        renderDetailSeries=null
         detailRetryRunnable?.let { main.removeCallbacks(it) }; detailRetryRunnable=null
         generation++; cancelWork(); artwork.cancelPage(); loadingMore=false
     }
@@ -2753,6 +2751,7 @@ class MainActivity: Activity() {
         info.addView(text(data.series.title,28f).apply { typeface=TvStyle.titleTypeface(); letterSpacing=(-.02f); maxLines=2; ellipsize=TextUtils.TruncateAt.END })
         val metaLine=row().apply { setPadding(0,dp(6),0,dp(6)) }
         val previewOnly=data.episodes.all { it.startsWith("v1_") }
+        val episodeSummary=if(previewOnly) "可播放${data.episodes.size}集" else "全${data.episodes.size}集"
         metaLine.addView(text(if(previewOnly) "可播放 ${data.episodes.size} 集" else "全 ${data.episodes.size} 集",11.5f,TvStyle.accent).apply {
             setPadding(dp(10),dp(4),dp(10),dp(4)); background=TvStyle.shape(this@MainActivity,TvStyle.accent,Color.TRANSPARENT,10)
             this.background.alpha=36
@@ -2793,6 +2792,8 @@ class MainActivity: Activity() {
             }
         }
         content.addView(hero,lp(-1,-2).apply { bottomMargin=dp(10) })
+        val seasonSlot=column()
+        content.addView(seasonSlot,lp(-1,-2))
         content.addView(text("选集",20f).apply { typeface=TvStyle.titleTypeface(); setPadding(dp(2),0,0,dp(5)) })
         if(previewOnly) content.addView(text("完整目录正在后台重试，当前可直接播放前 ${data.episodes.size} 集",12f,muted).apply { setPadding(dp(2),0,0,dp(6)) })
         val sections=data.episodes.indices.toList().chunked(20)
@@ -2843,134 +2844,95 @@ class MainActivity: Activity() {
             tab.nextFocusDownId=episodes[0].id
         }
         episodes.take(10).forEach { item -> item.nextFocusUpId=sectionButtons[episodeSection].id }
-        // Synopsis rebuilds reuse the cached related-seasons row (no second search).
-        relatedSeasons?.takeIf { it.isNotEmpty() }?.let { appendRelatedRow(it) }
+        renderDetailSeries={ seasons ->
+            showDetailSeries(seasonSlot,seasons,data.series.id,episodeSummary,actions,sectionButtons,episodeSection)
+        }
+        relatedSeasons?.let { renderDetailSeries?.invoke(it) }
         val localIndex=if(episodeIndex in section) episodeIndex-section.first() else 0
         if(focusEpisode) episodes.getOrNull(localIndex)?.requestFocus() else play.requestFocus()
     }
-    /**
-     * Related-seasons row at the bottom of the detail page. Loaded asynchronously so a
-     * slow search never blocks the detail itself. Deliberately NOT routed through
-     * work(): that helper is a single slot which cancels the previous job — calling it
-     * from openDetail's done callback would kill the just-started playback prepare
-     * (resume flow), and conversely the prepare would kill this fetch. Instead this
-     * uses its own io submission with a generation ticket: the result is written to
-     * relatedSeasons whenever it is still for the SAME series (regardless of screen —
-     * the resume flow enters playback immediately and returns to the detail page
-     * later, where showDetail() re-attaches the cached row).
-     */
     private fun fetchRelatedSeries(series: Series) {
-        relatedRow=null; relatedScroll=null; relatedCards.clear()
-        relatedJob?.cancel(true); relatedJob=null
+        relatedJob?.cancel(true)
         val scope=RequestScope()
         val local=localSeriesCandidates(series)
         relatedJob=io.submit {
             try {
-                val seasons=filterItems(scope.run { repository.seriesSeasons(series,local) }
-                    .filter { !it.upcoming && it.series.id!=series.id }.map { it.series })
+                val seasons=scope.run { repository.seriesSeasons(series,local) }
                 main.post {
-                    // Same-series check only (NOT generation: returning from playback to
-                    // the detail page rebuilds it and bumps generation, but the fetch is
-                    // still valid for this series — the cached row must survive that).
                     if(isDestroyed || detail?.series?.id!=series.id) return@post
                     relatedSeasons=seasons
-                    if(screen=="detail" && seasons.isNotEmpty()) appendRelatedRow(seasons)
+                    if(screen=="detail") renderDetailSeries?.invoke(seasons)
                 }
-            } catch(_: Exception) { /* related content is best-effort: silent on failure */ }
+            } catch(problem: Exception) {
+                if(!Thread.currentThread().isInterrupted) {
+                    android.util.Log.w("HongguoTV","Detail seasons unavailable for ${series.id}",problem)
+                }
+            }
         }
     }
+
     private fun localSeriesCandidates(series: Series): List<Series> =
         library.cachedHome(series.contentType ?: ContentType.SHORT)?.items.orEmpty() +
             library.history().map { it.series } + library.favorites()
 
     private var relatedJob: java.util.concurrent.Future<*>?=null
-    /** Cached related seasons: showDetail() rebuilds the page on synopsis
-     *  changes, and the row must survive those rebuilds without a second search. */
-    private var relatedSeasons: List<Series>?=null
-    private fun appendRelatedRow(seasons: List<Series>) {
-        // The detail page lives in base("剧集详情")'s ScrollView: root → container →
-        // [heading row, vertical ScrollView]; the scroll's only child is the content column.
-        val container=root.getChildAt(0) as? LinearLayout ?: return
-        val scroll=container.getChildAt(1) as? ScrollView ?: return
-        val content=scroll.getChildAt(0) as? LinearLayout ?: return
-        val data=detail ?: return
-        val block=column()
-        val heading=row(); heading.setPadding(dp(2),dp(14),dp(2),dp(3))
-        heading.addView(accentRule(15),lp(dp(4),dp(15)).apply { rightMargin=dp(9) })
-        heading.addView(text("相关剧集",20f).apply { typeface=TvStyle.titleTypeface() })
-        heading.addView(text("左右选剧  ·  滚动循环",10.5f,muted),lp(-2,-2).apply { leftMargin=dp(14) })
-        block.addView(heading)
-        val horizontal=HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled=false; clipToPadding=false; setPadding(dp(2),dp(2),dp(2),dp(2)) }
-        val line=row().apply { gravity=Gravity.TOP }
-        horizontal.addView(line); block.addView(horizontal,lp(-1,-2).apply { topMargin=dp(10) })
-        val width=((resources.displayMetrics.widthPixels*.92f-dp(84))/7).toInt().coerceAtLeast(dp(96))
-        val cards=mutableListOf<View>()
-        val borders=mutableListOf<View>()
-        seasons.forEach { season ->
-            val card=column().apply { setPadding(dp(3),dp(3),dp(3),dp(7)); focusStyle(this); contentDescription=season.title }
-            val art=RoundedFrameLayout(this,14f)
-            val image=ImageView(this).apply { scaleType=ImageView.ScaleType.CENTER_CROP; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }
-            art.addView(image,FrameLayout.LayoutParams(-1,-1))
-            val artBorder=View(this).apply {
-                isClickable=false; isFocusable=false; background=TvStyle.shape(this@MainActivity,Color.TRANSPARENT,TvStyle.outline,14)
-            }
-            art.addView(artBorder,FrameLayout.LayoutParams(-1,-1))
-            borders+=artBorder
-            card.addView(art,lp(-1,((width-dp(6))/TvStyle.POSTER_ASPECT).toInt()).apply { bottomMargin=dp(4) }); loadCover(image,season.cover)
-            card.addView(text(season.title,13.5f).apply { typeface=TvStyle.typeface(true); gravity=Gravity.CENTER; minLines=2; maxLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(3),dp(2),0) })
-            val badge=season.badge.trim()
-            card.addView(text(badge,11f,muted).apply {
-                gravity=Gravity.CENTER; maxLines=1; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(1),dp(2),0)
-                visibility=if(badge.isBlank()) View.GONE else View.VISIBLE
-            })
-            card.setOnClickListener { openDetail(season) }
-            card.setOnLongClickListener { quickActions(season,card); true }
-            line.addView(card,lp(width,-1).apply { rightMargin=dp(12) }); cards+=card
+    private var relatedSeasons: List<RelatedWork>?=null
+
+    private fun showDetailSeries(
+        slot: LinearLayout,
+        seasons: List<RelatedWork>,
+        currentId: String,
+        currentEpisodeSummary: String,
+        heroActions: LinearLayout,
+        episodeSectionButtons: List<View>,
+        selectedEpisodeSection: Int,
+    ) {
+        slot.removeAllViews()
+        if(seasons.size<2) return
+
+        val header=row().apply { gravity=Gravity.CENTER_VERTICAL }
+        header.addView(text("系列剧",20f).apply { typeface=TvStyle.titleTypeface() })
+        val released=seasons.count { !it.upcoming }
+        val upcoming=seasons.size-released
+        val summary=if(upcoming>0) "已上线 $released 季 · $upcoming 季待上线" else "共 $released 季"
+        header.addView(text(summary,12f,muted),lp(-2,-2).apply { leftMargin=dp(12) })
+        slot.addView(header,lp(-1,-2).apply { bottomMargin=dp(5) })
+
+        val strip=HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled=false
+            isFocusable=false
+            isFocusableInTouchMode=false
         }
-        // Focus cycle: last→first and first→last, with the scroller following focus
-        // so the wrapped card is revealed (post: the card widths need a layout pass).
-        // The listener replaces focusStyle's default one, so it re-implements the
-        // paint (raised background + white ring) plus the wrap-around scrolling.
-        cards.forEachIndexed { i,card ->
-            card.nextFocusLeftId=cards[(i-1).coerceAtLeast(0)].id
-            card.nextFocusRightId=cards[(i+1).coerceAtMost(cards.lastIndex)].id
-            card.setOnFocusChangeListener { _,focused ->
-                card.background=TvStyle.card(this,focused)
-                borders[i].background=TvStyle.shape(this,Color.TRANSPARENT,if(focused) Color.WHITE else TvStyle.outline,14,if(focused) 2f else 1f)
-                if(focused) horizontal.post {
-                    val left=card.left-horizontal.scrollX; val right=card.right-horizontal.scrollX
-                    if(left<0) horizontal.smoothScrollBy(left-dp(16),0)
-                    else if(right>horizontal.width) horizontal.smoothScrollBy(right-horizontal.width+dp(16),0)
-                }
+        val line=row()
+        strip.addView(line,FrameLayout.LayoutParams(-2,-2))
+        slot.addView(strip,lp(-1,-2).apply { bottomMargin=dp(10) })
+
+        val selectedSeason=seasons.indexOfFirst { it.series.id==currentId }.coerceAtLeast(0)
+        val chips=seasons.map { work ->
+            val current=work.series.id==currentId
+            val status=when {
+                current -> "本剧 · $currentEpisodeSummary"
+                work.upcoming -> "待上线"
+                else -> work.series.badge.trim().replace(" ","").ifBlank { "集数未知" }
+            }
+            val label="${work.season} · $status"
+            compactButton(label,current) {
+                if(!current && !work.upcoming) openDetail(work.series)
+            }.apply {
+                contentDescription="$label，${work.series.title}"
+                line.addView(this,lp(-2,-2).apply { rightMargin=dp(6) })
             }
         }
-        // First card's left wraps to the last, last card's right wraps to the first.
-        cards.first().nextFocusLeftId=cards.last().id
-        cards.last().nextFocusRightId=cards.first().id
-        content.addView(block,lp(-1,-2).apply { topMargin=dp(10) })
-        relatedRow=block; relatedScroll=horizontal; relatedCards.clear(); relatedCards+=cards
-        // Episode buttons above the row: their down-focus currently stops at the last
-        // episode line (self-id). Re-wire the LAST episode row's down-focus into the
-        // related cards so pressing down from the episode grid enters the row.
-        // (appendRelatedRow runs after showDetail built the episode buttons.)
-        if(relatedCards.isNotEmpty()) {
-            // The episode grid's last row buttons were assigned nextFocusDownId=self
-            // in showDetail; find them by scanning the content column for the last
-            // episode line and pointing its buttons down to the first related card.
-            // Simplest reliable hook: the last episode button of the last line.
-            val episodeButtons=mutableListOf<View>()
-            for(i in 0 until content.childCount) {
-                val child=content.getChildAt(i)
-                if(child is LinearLayout && child.orientation==LinearLayout.HORIZONTAL && child.getChildAt(0) is TextView && (child.getChildAt(0) as TextView).text.toString().toIntOrNull()!=null)
-                    for(j in 0 until child.childCount) { val b=child.getChildAt(j); if(b is TextView && b.text.toString().toIntOrNull()!=null) episodeButtons+=b }
-            }
-            if(episodeButtons.isNotEmpty()) {
-                val firstCard=relatedCards.first()
-                val lastLineStart=(episodeButtons.size-1)/10*10
-                for(i in lastLineStart until episodeButtons.size) episodeButtons[i].nextFocusDownId=firstCard.id
-                // Up-focus from the related row returns to the last episode line.
-                relatedCards.forEach { it.nextFocusUpId=episodeButtons[lastLineStart].id }
-            }
+        val heroButton=heroActions.getChildAt(0)
+        val episodeButton=episodeSectionButtons[selectedEpisodeSection]
+        val currentChip=chips[selectedSeason]
+        for(index in 0 until heroActions.childCount) heroActions.getChildAt(index).nextFocusDownId=currentChip.id
+        episodeSectionButtons.forEach { it.nextFocusUpId=currentChip.id }
+        chips.forEachIndexed { index,chip ->
+            chip.nextFocusUpId=heroButton.id
+            chip.nextFocusDownId=episodeButton.id
+            chip.nextFocusLeftId=chips[(index-1).coerceAtLeast(0)].id
+            chip.nextFocusRightId=chips[(index+1).coerceAtMost(chips.lastIndex)].id
         }
     }
     private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,autoDowngrade: Boolean=false,saveCurrent: Boolean=true,qualityOverride: Int?=null) {

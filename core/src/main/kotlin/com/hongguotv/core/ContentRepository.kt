@@ -640,8 +640,8 @@ class ContentRepository(
         val merged = SearchSuggest.mergeDramas(pageResult.items, names)
         return merged.filter { other ->
             other.id != id && other.id.matches(Regex("[0-9]{1,30}")) &&
-                RelatedWorks.displayStem(other.title) == baseKey
-        }.sortedBy { RelatedWorks.displaySeason(it.title)?.second ?: 1 }
+                SearchSuggest.searchText(RelatedWorks.currentDisplaySeason(other, emptyList())?.first ?: other.title) == baseKey
+        }.sortedBy { RelatedWorks.currentDisplaySeason(it, emptyList())?.second ?: 1 }
     }
 
     fun seriesSeasons(current: Series, local: List<Series> = emptyList()): List<RelatedWork> {

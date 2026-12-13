@@ -11,6 +11,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RelatedWorksTest {
+    @Test fun bareChineseSeasonNeedsDescriptionOrOfficialSiblingEvidence() {
+        val base = "大乾毒士，千古第三阳谋！"
+        val current = Series("12", "${base}十二", description = "${base}第十二季，高阳辞官归隐")
+        val first = RelatedWork(Series("1", base), "第1季", false, 1)
+        val eleventh = RelatedWork(Series("11", "${base}第十一季"), "第11季", false, 11)
+        val twelfth = RelatedWork(current, "第12季", false, 12)
+        val unrelated = RelatedWork(Series("99", "千古第三阳谋之权定天下"), "同IP", false)
+        assertEquals("大乾毒士,千古第三阳谋" to 12, RelatedWorks.currentDisplaySeason(current, emptyList()))
+        assertEquals(listOf(1, 11, 12), RelatedWorks.seasons(current.copy(description = ""), listOf(first, eleventh, unrelated)).map { it.seasonIndex })
+        assertEquals(twelfth, RelatedWorks.nextSeason(eleventh.series, listOf(twelfth, unrelated)))
+        assertNull(RelatedWorks.currentDisplaySeason(Series("33", "长安十二", description = "期待第十二季"), emptyList()))
+        assertNull(RelatedWorks.currentDisplaySeason(current.copy(description = "${base}第十一季"), listOf(unrelated)))
+    }
+
     @Test
     fun playerIncludesOfficialSeasonsWithSubtitleAfterSeasonNumber() {
         val current = Series("80", "车粉人狠8")
