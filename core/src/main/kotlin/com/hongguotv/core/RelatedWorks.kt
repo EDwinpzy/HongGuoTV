@@ -31,6 +31,7 @@ object RelatedWorks {
             "(?:season|part|s)\\s*([0-9]{1,3})|([1-9][0-9]?))[\\p{P}\\s]*(\\p{IsHan}.{2,})$",
         RegexOption.IGNORE_CASE,
     )
+    private val chineseSuffix = Regex("第?([零〇一二两兩三四五六七八九十百]+)[\\p{P}\\s]*$")
 
     private fun normalizeTitle(title: String) =
         java.text.Normalizer.normalize(title.trim(), java.text.Normalizer.Form.NFKC)
@@ -49,8 +50,29 @@ object RelatedWorks {
     private fun RelatedWork.officialSeason(): Int? =
         seasonFromTag(season) ?: seasonIndex.takeIf { it > 0 }
 
-    private fun RelatedWork.confirmedInlineSeason(): Pair<String, Int>? =
-        inlineDisplaySeason(series.title)?.takeIf { it.second == officialSeason() }
+    private fun chineseDisplaySeason(title: String): Pair<String, Int>? {
+        val normalized = normalizeTitle(title)
+        val match = chineseSuffix.find(normalized) ?: return null
+        val number = seasonNumber(match.groupValues[1]) ?: return null
+        val base = titleBase(normalized.substring(0, match.range.first))
+        return (base to number).takeIf { base.isNotBlank() }
+    }
+
+    private fun Series.descriptionConfirmsSeason(label: Pair<String, Int>): Boolean {
+        val normalized = normalizeTitle(description)
+        val marker = seasonTag.find(normalized) ?: return false
+        return seasonNumber(marker.groupValues[1]) == label.second &&
+            SearchSuggest.searchText(normalized.substring(0, marker.range.first)) ==
+                SearchSuggest.searchText(label.first)
+    }
+
+    private fun RelatedWork.displayLabel(): Pair<String, Int>? {
+        displaySeason(series.title)?.let { return it }
+        val chinese = chineseDisplaySeason(series.title)
+        if (chinese != null && (officialSeason() == chinese.second ||
+                (officialSeason() == null && series.descriptionConfirmsSeason(chinese)))) return chinese
+        return inlineDisplaySeason(series.title)?.takeIf { it.second == officialSeason() }
+    }
 
     internal fun displaySeason(title: String): Pair<String, Int>? {
         val normalized = normalizeTitle(title)
@@ -60,15 +82,14 @@ object RelatedWorks {
         return (base to number).takeIf { base.isNotBlank() }
     }
 
-    internal fun displayStem(title: String): String =
-        SearchSuggest.searchText(displaySeason(title)?.first ?: title)
-
     internal fun currentDisplaySeason(current: Series, rows: List<RelatedWork>): Pair<String, Int>? {
         displaySeason(current.title)?.let { return it }
-        return inlineDisplaySeason(current.title)?.takeIf { (base, _) ->
+        val chinese = chineseDisplaySeason(current.title)
+        if (chinese != null && current.descriptionConfirmsSeason(chinese)) return chinese
+        return (chinese ?: inlineDisplaySeason(current.title))?.takeIf { (base, _) ->
             val key = SearchSuggest.searchText(base)
             rows.any { row ->
-                val title = row.confirmedInlineSeason() ?: displaySeason(row.series.title)
+                val title = row.displayLabel()
                 row.series.id != current.id && title != null && row.officialSeason() == title.second &&
                     SearchSuggest.searchText(title.first) == key
             }
@@ -76,7 +97,7 @@ object RelatedWorks {
     }
 
     private fun RelatedWork.displayStem() =
-        confirmedInlineSeason()?.first?.let(SearchSuggest::searchText) ?: displayStem(series.title)
+        SearchSuggest.searchText(displayLabel()?.first ?: series.title)
 
     fun ordered(current: Series, rows: List<RelatedWork>): List<RelatedWork> {
         val key = SearchSuggest.searchText(currentDisplaySeason(current, rows)?.first ?: current.title)
@@ -114,7 +135,7 @@ object RelatedWorks {
         rows.forEach { row ->
             if (row.series.id == current.id || row.displayStem() != currentStem) return@forEach
             val season = row.officialSeason()
-                ?: displaySeason(row.series.title)?.second ?: 1
+                ?: row.displayLabel()?.second ?: 1
             grouped.getOrPut(season) { mutableListOf() } += row to false
         }
         return grouped.entries
@@ -146,7 +167,7 @@ object RelatedWorks {
         val currentStem = SearchSuggest.searchText(currentLabel?.first ?: current.title)
         if (currentStem.isBlank()) return null
         return rows.filter { row ->
-            val candidateTitle = row.confirmedInlineSeason() ?: displaySeason(row.series.title)
+            val candidateTitle = row.displayLabel()
             val fromTitle = candidateTitle?.second
             val index = row.seasonIndex.takeIf { it > 0 } ?: row.officialSeason() ?: fromTitle
             !row.upcoming && row.series.id != current.id && index == number + 1 &&
