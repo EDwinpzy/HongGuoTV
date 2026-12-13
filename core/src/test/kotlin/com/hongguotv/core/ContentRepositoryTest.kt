@@ -369,7 +369,7 @@ class ContentRepositoryTest {
         assertTrue(repo.home(1,ContentType.SHORT).items.isEmpty())
     }
 
-    @Test fun recommendationsMixAllFormatsAndKeepEveryThemeAcrossPages() {
+    @Test fun recommendationsUseOnlyTheComicCatalogAcrossPages() {
         val requests=mutableListOf<Request>()
         val repo=repository { request ->
             requests+=request
@@ -379,40 +379,30 @@ class ContentRepositoryTest {
             assertNull(request.header("Authorization"))
             val page=request.url.queryParameter("page")!!.toInt()
             when(request.url.encodedPath) {
-                "/category/real-drama" -> recommendationCatalog(page, 2, "101" to "都市", "102" to "悬疑")
                 "/category/comic-drama" -> recommendationCatalog(page, 2, "201" to "系统流", "202" to "古装")
-                "/category/ai-drama" -> recommendationCatalog(page, 2, "301" to "玄幻", "302" to "科幻")
                 else -> throw AssertionError("Unexpected recommendation route: ${request.url.encodedPath}")
             }
         }
 
         val first=repo.recommendations(1)
         val second=repo.recommendations(2)
-        assertEquals(listOf("102","202","302","103","203","303"), first.items.map { it.id })
-        assertEquals(listOf("都市","系统流","玄幻","悬疑","古装","科幻"), first.items.map { it.tags })
-        assertEquals(
-            listOf(ContentType.SHORT,ContentType.COMIC,ContentType.AI,ContentType.SHORT,ContentType.COMIC,ContentType.AI),
-            first.items.map { it.contentType },
-        )
+        assertEquals(listOf("202","203"), first.items.map { it.id })
+        assertEquals(listOf("系统流","古装"), first.items.map { it.tags })
+        assertTrue((first.items + second.items).all { it.contentType == ContentType.COMIC })
         assertEquals(first.items.map { it.tags },second.items.map { it.tags })
         assertTrue(first.hasMore)
         assertFalse(second.hasMore)
-        assertEquals(listOf("1","1","1","2","2","2"),requests.map { it.url.queryParameter("page") })
+        assertEquals(listOf("1","2"),requests.map { it.url.queryParameter("page") })
     }
 
-    @Test fun recommendationsUseOtherPublicCatalogsWhenOneFailsAndDeduplicateIds() {
+    @Test fun recommendationsDoNotFallBackToOtherFormats() {
         val repo=repository { request ->
             when (request.url.encodedPath) {
                 "/category/comic-drama" -> throw java.io.IOException("Temporarily unavailable")
-                "/category/real-drama" -> recommendationCatalog(1,1,"101" to "系统")
-                "/category/ai-drama" -> recommendationCatalog(1,2,"101" to "系统","901" to "奇幻")
                 else -> throw AssertionError("Unexpected route: ${request.url.encodedPath}")
             }
         }
-        val page=repo.recommendations()
-        assertEquals(listOf("102","902"),page.items.map { it.id })
-        assertEquals(listOf(ContentType.SHORT,ContentType.AI),page.items.map { it.contentType })
-        assertTrue(page.hasMore)
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) { repo.recommendations() }
     }
 
     @Test fun recommendationCachePreservesPlaybackTypeAndReadsOlderRows() {
