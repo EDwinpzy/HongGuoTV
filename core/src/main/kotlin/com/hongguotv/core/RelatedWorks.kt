@@ -23,6 +23,23 @@ object RelatedWorks {
     // sibling seasons no longer share a stem, so the sidebar shows no 选季.
     private val seasonSuffix = Regex("第?([0-9零〇一二两三四五六七八九十百]+)\\s*[季部期篇卷][\\p{P}\\p{Z}\\s]*$")
     private val seasonTag = Regex("第\\s*([0-9零〇一二两三四五六七八九十百]+)\\s*季")
+    private val displaySuffix = Regex(
+        "(?:第?\\s*([0-9零〇一二两兩三四五六七八九十百]+)\\s*[季部期篇卷]|" +
+            "(?<![A-Za-z])(?:season|s|季)\\s*([0-9]{1,3})|(?<=\\p{IsHan})[\\p{P}\\s]*([0-9]{1,2}))[\\p{P}\\s]*$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun displaySeason(title: String): Pair<String, Int>? {
+        val normalized = java.text.Normalizer.normalize(title.trim(), java.text.Normalizer.Form.NFKC)
+        val match = displaySuffix.find(normalized) ?: return null
+        val number = SearchSuggest.parseChineseNumber(match.groupValues.drop(1).first { it.isNotEmpty() })
+            ?.takeIf { it in 1..200 } ?: return null
+        val base = normalized.substring(0, match.range.first).trimEnd { it.isWhitespace() || !it.isLetterOrDigit() }
+        return (base to number).takeIf { base.isNotBlank() }
+    }
+
+    internal fun displayStem(title: String): String =
+        SearchSuggest.searchText(displaySeason(title)?.first ?: title)
 
     private fun seasonNumber(value: String): Int? {
         value.toIntOrNull()?.let { return it.takeIf { n -> n > 0 } }
@@ -66,17 +83,18 @@ object RelatedWorks {
         rows: List<RelatedWork>,
         includeCurrent: Boolean = true,
     ): List<RelatedWork> {
-        val currentStem = stem(current.title)
+        val currentStem = displayStem(current.title)
         if (currentStem.isBlank()) return emptyList()
-        val currentSeason = seasonFromTitle(current.title) ?: 1
+        val currentSeason = displaySeason(current.title)?.second ?: 1
         val grouped = linkedMapOf<Int, MutableList<Pair<RelatedWork, Boolean>>>()
         if (includeCurrent) {
             val own = RelatedWork(current, "第${currentSeason}季", false, currentSeason)
             grouped.getOrPut(currentSeason) { mutableListOf() } += own to true
         }
         rows.forEach { row ->
-            if (row.series.id == current.id || stem(row.series.title) != currentStem) return@forEach
-            val season = seasonFromTag(row.season) ?: seasonFromTitle(row.series.title) ?: 1
+            if (row.series.id == current.id || displayStem(row.series.title) != currentStem) return@forEach
+            val season = seasonFromTag(row.season) ?: row.seasonIndex.takeIf { it > 0 }
+                ?: displaySeason(row.series.title)?.second ?: 1
             grouped.getOrPut(season) { mutableListOf() } += row to false
         }
         return grouped.entries
@@ -92,7 +110,7 @@ object RelatedWorks {
                             }
                         }
                             .thenBy { (row, _) -> if (row.upcoming) 1 else 0 }
-                            .thenBy { (row, _) -> titleSeason(row.series.title)?.let { 0 } ?: 1 }
+                            .thenBy { (row, _) -> displaySeason(row.series.title)?.let { 0 } ?: 1 }
                             .thenBy { (row, _) -> row.series.title.length }
                             .thenBy { (row, _) -> row.series.id }
                     )
@@ -166,8 +184,4 @@ object RelatedWorks {
     private fun seasonFromTag(value: String): Int? =
         seasonTag.find(value)?.groupValues?.get(1)?.let(::seasonNumber)
 
-    private fun seasonFromTitle(value: String): Int? =
-        seasonSuffix.find(value.trim())?.groupValues?.get(1)?.let(::seasonNumber)
-
-    private fun titleSeason(value: String): Int? = seasonFromTitle(value)
 }

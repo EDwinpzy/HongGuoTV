@@ -11,6 +11,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RelatedWorksTest {
+    @Test
+    fun playerGroupsMixedSeasonNamesAndKeepsYearsAndSpinOffsSeparate() {
+        val current = Series("80", "车粉人狠８")
+        val rows = listOf(
+            RelatedWork(Series("10", "车粉人狠"), "", false),
+            RelatedWork(Series("50", "车粉人狠 Season 5"), "", false),
+            RelatedWork(Series("60", "车粉人狠：S06"), "", false),
+            RelatedWork(Series("70", "车粉人狠 7季"), "", false),
+            RelatedWork(Series("81", "车粉人狠第八季"), "第8季", false),
+            RelatedWork(Series("90", "车粉人狠·9"), "", false),
+            RelatedWork(Series("100", "车粉人狠2024"), "同IP", false),
+            RelatedWork(Series("101", "车粉人狠外传第二季"), "同IP", false),
+        )
+        val seasons = RelatedWorks.seasons(current, rows)
+        assertEquals(listOf(1, 5, 6, 7, 8, 9), seasons.map { it.seasonIndex })
+        assertEquals(listOf("10", "50", "60", "70", "80", "90"), seasons.map { it.series.id })
+        assertNull(RelatedWorks.displaySeason("车粉人狠2024"))
+        assertNull(RelatedWorks.displaySeason("News8"))
+    }
+
     private val data =
         """{"code":0,"data":[{"show_type":547,"cell_name":"相关作品","video_data":[
       {"series_id":"111","title":"当前季","content_type":1004,"episode_cnt":80},

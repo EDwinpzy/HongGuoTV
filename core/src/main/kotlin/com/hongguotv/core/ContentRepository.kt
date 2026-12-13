@@ -648,18 +648,31 @@ class ContentRepository(
      * excluded by id.
      */
     fun relatedSeries(id: String, title: String): List<Series> {
-        val info = SearchSuggest.parseSeason(title)
-        val base = info?.base ?: title.trim()
-        val baseKey = SearchSuggest.searchText(base)
+        val base = RelatedWorks.displaySeason(title)?.first ?: title.trim()
+        val baseKey = RelatedWorks.displayStem(title)
         if (baseKey.isBlank()) return emptyList()
         val pageResult = runCatching { search(base, 1) }.getOrDefault(CatalogPage(emptyList(), false))
         val names = runCatching { nameSearch(base) }.getOrDefault(emptyList())
         val merged = SearchSuggest.mergeDramas(pageResult.items, names)
         return merged.filter { other ->
             other.id != id && other.id.matches(Regex("[0-9]{1,30}")) &&
-                SearchSuggest.parseSeason(other.title)?.let { SearchSuggest.searchText(it.base) == baseKey }
-                    ?: (SearchSuggest.searchText(other.title) == baseKey)
-        }.sortedBy { SearchSuggest.parseSeason(it.title)?.season ?: 0 }
+                RelatedWorks.displayStem(other.title) == baseKey
+        }.sortedBy { RelatedWorks.displaySeason(it.title)?.second ?: 1 }
+    }
+
+    fun seriesSeasons(current: Series, local: List<Series> = emptyList()): List<RelatedWork> {
+        val official = try {
+            related(current.id)
+        } catch (problem: IOException) {
+            if (Thread.currentThread().isInterrupted || problem.message == "请求已取消") throw problem
+            emptyList()
+        }
+        val seasons = RelatedWorks.seasons(current, official)
+        if (seasons.size > 1) return seasons
+        val candidates = (relatedSeries(current.id, current.title) + local)
+            .distinctBy { it.id }
+            .map { RelatedWork(it, "", false) }
+        return RelatedWorks.seasons(current, official + candidates)
     }
 
     // ---------- detail (website page) ----------
