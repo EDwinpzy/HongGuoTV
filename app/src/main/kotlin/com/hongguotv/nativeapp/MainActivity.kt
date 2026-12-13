@@ -2751,6 +2751,7 @@ class MainActivity: Activity() {
         info.addView(text(data.series.title,28f).apply { typeface=TvStyle.titleTypeface(); letterSpacing=(-.02f); maxLines=2; ellipsize=TextUtils.TruncateAt.END })
         val metaLine=row().apply { setPadding(0,dp(6),0,dp(6)) }
         val previewOnly=data.episodes.all { it.startsWith("v1_") }
+        val episodeSummary=if(previewOnly) "可播放${data.episodes.size}集" else "全${data.episodes.size}集"
         metaLine.addView(text(if(previewOnly) "可播放 ${data.episodes.size} 集" else "全 ${data.episodes.size} 集",11.5f,TvStyle.accent).apply {
             setPadding(dp(10),dp(4),dp(10),dp(4)); background=TvStyle.shape(this@MainActivity,TvStyle.accent,Color.TRANSPARENT,10)
             this.background.alpha=36
@@ -2844,7 +2845,7 @@ class MainActivity: Activity() {
         }
         episodes.take(10).forEach { item -> item.nextFocusUpId=sectionButtons[episodeSection].id }
         renderDetailSeries={ seasons ->
-            showDetailSeries(seasonSlot,seasons,data.series.id,actions,sectionButtons,episodeSection)
+            showDetailSeries(seasonSlot,seasons,data.series.id,episodeSummary,actions,sectionButtons,episodeSection)
         }
         relatedSeasons?.let { renderDetailSeries?.invoke(it) }
         val localIndex=if(episodeIndex in section) episodeIndex-section.first() else 0
@@ -2881,6 +2882,7 @@ class MainActivity: Activity() {
         slot: LinearLayout,
         seasons: List<RelatedWork>,
         currentId: String,
+        currentEpisodeSummary: String,
         heroActions: LinearLayout,
         episodeSectionButtons: List<View>,
         selectedEpisodeSection: Int,
@@ -2908,11 +2910,12 @@ class MainActivity: Activity() {
         val selectedSeason=seasons.indexOfFirst { it.series.id==currentId }.coerceAtLeast(0)
         val chips=seasons.map { work ->
             val current=work.series.id==currentId
-            val label=when {
-                current -> "${work.season} · 本剧"
-                work.upcoming -> "${work.season} · 待上线"
-                else -> work.season
+            val status=when {
+                current -> "本剧 · $currentEpisodeSummary"
+                work.upcoming -> "待上线"
+                else -> work.series.badge.trim().replace(" ","").ifBlank { "集数未知" }
             }
+            val label="${work.season} · $status"
             compactButton(label,current) {
                 if(!current && !work.upcoming) openDetail(work.series)
             }.apply {
