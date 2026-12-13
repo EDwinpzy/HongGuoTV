@@ -108,13 +108,14 @@ class RecommendationQueue(recent: String = "") {
     private val offeredIds = shown.mapTo(mutableSetOf()) { it.substringBefore(':') }
     private val offeredFamilies = shown.mapTo(mutableSetOf()) { it.substringAfter(':') }
 
-    fun recordShown(item: Series): String {
+    fun recordShown(item: Series) {
         val key = item.id + ":" + recommendationFamilyKey(item.title)
         shown.remove(key)
         shown.add(0, key)
         if (shown.size > 540) shown.removeLast()
-        return shown.joinToString("\n")
     }
+
+    fun snapshot(): String = shown.joinToString("\n")
 
     fun offer(items: List<Series>, watched: RecommendationSeen): List<Series> = buildList {
         for (item in items) {

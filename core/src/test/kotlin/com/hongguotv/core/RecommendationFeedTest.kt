@@ -36,7 +36,8 @@ class RecommendationFeedTest {
         val queue=RecommendationQueue()
         val empty=RecommendationSeen()
         assertEquals(listOf(first,second),queue.offer(listOf(first,second),empty))
-        val restored=RecommendationQueue(queue.recordShown(first))
+        queue.recordShown(first)
+        val restored=RecommendationQueue(queue.snapshot())
         assertEquals(listOf(second),restored.offer(listOf(first,Series("101","星落人间第二季"),second),empty))
     }
 

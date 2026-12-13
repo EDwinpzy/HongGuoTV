@@ -820,6 +820,7 @@ class MainActivity: Activity() {
             panel=false; detail=null; directPlayback=false
         }
         if(tab==TAB_RECOMMEND || recommendationFeedMode || screen=="feed") {
+            persistRecommendationShown()
             recommendationFeedMode=false; recommendationFeedLoading=false
             recommendationReturnToPreview=false
             cancelRecommendationFeedJobs()
@@ -1000,6 +1001,12 @@ class MainActivity: Activity() {
             RecommendationRanking.fromHistory(library.history()),
         )
 
+    private fun persistRecommendationShown() {
+        if(recommendationFeedMode || screen=="feed") {
+            library.shownRecommendations=recommendationQueue.snapshot()
+        }
+    }
+
     private fun loadNextRecommendationFeedPage() {
         if(!recommendationFeedMode || !recommendationFeedHasMore || recommendationFeedPageJob!=null) return
         val session=recommendationFeedSession
@@ -1126,7 +1133,7 @@ class MainActivity: Activity() {
         detail=data
         library.observeFavorite(data.series.id,data.episodes.size,System.currentTimeMillis(),acknowledge=true)
         val target=recommendationResumeTarget(data)
-        library.shownRecommendations=recommendationQueue.recordShown(recommendationFeedItems[index])
+        recommendationQueue.recordShown(recommendationFeedItems[index])
         recommendationFeedIndex=index; recommendationFeedSwitching=false
         playEpisode(target.index,target.position,autoplay=true,saveCurrent=false)
         prefetchRecommendationFeedWindow()
@@ -1308,6 +1315,7 @@ class MainActivity: Activity() {
     }
     private fun exitRecommendationFeed() {
         if(!recommendationFeedMode && screen!="feed") return
+        persistRecommendationShown()
         recommendationFeedMode=false; recommendationFeedLoading=false
         recommendationReturnToPreview=false
         cancelRecommendationFeedJobs()
@@ -4690,6 +4698,7 @@ class MainActivity: Activity() {
         } else libraryLoadError?.let(::showLibraryError)
     }
     override fun onPause() {
+        persistRecommendationShown()
         endRightHold()
         updater.pause()
         foreground=false; main.removeCallbacks(tick); cancelRecovery(); cancelPrefetch(); cancelPlaybackControlsAutoHide(); mediaSession.deactivate()
@@ -4697,6 +4706,7 @@ class MainActivity: Activity() {
         player?.pause(); saveProgress(); library.flush(); super.onPause()
     }
     override fun onStop() {
+        persistRecommendationShown()
         restoreStoppedPage=true; generation++; cancelWork(); cancelRecommendationFeedJobs(); cancelCatalogPrefetch()
         tvTools.close()
         if(screen=="player") { startPosition=currentPosition(); saveProgress(); releasePlayer() }
@@ -4708,6 +4718,7 @@ class MainActivity: Activity() {
         if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) cancelPrefetch()
     }
     override fun onDestroy() {
+        persistRecommendationShown()
         generation++; cancelWork(); cancelRecommendationFeedJobs()
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
         favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(); library.close()
