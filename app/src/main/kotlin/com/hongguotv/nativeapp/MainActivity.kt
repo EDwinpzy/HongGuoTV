@@ -1106,8 +1106,17 @@ class MainActivity: Activity() {
         recommendationStreamPlan=""; recommendationStreamRetryAt=0
     }
     private fun skipUnavailableRecommendation(index: Int,problem: Throwable) {
+        skipRecommendation(index,problem.javaClass.simpleName,background=false)
+    }
+
+    private fun OpenedStream.blockedByRecommendationOrientation(filterPortrait: Boolean): Boolean =
+        ContentFilter.blocksRecommendationOrientation(
+            filterPortrait,track?.width ?: 0,track?.height ?: 0,info.width,info.height,
+        )
+
+    private fun skipRecommendation(index: Int,reason: String,background: Boolean) {
         val row=recommendationFeedItems.getOrNull(index) ?: return
-        android.util.Log.w("HongguoTV","Recommendation unavailable item=${row.id} reason=${problem.javaClass.simpleName}")
+        android.util.Log.i("HongguoTV","Recommendation skipped item=${row.id} reason=$reason background=$background")
         recommendationQueue.markUnavailable(row)
         recommendationFeedDetails.remove(row.id)
         val backwards=index<recommendationFeedIndex
@@ -1115,6 +1124,10 @@ class MainActivity: Activity() {
         val later=recommendationQueue.offer(recommendationFeedItems.drop(index+1))
         recommendationFeedIndex=recommendationQueue.offer(recommendationFeedItems.take(recommendationFeedIndex+1)).lastIndex
         recommendationFeedItems=earlier+later
+        if(background) {
+            prefetchRecommendationFeedWindow()
+            return
+        }
         recommendationFeedSwitching=false
         playbackSpinner?.visibility=View.GONE
         val next=if(backwards) earlier.lastIndex else earlier.size
@@ -1135,7 +1148,18 @@ class MainActivity: Activity() {
         val episode=data.episodes[target.index]
         val quality=recommendationQuality
         val key=prefetchKey(episode,quality)
-        if(key in preparedEpisodes) return beginRecommendationFeedPlayback(data,index)
+        val prepared=preparedEpisodes[key]
+        if(prepared!=null) {
+            if(!prepared.opened.blockedByRecommendationOrientation(library.filterPortrait)) {
+                beginRecommendationFeedPlayback(data,index)
+            } else {
+                preparedEpisodes.remove(key)
+                prepared.opened.close()
+                closeTransport(prepared.http)
+                skipRecommendation(index,"orientation",background=false)
+            }
+            return
+        }
         val session=recommendationFeedSession
         work({
             openStream(repository.http,repository,episode,quality,data.contentType,
@@ -1147,6 +1171,9 @@ class MainActivity: Activity() {
         }, { opened ->
             if(!recommendationFeedMode || session!=recommendationFeedSession || !recommendationFeedSwitching) {
                 opened.close()
+            } else if(opened.blockedByRecommendationOrientation(library.filterPortrait)) {
+                opened.close()
+                skipRecommendation(index,"orientation",background=false)
             } else {
                 preparedEpisodes[key]=PreparedEpisode(opened,null)
                 beginRecommendationFeedPlayback(data,index)
@@ -1260,6 +1287,7 @@ class MainActivity: Activity() {
         }
         prunePreparedEpisodes(windowKeep)
         val plan="$nextIndex:$key"
+        val filterPortrait=library.filterPortrait
         if(plan==recommendationStreamPlan && recommendationStreamRetryAt>now) return
         val epoch=++recommendationStreamEpoch
         val scope=RequestScope(); recommendationStreamScope=scope
@@ -1287,7 +1315,9 @@ class MainActivity: Activity() {
                 // Same as prefetchAhead(): warm to 2MB so the next feed item starts
                 // from memory. The current stream's buffering guard above is what
                 // protects the playing video, not a tiny prefix.
-                runCatching { scope.run { opened?.video?.warmForPlayback() } }
+                if(!opened.blockedByRecommendationOrientation(filterPortrait)) {
+                    runCatching { scope.run { opened?.video?.warmForPlayback() } }
+                }
                 val ready=opened
                 opened=null
                 succeeded=true
@@ -1299,6 +1329,9 @@ class MainActivity: Activity() {
                         recommendationStreamKey(nextIndex)==key
                     if(!stillExpected) {
                         ready.close(); closeTransport(http)
+                    } else if(ready.blockedByRecommendationOrientation(library.filterPortrait)) {
+                        ready.close(); closeTransport(http)
+                        skipRecommendation(nextIndex,"orientation",background=true)
                     } else if(preparedEpisodes.putIfAbsent(key,PreparedEpisode(ready,http))!=null) {
                         ready.close(); closeTransport(http)
                     } else {
@@ -3072,6 +3105,14 @@ class MainActivity: Activity() {
             // rendered; the verdict is cached so the next list load hides the drama.
             val codedWidth=opened.track?.width?.takeIf { it>0 } ?: opened.info.width
             val codedHeight=opened.track?.height?.takeIf { it>0 } ?: opened.info.height
+            if(recommendationFeedMode && opened.blockedByRecommendationOrientation(library.filterPortrait)) {
+                opened.close()
+                closeTransport(prepared?.http)
+                previousVideo?.close()
+                closeTransport(previousHttp)
+                skipRecommendation(recommendationFeedIndex,"orientation",background=false)
+                return
+            }
             if(!recommendationFeedMode && !recommendationReturnToPreview && tab!=TAB_RECOMMEND &&
                 library.filterPortrait && ContentFilter.isPortrait(codedWidth,codedHeight)) {
                 opened.close()

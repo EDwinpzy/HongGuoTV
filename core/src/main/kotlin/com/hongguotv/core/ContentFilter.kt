@@ -52,6 +52,14 @@ object ContentFilter {
             else -> null
         }
 
+    fun blocksRecommendationOrientation(
+        filterPortrait: Boolean,
+        trackWidth: Int,
+        trackHeight: Int,
+        width: Int,
+        height: Int,
+    ): Boolean = filterPortrait && recommendationLandscape(trackWidth, trackHeight, width, height) != true
+
     /** Keeps the rows this filter allows; order and duplicates are preserved. */
     fun apply(items: List<Series>, filterPortrait: Boolean, filterThemes: Boolean): List<Series> {
         if (!filterPortrait && !filterThemes) return items
