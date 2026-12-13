@@ -102,26 +102,30 @@ object RecommendationRanking {
     }
 }
 
-/** Keeps watched rows available after fresh rows from later pages. One queue per recommendation visit. */
-class RecommendationQueue {
-    private val offeredIds = mutableSetOf<String>()
-    private val offeredFamilies = mutableSetOf<String>()
-    private val deferred = ArrayDeque<Series>()
+/** Only displayed rows survive a new visit. Prefetched rows remain eligible. */
+class RecommendationQueue(recent: String = "") {
+    private val shown = recent.lineSequence().filter { ':' in it }.take(540).toMutableList()
+    private val offeredIds = shown.mapTo(mutableSetOf()) { it.substringBefore(':') }
+    private val offeredFamilies = shown.mapTo(mutableSetOf()) { it.substringAfter(':') }
+
+    fun recordShown(item: Series) {
+        val key = item.id + ":" + recommendationFamilyKey(item.title)
+        shown.remove(key)
+        shown.add(0, key)
+        if (shown.size > 540) shown.removeLast()
+    }
+
+    fun snapshot(): String = shown.joinToString("\n")
 
     fun offer(items: List<Series>, watched: RecommendationSeen): List<Series> = buildList {
         for (item in items) {
-            if (!offeredIds.add(item.id)) continue
             val family = recommendationFamilyKey(item.title)
+            if (RecommendationRanking.isWatched(item.id, family, watched.ids, watched.families)) continue
+            if (!offeredIds.add(item.id)) continue
             if (family.isNotBlank() && !offeredFamilies.add(family)) continue
-            if (RecommendationRanking.isWatched(item.id, family, watched.ids, watched.families)) {
-                deferred.addLast(item)
-            } else {
-                add(item)
-            }
+            add(item)
         }
     }
-
-    fun takeDeferred(limit: Int): List<Series> = List(minOf(limit, deferred.size)) { deferred.removeFirst() }
 }
 
 interface RecommendationSeenStore {

@@ -226,6 +226,10 @@ class Library(context: Context) {
             .putLong("pageSavedAt", System.currentTimeMillis())
             .apply()
     }
+    var shownRecommendations: String
+        get() = recommendationPrefs.getString("shown", "").orEmpty()
+        set(value) { recommendationPrefs.edit().putString("shown", value).apply() }
+
     var maxQuality: Int
         get() = state().settings.quality
         set(value) { val next = PlaybackQuality.normalize(value); if (next != maxQuality) { state().settings = state().settings.copy(quality = next); put("quality", next) } }

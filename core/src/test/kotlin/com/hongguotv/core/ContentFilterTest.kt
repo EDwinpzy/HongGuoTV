@@ -7,6 +7,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ContentFilterTest {
+    @Test fun recommendationsPreferCompleteTrackDimensionsAndRequireLandscape() {
+        assertEquals(false, ContentFilter.recommendationLandscape(720,1280,1920,1080))
+        assertEquals(true, ContentFilter.recommendationLandscape(1920,1080,720,1280))
+        assertEquals(true, ContentFilter.recommendationLandscape(720,0,1920,1080))
+        assertEquals(false, ContentFilter.recommendationLandscape(0,0,720,1280))
+        assertEquals(null, ContentFilter.recommendationLandscape(720,0,0,1080))
+        assertEquals(false, ContentFilter.recommendationLandscape(720,720,0,0))
+    }
+
     private fun series(id: String, tags: String = "", landscape: Boolean? = null) =
         Series(id, "剧$id", tags = tags, landscape = landscape)
 
