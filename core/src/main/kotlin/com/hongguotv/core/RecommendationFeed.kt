@@ -102,30 +102,15 @@ object RecommendationRanking {
     }
 }
 
-/** Only displayed rows survive a new visit. Prefetched rows remain eligible. */
-class RecommendationQueue(recent: String = "") {
-    private val shown = recent.lineSequence().filter { ':' in it }.take(540).toMutableList()
-    private val offeredIds = shown.mapTo(mutableSetOf()) { it.substringBefore(':') }
-    private val offeredFamilies = shown.mapTo(mutableSetOf()) { it.substringAfter(':') }
+class RecommendationQueue {
+    private val unavailable = mutableSetOf<Pair<ContentType?, String>>()
 
-    fun recordShown(item: Series) {
-        val key = item.id + ":" + recommendationFamilyKey(item.title)
-        shown.remove(key)
-        shown.add(0, key)
-        if (shown.size > 540) shown.removeLast()
+    fun markUnavailable(item: Series) {
+        unavailable += item.contentType to item.id
     }
 
-    fun snapshot(): String = shown.joinToString("\n")
-
-    fun offer(items: List<Series>, watched: RecommendationSeen): List<Series> = buildList {
-        for (item in items) {
-            val family = recommendationFamilyKey(item.title)
-            if (RecommendationRanking.isWatched(item.id, family, watched.ids, watched.families)) continue
-            if (!offeredIds.add(item.id)) continue
-            if (family.isNotBlank() && !offeredFamilies.add(family)) continue
-            add(item)
-        }
-    }
+    fun offer(items: List<Series>): List<Series> =
+        items.filterNot { (it.contentType to it.id) in unavailable }
 }
 
 interface RecommendationSeenStore {
