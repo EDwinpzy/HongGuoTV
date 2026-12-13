@@ -7,6 +7,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ContentFilterTest {
+    @Test fun recommendationOrientationFollowsOnlyThePortraitSwitch() {
+        assertFalse(ContentFilter.blocksRecommendationOrientation(false,1080,1920,0,0))
+        assertFalse(ContentFilter.blocksRecommendationOrientation(false,0,0,0,0))
+        assertTrue(ContentFilter.blocksRecommendationOrientation(true,1080,1920,1920,1080))
+        assertTrue(ContentFilter.blocksRecommendationOrientation(true,0,0,0,0))
+        assertFalse(ContentFilter.blocksRecommendationOrientation(true,1920,1080,1080,1920))
+    }
+
     @Test fun recommendationsPreferCompleteTrackDimensionsAndRequireLandscape() {
         assertEquals(false, ContentFilter.recommendationLandscape(720,1280,1920,1080))
         assertEquals(true, ContentFilter.recommendationLandscape(1920,1080,720,1280))

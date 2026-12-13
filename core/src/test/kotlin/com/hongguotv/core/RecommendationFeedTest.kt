@@ -15,30 +15,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecommendationFeedTest {
-    @Test fun publicRecommendationsPreferNewRowsAcrossCacheAndLivePages() {
-        val watchedDrama=Series("100","一念江湖",tags="武侠")
-        val newDrama=Series("200","风起长安",tags="武侠")
-        val watched=RecommendationRanking.fromHistory(
-            listOf(BackupProgress(watchedDrama,"101",0,14_000,60_000,false,1)),
-        )
+    @Test fun publicRecommendationsOnlyExcludeItemsThatFailedPlaybackInThisVisit() {
+        val first=Series("100","星落人间",tags="武侠",landscape=false,contentType=ContentType.SHORT)
+        val second=Series("200","星落人间第2季",tags="都市",contentType=ContentType.COMIC)
+        val otherSource=first.copy(contentType=ContentType.AI)
+        val items=listOf(first,second,first,otherSource)
         val queue=RecommendationQueue()
-        assertEquals(emptyList<Series>(),queue.offer(listOf(watchedDrama),watched))
-        assertEquals(
-            listOf(newDrama),
-            queue.offer(listOf(watchedDrama,Series("102","一念江湖第2季",tags="武侠"),newDrama),watched),
-        )
-        assertEquals(emptyList<Series>(),queue.offer(listOf(newDrama,Series("201","风起长安·番外篇")),watched))
-    }
-
-    @Test fun reentrySkipsShownRowsButKeepsUnplayedPrefetch() {
-        val first=Series("100","星落人间")
-        val second=Series("200","山河之约")
-        val queue=RecommendationQueue()
-        val empty=RecommendationSeen()
-        assertEquals(listOf(first,second),queue.offer(listOf(first,second),empty))
-        queue.recordShown(first)
-        val restored=RecommendationQueue(queue.snapshot())
-        assertEquals(listOf(second),restored.offer(listOf(first,Series("101","星落人间第二季"),second),empty))
+        assertEquals(items,queue.offer(items))
+        assertEquals(items,queue.offer(items))
+        queue.markUnavailable(first)
+        assertEquals(listOf(second,otherSource),queue.offer(items))
+        assertEquals(items,RecommendationQueue().offer(items))
     }
 
     private fun feedBody(

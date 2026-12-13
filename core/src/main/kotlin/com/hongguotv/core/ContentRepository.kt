@@ -252,10 +252,29 @@ class ContentRepository(
             Theme("all","全部"),type)
     }
 
-    /** Use the same public comic catalog as the 漫剧 tab. */
+    /** Interleave the public catalogs with every content type eligible. */
     fun recommendations(page: Int = 1): CatalogPage {
-        val comics = home(page, ContentType.COMIC)
-        return comics.copy(items = comics.items.map { it.copy(contentType = ContentType.COMIC) })
+        require(page in 1..100)
+        val catalogs = mutableListOf<Pair<ContentType, CatalogPage>>()
+        var firstFailure: IOException? = null
+        for (type in ContentType.entries) {
+            try {
+                catalogs += type to home(page, type)
+            } catch (problem: IOException) {
+                if (Thread.currentThread().isInterrupted || problem.message == "请求已取消") throw problem
+                if (firstFailure == null) firstFailure = problem
+            }
+        }
+        val size = catalogs.maxOfOrNull { it.second.items.size } ?: 0
+        val items = buildList {
+            for (index in 0 until size) {
+                for ((type, catalog) in catalogs) {
+                    catalog.items.getOrNull(index)?.let { add(it.copy(contentType = type)) }
+                }
+            }
+        }
+        if (items.isEmpty()) firstFailure?.let { throw it }
+        return CatalogPage(items, catalogs.any { it.second.hasMore })
     }
     /** One landpage feed page.
      *  [themeIds] carries a numeric category_dim_theme filter (e.g. "37" for 穿越) —

@@ -18,17 +18,12 @@ class Library(context: Context) {
     private companion object {
         // A replacement Activity must not load before its predecessor's final checkpoint commits.
         val retiredWrites = mutableListOf<LatestWriteQueue<String, () -> Any?>>()
-        // The first-page snapshot is only a speed-up; a day-old recommendation is not useful.
-        const val RECOMMENDATION_PAGE_TTL_MS = 24L * 60 * 60 * 1000
     }
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val loader = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-library-load") }
     private val prefs by lazy { app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE) }
     private val homePrefs by lazy { app.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE) }
-    private val recommendationPrefs by lazy {
-        app.getSharedPreferences("native-public-recommendation-v1", Context.MODE_PRIVATE)
-    }
     private val writes = LatestWriteQueue<String, () -> Any?>("hongguotv-library-write", write = { batch -> commit(prefs, batch) },
         failed = { Log.w("HongguoTV", "Local library commit failed; pending changes retained for retry") })
     private val homeWrites = LatestWriteQueue<String, () -> Any?>("hongguotv-home-write", write = { batch -> commit(homePrefs, batch) },
@@ -209,30 +204,6 @@ class Library(context: Context) {
         themeSavedAt[key] = now
         homeWrites.submit(mapOf("theme-$key" to { CatalogSnapshot.encode(retained, hasMore, now) }))
     }
-    /**
-     * Last successfully fetched recommendation page. Metadata only (no playback URLs),
-     * so entering the tab can play immediately while the live feed refreshes. It is
-     * deliberately short-lived: a stale row is worse than one extra loading second.
-     */
-    fun cachedRecommendation(): CatalogPage? {
-        val savedAt = recommendationPrefs.getLong("pageSavedAt", 0L)
-        if (savedAt <= 0L || System.currentTimeMillis() - savedAt > RECOMMENDATION_PAGE_TTL_MS) return null
-        val page = CatalogSnapshot.decode(recommendationPrefs.getString("page", null).orEmpty(), System.currentTimeMillis())
-            ?: return null
-        val comics = page.items.filter { it.contentType == ContentType.COMIC }
-        return comics.takeIf { it.isNotEmpty() }?.let { page.copy(items = it) }
-    }
-    fun cacheRecommendation(page: CatalogPage) {
-        if (page.items.isEmpty()) return
-        recommendationPrefs.edit()
-            .putString("page", CatalogSnapshot.encode(page.items, page.hasMore, System.currentTimeMillis()))
-            .putLong("pageSavedAt", System.currentTimeMillis())
-            .apply()
-    }
-    var shownRecommendations: String
-        get() = recommendationPrefs.getString("shown", "").orEmpty()
-        set(value) { recommendationPrefs.edit().putString("shown", value).apply() }
-
     var maxQuality: Int
         get() = state().settings.quality
         set(value) { val next = PlaybackQuality.normalize(value); if (next != maxQuality) { state().settings = state().settings.copy(quality = next); put("quality", next) } }
