@@ -1003,7 +1003,8 @@ class MainActivity: Activity() {
 
     private fun persistRecommendationShown() {
         if(recommendationFeedMode || screen=="feed") {
-            library.shownRecommendations=recommendationQueue.snapshot()
+            val snapshot=recommendationQueue.snapshot()
+            library.shownRecommendations=snapshot
         }
     }
 
