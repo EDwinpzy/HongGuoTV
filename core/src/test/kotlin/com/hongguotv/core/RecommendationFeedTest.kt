@@ -28,20 +28,16 @@ class RecommendationFeedTest {
             queue.offer(listOf(watchedDrama,Series("102","一念江湖第2季",tags="武侠"),newDrama),watched),
         )
         assertEquals(emptyList<Series>(),queue.offer(listOf(newDrama,Series("201","风起长安·番外篇")),watched))
-        assertEquals(listOf(watchedDrama),queue.takeDeferred(1))
-        assertEquals(emptyList<Series>(),queue.takeDeferred(1))
     }
 
-    @Test fun publicRecommendationsCanReleaseOneWatchedFallbackWithoutDrainingTheQueue() {
+    @Test fun reentrySkipsShownRowsButKeepsUnplayedPrefetch() {
         val first=Series("100","星落人间")
         val second=Series("200","山河之约")
-        val newDrama=Series("300","明月来时")
-        val history=RecommendationSeen(ids=setOf("100","200"))
         val queue=RecommendationQueue()
-        assertEquals(emptyList<Series>(),queue.offer(listOf(first,second),history))
-        assertEquals(listOf(first),queue.takeDeferred(1))
-        assertEquals(listOf(newDrama),queue.offer(listOf(first,second,newDrama),history))
-        assertEquals(listOf(second),queue.takeDeferred(Int.MAX_VALUE))
+        val empty=RecommendationSeen()
+        assertEquals(listOf(first,second),queue.offer(listOf(first,second),empty))
+        val restored=RecommendationQueue(queue.recordShown(first))
+        assertEquals(listOf(second),restored.offer(listOf(first,Series("101","星落人间第二季"),second),empty))
     }
 
     private fun feedBody(

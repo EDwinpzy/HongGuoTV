@@ -954,7 +954,14 @@ class MainActivity: Activity() {
             setPadding(0,dp(8),0,dp(14)); gravity=Gravity.CENTER
         })
         val actions=row()
-        val retry=addButton(actions,"重试") { enterRecommendationFeed() }
+        val continueSearch=recommendationFeedIndex<0 && recommendationFeedPage>0 && recommendationFeedHasMore
+        val retry=addButton(actions,if(continueSearch) "继续查找" else "重试") {
+            if(continueSearch) {
+                recommendationPagesWithoutFresh=0
+                showRecommendationFeedLoading()
+                loadNextRecommendationFeedPage()
+            } else enterRecommendationFeed()
+        }
         panel.addView(actions)
         root.addView(panel,FrameLayout.LayoutParams(dp(560),-2,Gravity.CENTER))
         retry.requestFocus()
@@ -965,7 +972,7 @@ class MainActivity: Activity() {
         cancelRecommendationFeedJobs()
         recommendationFeedItems=emptyList(); recommendationFeedIndex=-1
         recommendationFeedPage=0; recommendationFeedHasMore=true
-        recommendationQueue=RecommendationQueue(); recommendationPagesWithoutFresh=0
+        recommendationQueue=RecommendationQueue(library.shownRecommendations); recommendationPagesWithoutFresh=0
         recommendationFeedSwitching=false; recommendationFeedPendingDirection=0
         recommendationFeedDetails.clear()
         recommendationQuality=1080
@@ -1004,7 +1011,7 @@ class MainActivity: Activity() {
                     if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return@post
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
-                    recommendationFeedHasMore=page.hasMore
+                    recommendationFeedHasMore=page.hasMore && nextPage<100
                     if(nextPage==1) library.cacheRecommendation(page)
                     val fresh=offerRecommendationRows(page)
                     recommendationPagesWithoutFresh=if(fresh.isEmpty()) recommendationPagesWithoutFresh+1 else 0
@@ -1012,18 +1019,12 @@ class MainActivity: Activity() {
                     val direction=recommendationFeedPendingDirection
                     val waiting=starting || direction!=0
                     val reachedLimit=recommendationPagesWithoutFresh>=RECOMMENDATION_PAGE_LOOKAHEAD
-                    val replay=when {
-                        !page.hasMore -> recommendationQueue.takeDeferred(Int.MAX_VALUE)
-                        waiting && reachedLimit -> recommendationQueue.takeDeferred(1)
-                        else -> emptyList()
-                    }
-                    val appended=fresh+replay
-                    recommendationFeedItems+=appended
+                    recommendationFeedItems+=fresh
                     android.util.Log.i(
                         "HongguoTV",
-                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} replay=${replay.size}",
+                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size}",
                     )
-                    if(appended.isEmpty() && waiting && page.hasMore && !reachedLimit) {
+                    if(fresh.isEmpty() && waiting && recommendationFeedHasMore && !reachedLimit) {
                         loadNextRecommendationFeedPage()
                         return@post
                     }
@@ -1032,16 +1033,16 @@ class MainActivity: Activity() {
                     when {
                         starting && recommendationFeedItems.isNotEmpty() -> playRecommendationFeedItem(0)
                         starting -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐，请稍后刷新"))
-                        direction!=0 && appended.isNotEmpty() -> {
-                            if(direction<0) playRecommendationFeedItem(recommendationFeedItems.size-appended.size)
+                        direction!=0 && fresh.isNotEmpty() -> {
+                            if(direction<0) playRecommendationFeedItem(recommendationFeedItems.size-fresh.size)
                             else switchRecommendationFeed(direction)
                         }
                         direction!=0 -> {
                             playbackSpinner?.visibility=View.GONE
-                            val message=if(page.hasMore) "暂时没有新的推荐，再按下键继续查找" else "没有更多推荐了"
+                            val message=if(recommendationFeedHasMore) "暂时没有新的推荐，再按下键继续查找" else "没有更多推荐了"
                             Toast.makeText(this@MainActivity,message,Toast.LENGTH_SHORT).show()
                         }
-                        appended.isNotEmpty() -> prefetchRecommendationFeedWindow()
+                        fresh.isNotEmpty() -> prefetchRecommendationFeedWindow()
                     }
                 }
             } catch(problem: Exception) {
@@ -1051,9 +1052,7 @@ class MainActivity: Activity() {
                     recommendationFeedPendingDirection=0
                     val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
                     if(starting) {
-                        recommendationFeedItems+=recommendationQueue.takeDeferred(1)
-                        if(recommendationFeedItems.isNotEmpty()) playRecommendationFeedItem(0)
-                        else showRecommendationFeedError(problem)
+                        showRecommendationFeedError(problem)
                     } else if(recommendationFeedMode) {
                         playbackSpinner?.visibility=View.GONE
                         Toast.makeText(this@MainActivity,"加载更多推荐失败，请稍后重试",Toast.LENGTH_SHORT).show()
@@ -1127,6 +1126,7 @@ class MainActivity: Activity() {
         detail=data
         library.observeFavorite(data.series.id,data.episodes.size,System.currentTimeMillis(),acknowledge=true)
         val target=recommendationResumeTarget(data)
+        library.shownRecommendations=recommendationQueue.recordShown(recommendationFeedItems[index])
         recommendationFeedIndex=index; recommendationFeedSwitching=false
         playEpisode(target.index,target.position,autoplay=true,saveCurrent=false)
         prefetchRecommendationFeedWindow()
