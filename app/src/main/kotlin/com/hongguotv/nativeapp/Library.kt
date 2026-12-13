@@ -217,7 +217,10 @@ class Library(context: Context) {
     fun cachedRecommendation(): CatalogPage? {
         val savedAt = recommendationPrefs.getLong("pageSavedAt", 0L)
         if (savedAt <= 0L || System.currentTimeMillis() - savedAt > RECOMMENDATION_PAGE_TTL_MS) return null
-        return CatalogSnapshot.decode(recommendationPrefs.getString("page", null).orEmpty(), System.currentTimeMillis())
+        val page = CatalogSnapshot.decode(recommendationPrefs.getString("page", null).orEmpty(), System.currentTimeMillis())
+            ?: return null
+        val comics = page.items.filter { it.contentType == ContentType.COMIC }
+        return comics.takeIf { it.isNotEmpty() }?.let { page.copy(items = it) }
     }
     fun cacheRecommendation(page: CatalogPage) {
         if (page.items.isEmpty()) return

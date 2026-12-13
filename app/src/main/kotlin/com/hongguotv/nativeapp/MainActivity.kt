@@ -2863,9 +2863,11 @@ class MainActivity: Activity() {
         relatedRow=null; relatedScroll=null; relatedCards.clear()
         relatedJob?.cancel(true); relatedJob=null
         val scope=RequestScope()
+        val local=localSeriesCandidates(series)
         relatedJob=io.submit {
             try {
-                val seasons=filterItems(scope.run { repository.relatedSeries(series.id,series.title) })
+                val seasons=filterItems(scope.run { repository.seriesSeasons(series,local) }
+                    .filter { !it.upcoming && it.series.id!=series.id }.map { it.series })
                 main.post {
                     // Same-series check only (NOT generation: returning from playback to
                     // the detail page rebuilds it and bumps generation, but the fetch is
@@ -2877,6 +2879,10 @@ class MainActivity: Activity() {
             } catch(_: Exception) { /* related content is best-effort: silent on failure */ }
         }
     }
+    private fun localSeriesCandidates(series: Series): List<Series> =
+        library.cachedHome(series.contentType ?: ContentType.SHORT)?.items.orEmpty() +
+            library.history().map { it.series } + library.favorites()
+
     private var relatedJob: java.util.concurrent.Future<*>?=null
     /** Cached related seasons: showDetail() rebuilds the page on synopsis
      *  changes, and the row must survive those rebuilds without a second search. */
@@ -4487,9 +4493,11 @@ class MainActivity: Activity() {
         )
         playerSidebar=next; next.show(initial)
         playerSeriesJob?.cancel(true)
+        val current=data.series.copy(contentType=data.contentType)
+        val local=localSeriesCandidates(current)
         playerSeriesJob=relatedWorker.submit {
             val seasons=try {
-                RelatedWorks.seasons(data.series,repository.related(data.series.id),includeCurrent=true)
+                repository.seriesSeasons(current,local)
             } catch(problem: Exception) {
                 android.util.Log.w("HongguoTV","Player series fetch failed for ${data.series.id}",problem)
                 emptyList()
