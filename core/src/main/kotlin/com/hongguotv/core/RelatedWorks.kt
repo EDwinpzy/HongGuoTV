@@ -18,61 +18,80 @@ data class RelatedWork(val series: Series, val season: String, val upcoming: Boo
  * are actionable; novels/audio are intentionally excluded.
  */
 object RelatedWorks {
-    // Season unit: the catalogue uses 季/部 for most series but some titles use
-    // 期/篇/卷 ("悍妇边关第二期"). Without them the stem keeps the unit and the
-    // sibling seasons no longer share a stem, so the sidebar shows no 选季.
-    private val seasonSuffix = Regex("第?([0-9零〇一二两三四五六七八九十百]+)\\s*[季部期篇卷][\\p{P}\\p{Z}\\s]*$")
-    private val seasonTag = Regex("第\\s*([0-9零〇一二两三四五六七八九十百]+)\\s*季")
+    private const val seasonDigits = "[0-9零〇一二两兩三四五六七八九十百]+"
+    private const val seasonUnits = "[季部期篇卷]"
+    private val seasonTag = Regex("第\\s*($seasonDigits)\\s*$seasonUnits")
     private val displaySuffix = Regex(
-        "(?:第?\\s*([0-9零〇一二两兩三四五六七八九十百]+)\\s*[季部期篇卷]|" +
-            "(?<![A-Za-z])(?:season|s|季)\\s*([0-9]{1,3})|(?<=\\p{IsHan})[\\p{P}\\s]*([0-9]{1,2}))[\\p{P}\\s]*$",
+        "(?:第?\\s*($seasonDigits)\\s*$seasonUnits|" +
+            "(?<![A-Za-z])(?:season|part|s|季)\\s*([0-9]{1,3})|(?<=\\p{IsHan})[\\p{P}\\s]*([0-9]{1,2}))[\\p{P}\\s]*$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val inlineSeason = Regex(
+        "^(.+?\\p{L})[\\p{P}\\s]*(?:第?\\s*($seasonDigits)\\s*$seasonUnits|" +
+            "(?:season|part|s)\\s*([0-9]{1,3})|([1-9][0-9]?))[\\p{P}\\s]*(\\p{IsHan}.{2,})$",
         RegexOption.IGNORE_CASE,
     )
 
+    private fun normalizeTitle(title: String) =
+        java.text.Normalizer.normalize(title.trim(), java.text.Normalizer.Form.NFKC)
+
+    private fun seasonNumber(value: String): Int? =
+        SearchSuggest.parseChineseNumber(value)?.takeIf { it in 1..200 }
+
+    private fun titleBase(value: String) = value.trimEnd { it.isWhitespace() || !it.isLetterOrDigit() }
+
+    private fun inlineDisplaySeason(title: String): Pair<String, Int>? {
+        val match = inlineSeason.matchEntire(normalizeTitle(title)) ?: return null
+        val number = seasonNumber(match.groupValues.subList(2, 5).first { it.isNotEmpty() }) ?: return null
+        return titleBase(match.groupValues[1]) to number
+    }
+
+    private fun RelatedWork.officialSeason(): Int? =
+        seasonFromTag(season) ?: seasonIndex.takeIf { it > 0 }
+
+    private fun RelatedWork.confirmedInlineSeason(): Pair<String, Int>? =
+        inlineDisplaySeason(series.title)?.takeIf { it.second == officialSeason() }
+
     internal fun displaySeason(title: String): Pair<String, Int>? {
-        val normalized = java.text.Normalizer.normalize(title.trim(), java.text.Normalizer.Form.NFKC)
+        val normalized = normalizeTitle(title)
         val match = displaySuffix.find(normalized) ?: return null
-        val number = SearchSuggest.parseChineseNumber(match.groupValues.drop(1).first { it.isNotEmpty() })
-            ?.takeIf { it in 1..200 } ?: return null
-        val base = normalized.substring(0, match.range.first).trimEnd { it.isWhitespace() || !it.isLetterOrDigit() }
+        val number = seasonNumber(match.groupValues.drop(1).first { it.isNotEmpty() }) ?: return null
+        val base = titleBase(normalized.substring(0, match.range.first))
         return (base to number).takeIf { base.isNotBlank() }
     }
 
     internal fun displayStem(title: String): String =
         SearchSuggest.searchText(displaySeason(title)?.first ?: title)
 
-    private fun seasonNumber(value: String): Int? {
-        value.toIntOrNull()?.let { return it.takeIf { n -> n > 0 } }
-        val digits = "零一二三四五六七八九"
-        var total = 0
-        var digit = 0
-        for (c in value) when (c) {
-            '十', '百' -> { total += maxOf(1, digit) * if (c == '十') 10 else 100; digit = 0 }
-            '两' -> digit = 2
-            '〇' -> digit = 0
-            else -> { digit = digits.indexOf(c); if (digit < 0) return null }
+    internal fun currentDisplaySeason(current: Series, rows: List<RelatedWork>): Pair<String, Int>? {
+        displaySeason(current.title)?.let { return it }
+        return inlineDisplaySeason(current.title)?.takeIf { (base, _) ->
+            val key = SearchSuggest.searchText(base)
+            rows.any { row ->
+                val title = row.confirmedInlineSeason() ?: displaySeason(row.series.title)
+                row.series.id != current.id && title != null && row.officialSeason() == title.second &&
+                    SearchSuggest.searchText(title.first) == key
+            }
         }
-        return (total + digit).takeIf { it > 0 }
     }
 
-    private fun stem(title: String) = title.trim().replace(seasonSuffix, "")
-        .replace(Regex("[\\p{P}\\p{Z}\\s]"), "")
+    private fun RelatedWork.displayStem() =
+        confirmedInlineSeason()?.first?.let(SearchSuggest::searchText) ?: displayStem(series.title)
 
-    fun ordered(current: Series, rows: List<RelatedWork>): List<RelatedWork> = rows.sortedWith(
-        compareBy<RelatedWork> { if (stem(it.series.title) == stem(current.title)) 0 else 1 }
-            .thenBy { stem(it.series.title) }
-            .thenBy { it.seasonIndex.takeIf { n -> n > 0 }
-                ?: seasonSuffix.find(it.series.title.trim())?.groupValues?.get(1)?.let(::seasonNumber)
-                ?: 1 }
-    )
+    fun ordered(current: Series, rows: List<RelatedWork>): List<RelatedWork> {
+        val key = SearchSuggest.searchText(currentDisplaySeason(current, rows)?.first ?: current.title)
+        return rows.sortedWith(compareBy<RelatedWork> { it.displayStem() != key }
+            .thenBy { it.displayStem() }
+            .thenBy { it.officialSeason() ?: displaySeason(it.series.title)?.second ?: 1 })
+    }
 
     /**
      * Actual seasons belonging to the current series, one row per season.
      *
      * The related-work cell mixes official seasons with same-IP spin-offs and duplicate
      * uploads. Keep only rows whose title shares the current title's season-stripped stem,
-     * then collapse duplicates by season number. Official `第N季` tags win over a generic
-     * `同IP` label; a playable duplicate wins over an unpublished one.
+     * then collapse duplicates by season number. Playable rows win over unpublished rows.
+     * Within those groups, an explicit season tag wins over a generic `同IP` label.
      *
      * [includeCurrent] adds the current series as its own season so the player sidebar can
      * mark "本剧" and still offer the surrounding seasons. A series with no siblings returns
@@ -83,17 +102,18 @@ object RelatedWorks {
         rows: List<RelatedWork>,
         includeCurrent: Boolean = true,
     ): List<RelatedWork> {
-        val currentStem = displayStem(current.title)
+        val currentLabel = currentDisplaySeason(current, rows)
+        val currentStem = SearchSuggest.searchText(currentLabel?.first ?: current.title)
         if (currentStem.isBlank()) return emptyList()
-        val currentSeason = displaySeason(current.title)?.second ?: 1
+        val currentSeason = currentLabel?.second ?: 1
         val grouped = linkedMapOf<Int, MutableList<Pair<RelatedWork, Boolean>>>()
         if (includeCurrent) {
             val own = RelatedWork(current, "第${currentSeason}季", false, currentSeason)
             grouped.getOrPut(currentSeason) { mutableListOf() } += own to true
         }
         rows.forEach { row ->
-            if (row.series.id == current.id || displayStem(row.series.title) != currentStem) return@forEach
-            val season = seasonFromTag(row.season) ?: row.seasonIndex.takeIf { it > 0 }
+            if (row.series.id == current.id || row.displayStem() != currentStem) return@forEach
+            val season = row.officialSeason()
                 ?: displaySeason(row.series.title)?.second ?: 1
             grouped.getOrPut(season) { mutableListOf() } += row to false
         }
@@ -105,11 +125,11 @@ object RelatedWorks {
                         compareBy<Pair<RelatedWork, Boolean>> { (row, own) ->
                             when {
                                 own -> 0
-                                seasonFromTag(row.season) == season -> 1
-                                else -> 2
+                                row.upcoming -> 2
+                                else -> 1
                             }
                         }
-                            .thenBy { (row, _) -> if (row.upcoming) 1 else 0 }
+                            .thenBy { (row, _) -> if (seasonFromTag(row.season) == season) 0 else 1 }
                             .thenBy { (row, _) -> displaySeason(row.series.title)?.let { 0 } ?: 1 }
                             .thenBy { (row, _) -> row.series.title.length }
                             .thenBy { (row, _) -> row.series.id }
@@ -121,19 +141,18 @@ object RelatedWorks {
 
     /** Conservative: identical title stem, consecutive season, unique playable candidate. */
     fun nextSeason(current: Series, rows: List<RelatedWork>): RelatedWork? {
-        val title = current.title.trim()
-        val suffix = seasonSuffix.find(title)
-        val number = suffix?.groupValues?.get(1)?.let(::seasonNumber) ?: if (suffix == null) 1 else return null
-        val currentStem = stem(title)
+        val currentLabel = currentDisplaySeason(current, rows)
+        val number = currentLabel?.second ?: 1
+        val currentStem = SearchSuggest.searchText(currentLabel?.first ?: current.title)
         if (currentStem.isBlank()) return null
         return rows.filter { row ->
-            val candidateTitle = row.series.title.trim()
-            val candidateSuffix = seasonSuffix.find(candidateTitle)
-            val fromTitle = candidateSuffix?.groupValues?.get(1)?.let(::seasonNumber)
-            val index = row.seasonIndex.takeIf { it > 0 } ?: fromTitle
+            val candidateTitle = row.confirmedInlineSeason() ?: displaySeason(row.series.title)
+            val fromTitle = candidateTitle?.second
+            val index = row.seasonIndex.takeIf { it > 0 } ?: row.officialSeason() ?: fromTitle
             !row.upcoming && row.series.id != current.id && index == number + 1 &&
                 (fromTitle == null || fromTitle == index) &&
-                stem(candidateTitle) == currentStem
+                (row.officialSeason() == null || row.officialSeason() == index) &&
+                row.displayStem() == currentStem
         }.singleOrNull()
     }
 
@@ -182,6 +201,6 @@ object RelatedWorks {
     }
 
     private fun seasonFromTag(value: String): Int? =
-        seasonTag.find(value)?.groupValues?.get(1)?.let(::seasonNumber)
+        seasonTag.find(normalizeTitle(value))?.groupValues?.get(1)?.let(::seasonNumber)
 
 }

@@ -12,6 +12,44 @@ import org.junit.Test
 
 class RelatedWorksTest {
     @Test
+    fun playerIncludesOfficialSeasonsWithSubtitleAfterSeasonNumber() {
+        val current = Series("80", "车粉人狠8")
+        val earlier = (1..7).map { number ->
+            RelatedWork(Series("${number}0", "车粉人狠${number}公路求生榜一说她要走到公路尽头"), "第${number}季", false, number)
+        }
+        val future = RelatedWork(Series("90", "车粉人狠9"), "第9季", true, 9)
+        val sameIp = RelatedWork(Series("91", "去公路尽头第二季"), "同IP", false)
+        val inconsistent = RelatedWork(Series("92", "车粉人狠5其他作品"), "第10季", false, 10)
+        val seasonList = RelatedWorks.seasons(current, earlier + listOf(future, sameIp, inconsistent))
+        assertEquals((1..9).toList(), seasonList.map { it.seasonIndex })
+        assertEquals(8, seasonList.count { !it.upcoming })
+        assertEquals("90", seasonList.single { it.upcoming }.series.id)
+        val third = earlier[2].series
+        val fromThird = RelatedWorks.seasons(third, earlier + future + RelatedWork(current, "第8季", false, 8))
+        assertEquals(seasonList.map { it.series.id }, fromThird.map { it.series.id })
+        assertEquals(listOf(current.id), RelatedWorks.seasons(current, listOf(inconsistent)).map { it.series.id })
+        assertEquals(earlier[3], RelatedWorks.nextSeason(third, earlier + future))
+        assertNull(RelatedWorks.nextSeason(current, earlier + future))
+        assertNull(RelatedWorks.nextSeason(third, earlier.filterNot { it.seasonIndex == 4 }))
+    }
+
+    @Test fun seasonFormatsAndOfficialMetadataPreserveBoundaries() {
+        for (title in listOf("归途（第２季）", "归途第二部", "归途二期", "归途2篇", "归途第兩卷",
+            "归途 S02", "归途 season 2", "归途 Part 2", "归途 季 2", "归途·２")) {
+            assertEquals(title, "归途" to 2, RelatedWorks.displaySeason(title))
+        }
+        for (title in listOf("归途2024", "归途2D版", "归途第二集", "News8")) {
+            assertNull(title, RelatedWorks.displaySeason(title))
+        }
+        val current = Series("2", "归途第二部：再启程")
+        val first = RelatedWork(Series("1", "归途第一部：初见时"), "第１部", false, 1)
+        val third = RelatedWork(Series("3", "归途 S03：新旅程"), "第3季", false, 3)
+        val spinoff = RelatedWork(Series("4", "归途外传第三季"), "同IP", false)
+        assertEquals(listOf("1", "2", "3"), RelatedWorks.seasons(current, listOf(first, third, spinoff)).map { it.series.id })
+        assertEquals(third, RelatedWorks.nextSeason(current, listOf(first, third, spinoff)))
+    }
+
+    @Test
     fun playerGroupsMixedSeasonNamesAndKeepsYearsAndSpinOffsSeparate() {
         val current = Series("80", "车粉人狠８")
         val rows = listOf(
@@ -130,10 +168,10 @@ class RelatedWorksTest {
             RelatedWork(Series("9", "持械入宋：第五季"), "第5季", false, 5),
         )
         val seasons = RelatedWorks.seasons(current, rows)
-        assertEquals(listOf("1", "10", "3", "5", "9"), seasons.map { it.series.id })
+        assertEquals(listOf("1", "10", "3", "4", "9"), seasons.map { it.series.id })
         assertEquals((1..5).map { "第${it}季" }, seasons.map { it.season })
         assertEquals("持械入宋：第二季", seasons[1].series.title)
-        assertTrue(seasons[3].upcoming)
+        assertFalse(seasons[3].upcoming)
     }
 
     @Test

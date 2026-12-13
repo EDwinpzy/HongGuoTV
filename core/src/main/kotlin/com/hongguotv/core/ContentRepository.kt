@@ -629,7 +629,11 @@ class ContentRepository(
      */
     fun relatedSeries(id: String, title: String): List<Series> {
         val base = RelatedWorks.displaySeason(title)?.first ?: title.trim()
-        val baseKey = RelatedWorks.displayStem(title)
+        return searchSeasonSiblings(id, base)
+    }
+
+    private fun searchSeasonSiblings(id: String, base: String): List<Series> {
+        val baseKey = SearchSuggest.searchText(base)
         if (baseKey.isBlank()) return emptyList()
         val pageResult = runCatching { search(base, 1) }.getOrDefault(CatalogPage(emptyList(), false))
         val names = runCatching { nameSearch(base) }.getOrDefault(emptyList())
@@ -647,12 +651,24 @@ class ContentRepository(
             if (Thread.currentThread().isInterrupted || problem.message == "请求已取消") throw problem
             emptyList()
         }
-        val seasons = RelatedWorks.seasons(current, official)
-        if (seasons.size > 1) return seasons
-        val candidates = (relatedSeries(current.id, current.title) + local)
-            .distinctBy { it.id }
+        val knownIds = official.mapTo(hashSetOf()) { it.series.id }
+        val localRows = local.distinctBy { it.id }.filter { it.id !in knownIds }
             .map { RelatedWork(it, "", false) }
-        return RelatedWorks.seasons(current, official + candidates)
+        val available = RelatedWorks.seasons(current, official + localRows)
+        val lastSeason = available.lastOrNull()?.seasonIndex ?: 0
+        val resolved = if (available.size > 1 && available.size == lastSeason) {
+            available
+        } else {
+            val base = RelatedWorks.currentDisplaySeason(current, official)?.first ?: current.title.trim()
+            val visited = knownIds + localRows.map { it.series.id }
+            val searchRows = searchSeasonSiblings(current.id, base).filter { it.id !in visited }
+                .map { RelatedWork(it, "", false) }
+            RelatedWorks.seasons(current, official + localRows + searchRows)
+        }
+        return resolved.map { row ->
+            if (row.series.contentType != null || current.contentType == null) row
+            else row.copy(series = row.series.copy(contentType = current.contentType))
+        }
     }
 
     // ---------- detail (website page) ----------
