@@ -28,6 +28,19 @@ object RelatedWorks {
             "(?<![A-Za-z])(?:season|s|季)\\s*([0-9]{1,3})|(?<=\\p{IsHan})[\\p{P}\\s]*([0-9]{1,2}))[\\p{P}\\s]*$",
         RegexOption.IGNORE_CASE,
     )
+    private val inlineSeason = Regex("^(.+?\\p{IsHan})[\\p{P}\\s]*([1-9][0-9]?)[\\p{P}\\s]*(\\p{IsHan}.{3,})$")
+
+    private fun inlineDisplaySeason(title: String): Pair<String, Int>? {
+        val normalized = java.text.Normalizer.normalize(title.trim(), java.text.Normalizer.Form.NFKC)
+        val match = inlineSeason.matchEntire(normalized) ?: return null
+        return SearchSuggest.searchText(match.groupValues[1]) to match.groupValues[2].toInt()
+    }
+
+    private fun RelatedWork.officialSeason(): Int? =
+        seasonFromTag(season) ?: seasonIndex.takeIf { it > 0 }
+
+    private fun RelatedWork.confirmedInlineSeason(): Pair<String, Int>? =
+        inlineDisplaySeason(series.title)?.takeIf { it.second == officialSeason() }
 
     internal fun displaySeason(title: String): Pair<String, Int>? {
         val normalized = java.text.Normalizer.normalize(title.trim(), java.text.Normalizer.Form.NFKC)
@@ -83,17 +96,24 @@ object RelatedWorks {
         rows: List<RelatedWork>,
         includeCurrent: Boolean = true,
     ): List<RelatedWork> {
-        val currentStem = displayStem(current.title)
+        val currentInline = inlineDisplaySeason(current.title)?.takeIf { (base, _) ->
+            rows.any { row ->
+                row.series.id != current.id && row.officialSeason() != null &&
+                    (row.confirmedInlineSeason()?.first == base || displayStem(row.series.title) == base)
+            }
+        }
+        val currentStem = currentInline?.first ?: displayStem(current.title)
         if (currentStem.isBlank()) return emptyList()
-        val currentSeason = displaySeason(current.title)?.second ?: 1
+        val currentSeason = currentInline?.second ?: displaySeason(current.title)?.second ?: 1
         val grouped = linkedMapOf<Int, MutableList<Pair<RelatedWork, Boolean>>>()
         if (includeCurrent) {
             val own = RelatedWork(current, "第${currentSeason}季", false, currentSeason)
             grouped.getOrPut(currentSeason) { mutableListOf() } += own to true
         }
         rows.forEach { row ->
-            if (row.series.id == current.id || displayStem(row.series.title) != currentStem) return@forEach
-            val season = seasonFromTag(row.season) ?: row.seasonIndex.takeIf { it > 0 }
+            val rowStem = row.confirmedInlineSeason()?.first ?: displayStem(row.series.title)
+            if (row.series.id == current.id || rowStem != currentStem) return@forEach
+            val season = row.officialSeason()
                 ?: displaySeason(row.series.title)?.second ?: 1
             grouped.getOrPut(season) { mutableListOf() } += row to false
         }

@@ -425,8 +425,11 @@ class PlayerSidebar(
             setPadding(dp(2), 0, 0, dp(7))
         }
         heading.addView(label("系列剧", 12f, accentSoft))
+        val released = seasons.count { !it.upcoming }
+        val upcoming = seasons.size - released
+        val summary = if (upcoming > 0) "已上线 $released 季 · $upcoming 季待上线" else "共 $released 季"
         heading.addView(
-            label("共 ${seasons.size} 季 · 左右切换", 10.5f, muted).apply {
+            label("$summary · 左右切换", 10.5f, muted).apply {
                 setPadding(dp(8), 0, 0, 0)
             },
         )

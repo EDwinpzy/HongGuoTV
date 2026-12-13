@@ -12,6 +12,25 @@ import org.junit.Test
 
 class RelatedWorksTest {
     @Test
+    fun playerIncludesOfficialSeasonsWithSubtitleAfterSeasonNumber() {
+        val current = Series("80", "车粉人狠8")
+        val earlier = (1..7).map { number ->
+            RelatedWork(Series("${number}0", "车粉人狠${number}公路求生榜一说她要走到公路尽头"), "第${number}季", false, number)
+        }
+        val future = RelatedWork(Series("90", "车粉人狠9"), "第9季", true, 9)
+        val sameIp = RelatedWork(Series("91", "去公路尽头第二季"), "同IP", false)
+        val inconsistent = RelatedWork(Series("92", "车粉人狠5其他作品"), "第10季", false, 10)
+        val seasonList = RelatedWorks.seasons(current, earlier + listOf(future, sameIp, inconsistent))
+        assertEquals((1..9).toList(), seasonList.map { it.seasonIndex })
+        assertEquals(8, seasonList.count { !it.upcoming })
+        assertEquals("90", seasonList.single { it.upcoming }.series.id)
+        val third = earlier[2].series
+        val fromThird = RelatedWorks.seasons(third, earlier + future + RelatedWork(current, "第8季", false, 8))
+        assertEquals(seasonList.map { it.series.id }, fromThird.map { it.series.id })
+        assertEquals(listOf(current.id), RelatedWorks.seasons(current, listOf(inconsistent)).map { it.series.id })
+    }
+
+    @Test
     fun playerGroupsMixedSeasonNamesAndKeepsYearsAndSpinOffsSeparate() {
         val current = Series("80", "车粉人狠８")
         val rows = listOf(
