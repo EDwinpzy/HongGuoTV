@@ -1592,3 +1592,144 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 - 真实遥控器操作仍未验证（沿用历史结论）；本轮设备输入均为 ADB 注入。弱网/断网下两处链路的长期表现未验证。
 
 产物 SHA-256：`app-release.apk` `DED9D5F072F0D831FC656535A19CB910F3989F0B74E3AF7913AC73AA5E2E9E6E`；`app-release.aab` `86B1D20F3E3683CFC18FFB9466B031665CD4319964323C18BF38EE8012D7AF24`。APK 已确认 `versionName=1.1.43`、`versionCode=10143`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。S621 覆盖安装返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留。
+
+## 2026-12-16 右键长按 2× 跨集保持并自动连播
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.50（versionCode 10150），Debug 包 |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `sendevent /dev/input/event9 1 106 1/0`（JMGO Controller Keyboard，KEY_RIGHT）；不是物理遥控器 |
+
+用户反馈：长按右键快进时，本集播完换到下一集也必须自动切过去；只要按键没松，下一集继续 2× 快进。
+
+### 根因
+
+1. `playEpisode()` 第一行调用 `endRightHold()`，任何切集都会取消长按并把倍速恢复成默认倍速。
+2. 播放结束时自动连播只看 `library.autoNext` 设置，长按快进到片尾不会触发切集。
+3. `rightHoldConsumed` / `rightHoldSpeed` 两个布尔在 `playEpisode` → `releasePlayer` → `onOpened` 的异步链路里会被清掉或重置，长按状态无法跨集。
+
+### 修复内容
+
+- `RightHold`（新增，纯 Kotlin 状态机）：`pressed` / `consumed` / `fastForwarding`，统一表达“按下 / 计时器已触发 / 正在 2×”。轻点仍结算 +10 秒，长按 500ms 进入 2×，松开才恢复。
+- `MainActivity.playEpisode()`：不再取消长按，改为保留手势；新一集开流时 `setPlaybackSpeed(rightHold.speed(library.playbackSpeed))`，按键没松就继续 2×。
+- `autoNextEnabled()`：自动连播/下一季的判定改为“设置已开 或 长按 2× 生效中”，长按快进到片尾自动进下一集；轻点不改变设置语义。
+- 释放与收敛：`ACTION_UP` 在 `dispatchKeyEvent` 顶部统一结算（含播放失败/预览流期间按下的情况），避免 2× 卡住；离开播放器、播放失败、打开面板/侧栏、退到后台、转屏仍然取消长按。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 | PASS | `:app:testDebugUnitTest` BUILD SUCCESSFUL，新增 `RightHoldTest` 12 项覆盖轻点结算、长按 2×、计时器过期、按键重复、切集保持、长按自动连播、取消手势 |
+| Debug 构建 | PASS | `:app:assembleDebug` BUILD SUCCESSFUL |
+| S621 覆盖安装 | PASS | `install -r` 返回 Success |
+| S621 长按跨集 | PASS | 按住 KEY_RIGHT 约 75 秒不松：第 5 集播完自动进入第 6 集（`Right hold carried over episode switch: 2.0x` → `Right hold active on episode 6: playback speed 2.0` → `Playback ready episode=6 preloaded=true`），继续自动进入第 7 集，全程 2× |
+| S621 松开恢复 | PASS | 松开后 `Right long-press released: playback speed 1.0` |
+
+### 未验证
+
+- 物理遥控器长按未验证；本轮为 ADB 注入持续按键。
+- 长按跨季（本季末集 → 下一季第 1 集）未在实机触发；代码路径已覆盖（`startNextSeason` / 下一季重试守卫改用 `autoNextEnabled()`），但没有实机日志证据。
+- 长按期间发生播放失败/切清晰度时的收敛只由单测与代码路径保证，未实机触发。
+
+## 2026-12-16 快进悬浮提示改为半透明胶囊
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.50（versionCode 10150），Debug 包 |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `sendevent /dev/input/event6 1 106 1/0`（MTK Smart TV IR Receiver，KEY_RIGHT）；不是物理遥控器 |
+
+用户反馈：快进下方的悬浮提示样式要美化，背景增加透明度。原实现是系统 `Toast`，底板不透明且样式不可控。
+
+### 修复内容
+
+- 播放页内新增半透明胶囊 `speedHint`（背景 `argb(128,12,12,14)` 约 50% 透明、白色细描边、22dp 圆角、白色加粗 15sp 文字），替换快进/恢复两条系统 `Toast`。
+- 位置：水平居中，顶部距屏幕 68% 高度，落在字幕带上方，不遮挡字幕；长按期间常驻（含切集），松开后显示“已恢复 N× 倍速”并在 1.4 秒后淡出。
+- 离开播放器、播放失败时立即隐藏，不残留。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 / 构建 | PASS | `:app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL |
+| S621 长按提示 | PASS | 按住 KEY_RIGHT 期间截图：底部居中显示“2× 倍速快进 · 松开右键恢复”，背景半透明、画面内容可见，位于字幕上方不遮挡 |
+| S621 松开提示 | PASS | 松开后截图显示“已恢复 1× 倍速”，同样为半透明胶囊 |
+| 长按跨集期间提示 | PASS | 按住约 25 秒跨到下一集，日志 `Right hold carried over episode switch: 2.0x` → `Right hold active on episode 70: playback speed 2.0`，提示保持显示 |
+
+### 未验证
+
+- 物理遥控器长按未验证；本轮为 ADB 注入持续按键。
+- 提示淡出的动画过程未逐帧截图，仅确认了显示与隐藏两个状态。
+
+## 2026-12-16 收藏页取消收藏后留在本页
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.50（versionCode 10150），Debug 包 |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `input keyevent` 方向键 / OK / MENU；不是物理遥控器 |
+
+用户反馈：收藏界面点"取消收藏"后会跳回主界面，应当留在收藏界面。
+
+### 根因
+
+取消收藏走 `quickActions` → `refreshLibraryCards(removed=true)`，它直接 `body.removeAllViews()` 重建网格。被移除的正是持有焦点的卡片，Android 于是把焦点交给第一个可聚焦的视图——顶部导航的"首页"按钮；而导航按钮的 `setOnFocusChangeListener` 是"聚焦即切换标签页"，于是页面被切到首页。
+
+实机日志（临时插桩，验证后移除）：
+
+```
+DBG rebuild start tab=6 focus=7663425362340105241#345
+DBG switchTab 6 -> 0 focus=nav:0
+DBG rebuild removed tab=0 focus=nav:0#366
+```
+
+### 修复内容
+
+- 新增 `rebuildCatalogGridInPlace()`：重建前先把焦点暂存到当前标签自己的导航按钮（同索引，不会触发切换），重建期间用 `rebuildingGrid` 屏蔽导航的聚焦切换，重建后把焦点交还给相邻卡片。
+- `refreshLibraryCards` 的两处原地重建（移除卡片 / 云同步落地）都改用该方法。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 / 构建 | PASS | `:app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL |
+| 修复前复现 | PASS | 收藏页对第一张卡片按 MENU → 取消收藏：界面跳回首页（导航"首页"高亮） |
+| 修复后 | PASS | 同一操作后仍停在收藏页，被取消的卡片已移除，焦点落在相邻卡片上；连续两次操作结果一致 |
+
+### 未验证
+
+- 物理遥控器操作未验证；本轮为 ADB 注入按键。
+- 取消收藏后列表为空（收藏夹清空）时的焦点落点未验证：此时没有卡片可聚焦，焦点会留在当前标签的导航按钮上。
+- "删除观看记录""移出稍后看"等同样会移除卡片的路径共用该重建方法，逻辑上一并修复，但未逐项实机验证。
+
+## 2026-12-16 发布 v1.1.51
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.51（versionCode 10151） |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `input keyevent` 方向键 / OK / MENU、`sendevent /dev/input/event6`（KEY_RIGHT）；不是物理遥控器 |
+
+本次发布包含三项：右键长按 2× 跨集保持并自动连播、快进提示改为半透明胶囊、收藏页取消收藏后留在本页。
+
+### 发布门禁
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | 1 项环境失败 | 340 项中仅既有联网探针 `Ep46DiagTest` 失败：`IOException: 内容请求失败（HTTP 444）`；`core/` 自 v1.1.50 起无改动，v1.1.50 发布记录中同一项失败 |
+| app 单测 | PASS | `:app:testDebugUnitTest` BUILD SUCCESSFUL（`RightHoldTest` 12 项） |
+| 静态检查 | PASS | `:app:lintVitalRelease` BUILD SUCCESSFUL |
+| Release 构建 | PASS | `:app:assembleRelease`、`:app:bundleRelease` BUILD SUCCESSFUL |
+| 版本与签名 | PASS | `aapt2` 读取 `versionName=1.1.51`、`versionCode=10151`；`apksigner` 证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与 v1.1.50 一致 |
+| S621 覆盖安装 | PASS | `install -r` 返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留 |
+| S621 正式包启动 / 播放 | PASS | 强停重启后 `Home displayed cached=true elapsedMs=608`，第 76 集 `Playback first frame ... elapsedMs=3585`，无崩溃 |
+| S621 长按跨集 | PASS | 按住 KEY_RIGHT 约 23 秒：第 77 集播完自动进入第 78 集（`Right hold carried over episode switch: 2.0x` → `Right hold active on episode 78: playback speed 2.0`），松开后 `Right long-press released: playback speed 1.0` |
+| S621 快进提示 | PASS | 按住期间截图：底部居中半透明胶囊「2× 倍速快进 · 松开右键恢复」，位于字幕上方 |
+| S621 取消收藏留在本页 | PASS | 收藏页 MENU → 取消收藏后仍停在收藏页，焦点落在相邻卡片 |
+
+### 未验证
+
+- 物理遥控器操作未验证；本轮设备输入均为 ADB 注入。
+- 长按跨季（本季末集 → 下一季第 1 集）未在实机触发。
+- 收藏夹清空时的焦点落点未验证。

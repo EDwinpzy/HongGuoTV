@@ -44,6 +44,7 @@ class MainActivity: Activity() {
         const val PREFETCH_RECOMMEND_BUFFER_MS=4_000L
         const val PREFETCH_BUFFER_PAUSE_MS=15_000L
         const val PLAYER_CONTROLS_AUTO_HIDE_MS=4_000L
+        const val SPEED_HINT_RESTORE_MS=1_400L
         const val DANMAKU_EMPTY_PAGE_RETRIES=3
         const val SILENT_RECOVERY_COOLDOWN_MS=15_000L
     }
@@ -458,8 +459,11 @@ class MainActivity: Activity() {
     private var sleepButton: TextView?=null
     private var speedDialog: android.app.Dialog?=null
     private var rightHoldRunnable: Runnable?=null
-    private var rightHoldSpeed=false
-    private var rightHoldConsumed=false
+    /** RIGHT hold: tap seeks +10s, hold plays 2x until release; survives episode switches. */
+    private val rightHold=RightHold()
+    /** Translucent floating pill for the fast-forward hint; replaces the opaque system Toast. */
+    private var speedHint: TextView?=null
+    private val hideSpeedHint=Runnable { fadeOutSpeedHint() }
     private var pendingSeek: Long?=null
     private var playError=false
     private var lastSaved=0L
@@ -2115,7 +2119,7 @@ class MainActivity: Activity() {
             catalogFocus=remaining.getOrNull(index.coerceAtMost((remaining.size-1).coerceAtLeast(0)))?.id.orEmpty()
             val y=catalogScroll?.scrollY ?: 0; scrollPositions[catalogPageKey]=y
             artwork.cancelPage(); favoriteBadges.clear()
-            catalogBody?.let { body -> body.removeAllViews(); catalogGrid(body,false) }
+            rebuildCatalogGridInPlace()
         } else if(changedId.isBlank() && localCatalog()) {
             // Cloud sync landed (onHistoryChanged with no specific card): history merge
             // or favorite sync changed the local shelf — rebuild the visible local grid
@@ -2128,13 +2132,37 @@ class MainActivity: Activity() {
             catalogFocus=remaining.firstOrNull { it.id==focusedId }?.id ?: remaining.firstOrNull()?.id.orEmpty().ifBlank { catalogFocus }
             val y=catalogScroll?.scrollY ?: 0; scrollPositions[catalogPageKey]=y
             artwork.cancelPage(); favoriteBadges.clear()
-            catalogBody?.let { body -> body.removeAllViews(); catalogGrid(body,false) }
+            rebuildCatalogGridInPlace()
         } else {
             // Only re-show the title row while its card actually holds focus; otherwise
             // the collapsed bar would re-expand behind a dialog/nav-bar focus.
             catalog.firstOrNull { it.id==changedId }?.takeIf { catalogCards[it.id]?.hasFocus()==true }?.let { selectionPreview?.show(it,selectionStatus(it)) }
             favoriteBadges[changedId]?.text=library.favoriteLabel(changedId)
         }
+    }
+    /**
+     * Rebuild the visible grid in place after a card was removed or synced.
+     *
+     * Removing the focused card lets Android hand focus to the first focusable view,
+     * which is the nav bar's 首页 button — and the nav switches tabs on focus, so the
+     * user would be thrown back to the home tab. Focus is therefore parked on the
+     * current tab's own nav button (same index, so nothing switches) while the grid
+     * is rebuilt with the nav's focus-to-switch listener suppressed, and handed back
+     * to the neighbouring card afterwards.
+     */
+    private fun rebuildCatalogGridInPlace() {
+        val body=catalogBody ?: return
+        rebuildingGrid=true
+        try {
+            // Park focus on the current tab's own nav button first: removing the focused
+            // card would otherwise let Android hand focus to the first focusable view —
+            // the nav's 首页 button — whose focus listener switches tabs.
+            nav.firstOrNull { it.tag?.toString()=="nav:$tab" }?.requestFocus()
+            body.removeAllViews()
+            catalogGrid(body,false)
+        } finally { rebuildingGrid=false }
+        // The nav button was only a parking spot: hand focus back to the neighbouring card.
+        catalogCards[catalogFocus]?.takeIf { it.isAttachedToWindow }?.requestFocus()
     }
     private fun quickActions(series: Series,anchor: View) {
         val labels=mutableListOf(if(library.progress(series.id)!=null) "继续观看" else "直接播放",
@@ -2916,7 +2944,9 @@ class MainActivity: Activity() {
         }
     }
     private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,autoDowngrade: Boolean=false,saveCurrent: Boolean=true,qualityOverride: Int?=null) {
-        endRightHold()
+        // A RIGHT hold outlives the switch: the next episode keeps fast-forwarding
+        // until the key is released.
+        suspendRightHold()
         updater.interrupt()
         cancelCatalogPrefetch()
         val forceBest=forceBestOnNextPlay
@@ -2955,7 +2985,7 @@ class MainActivity: Activity() {
             playerListener?.let { player?.removeListener(it) }; playerListener=null
             player?.pause()
             main.removeCallbacks(seekRunnable); pendingSeek=null
-        } else releasePlayer()
+        } else releasePlayer(keepRightHold=true)
         val previousVideo=video
         val previousHttp=playbackHttp
         artwork.cancelPage(clearMemory=true)
@@ -3031,6 +3061,20 @@ class MainActivity: Activity() {
             }
             root.addView(playerChannelNav,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
                 setMargins(dp(24),dp(16),dp(24),0)
+            })
+            // Added last so the fast-forward hint floats above video, danmaku and HUD.
+            speedHint=text("",15f,Color.WHITE).apply {
+                gravity=Gravity.CENTER
+                typeface=TvStyle.typeface(true); letterSpacing=.02f
+                setPadding(dp(20),dp(10),dp(20),dp(10))
+                background=TvStyle.shape(this@MainActivity,Color.argb(128,12,12,14),Color.argb(56,255,255,255),22)
+                visibility=View.GONE
+                isFocusable=false; isClickable=false
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            // Sits in the lower third above the subtitle band so it never covers captions.
+            root.addView(speedHint,FrameLayout.LayoutParams(-2,dp(40),Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin=(resources.displayMetrics.heightPixels*.68f).toInt()
             })
         }
         playbackTitle.text=data.series.title
@@ -3117,7 +3161,17 @@ class MainActivity: Activity() {
                     it.setHandleAudioBecomingNoisy(true)
                 }
             }
-            p.setPlaybackSpeed(library.playbackSpeed)
+            // A RIGHT hold that is still down keeps fast-forwarding in the new episode.
+            val appliedSpeed=rightHold.speed(library.playbackSpeed)
+            p.setPlaybackSpeed(appliedSpeed)
+            if(rightHold.fastForwarding) {
+                android.util.Log.i(
+                    "HongguoTV",
+                    "Right hold active on episode ${episodeIndex+1}: playback speed $appliedSpeed",
+                )
+                // A rebuilt player view starts with the hint hidden; keep it up for the hold.
+                showSpeedHint(rightHoldLabel())
+            }
             if(analyticsListener==null) {
                 val analytics=object: AnalyticsListener {
                     override fun onVideoInputFormatChanged(
@@ -3248,8 +3302,8 @@ class MainActivity: Activity() {
                                 else Toast.makeText(this@MainActivity,"推荐视频已播放完",Toast.LENGTH_SHORT).show()
                             }
                         }
-                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
-                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext) continueNextSeason(p)
+                        else if(foreground && requestedAutoplay && !pausedForLifecycle && autoNextEnabled() && episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
+                        else if(foreground && requestedAutoplay && !pausedForLifecycle && autoNextEnabled()) continueNextSeason(p)
                         else {
                             requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"
                             if(hud.visibility==View.VISIBLE) updatePlaybackText()
@@ -3574,6 +3628,8 @@ class MainActivity: Activity() {
         retryPending=true; main.postDelayed(retryRunnable,delay)
     }
     private fun playerFailure(problem: Throwable) {
+        // Nothing left to fast-forward: drop the hold so 2x cannot survive a failure.
+        endRightHold()
         firstFrameWatchdog?.let { main.removeCallbacks(it) }
         firstFrameWatchdog=null
         recoveryStableSince=0L
@@ -3855,9 +3911,9 @@ class MainActivity: Activity() {
         saveProgress(true)
         if(sleepTimer.episodeEnded()) { stopForSleep(); return }
         val data=detail ?: return
-        if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) {
+        if(foreground && requestedAutoplay && !pausedForLifecycle && autoNextEnabled() && episodeIndex<data.episodes.lastIndex) {
             playEpisode(episodeIndex+1)
-        } else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex==data.episodes.lastIndex) {
+        } else if(foreground && requestedAutoplay && !pausedForLifecycle && autoNextEnabled() && episodeIndex==data.episodes.lastIndex) {
             continueNextSeason(p)
         } else {
             requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"
@@ -3866,6 +3922,12 @@ class MainActivity: Activity() {
         }
     }
 
+    /**
+     * Auto-advance is on when the setting is on, or while a RIGHT hold is
+     * fast-forwarding: holding the key through the end of an episode must move on
+     * to the next one without releasing it.
+     */
+    private fun autoNextEnabled()=rightHold.autoAdvances(library.autoNext)
     /** Last episode ended: only a unique official next season is auto-started. */
     private fun continueNextSeason(p: Player) {
         if(nextSeasonStarting) return
@@ -3940,7 +4002,7 @@ class MainActivity: Activity() {
                     )
                     val retry=Runnable {
                         nextSeasonRetryRunnable=null
-                        if(isDestroyed || screen!="player" || detail?.series?.id!=seriesId || !library.autoNext || !foreground) {
+                        if(isDestroyed || screen!="player" || detail?.series?.id!=seriesId || !autoNextEnabled() || !foreground) {
                             // Nothing to resume into (left the player, backgrounded, or
                             // auto-next switched off): release the "looking for next
                             // season" latch so the next playback starts a fresh lookup
@@ -3974,7 +4036,7 @@ class MainActivity: Activity() {
     }
     /** Resolve the next season while the final episode is still playing. */
     private fun prefetchNextSeason(data: Detail) {
-        if(!library.autoNext || nextSeasonStarting || nextSeasonAwaitingStart) return
+        if(!autoNextEnabled() || nextSeasonStarting || nextSeasonAwaitingStart) return
         if(nextSeasonPreparedFor==data.series.id && nextSeasonPrepared!=null) return
         if(nextSeasonProbedFor==data.series.id) return
         if(nextSeasonRetryRunnable!=null) return
@@ -3992,7 +4054,7 @@ class MainActivity: Activity() {
             if(hud.visibility==View.VISIBLE) updatePlaybackText()
             return
         }
-        if(!foreground || !requestedAutoplay || pausedForLifecycle || !library.autoNext) {
+        if(!foreground || !requestedAutoplay || pausedForLifecycle || !autoNextEnabled()) {
             nextSeasonStarting=false
             playbackText.text="本季已结束"
             if(hud.visibility==View.VISIBLE) updatePlaybackText()
@@ -4074,34 +4136,95 @@ class MainActivity: Activity() {
         main.removeCallbacks(seekRunnable); main.postDelayed(seekRunnable,250); updatePlaybackText()
     }
     private fun startRightHold() {
-        cancelRightHold()
+        cancelRightHoldTimer()
+        rightHold.press()
         val runnable=Runnable {
             rightHoldRunnable=null
-            if(screen!="player" || playError || recommendationFeedMode || !playbackReady) return@Runnable
-            rightHoldConsumed=true
-            rightHoldSpeed=true
+            if(!rightHold.fire()) return@Runnable
+            if(screen!="player" || playError || recommendationFeedMode) {
+                // Nothing to speed up (left the player / failed / preview feed):
+                // drop the gesture so a later ACTION_UP settles as a plain tap.
+                rightHold.cancel()
+                return@Runnable
+            }
+            // Mid-switch (no player yet): keep the hold, the new episode picks up
+            // 2x when its source opens.
+            val p=player ?: return@Runnable
             if(panel) hidePlaybackOverlay()
-            player?.setPlaybackSpeed(2f)
-            Toast.makeText(this,"2× 倍速播放中，松开右键恢复",Toast.LENGTH_SHORT).show()
+            p.setPlaybackSpeed(RightHold.SPEED)
+            showSpeedHint(rightHoldLabel())
             android.util.Log.i("HongguoTV","Right long-press: playback speed 2x")
         }
         rightHoldRunnable=runnable
-        main.postDelayed(runnable,500)
+        main.postDelayed(runnable,RightHold.DELAY_MS)
     }
-    private fun cancelRightHold() {
+    private fun cancelRightHoldTimer() {
         rightHoldRunnable?.let { main.removeCallbacks(it) }
         rightHoldRunnable=null
     }
-    private fun endRightHold() {
-        cancelRightHold()
-        rightHoldConsumed=false
-        if(!rightHoldSpeed) return
-        rightHoldSpeed=false
-        // Do not resurrect a player that is being torn down (episode switch / exit).
+    private fun rightHoldLabel()="${PlaybackSpeed.label(RightHold.SPEED)} 倍速快进 · 松开右键恢复"
+    /**
+     * Translucent pill floating over the video while fast-forwarding. It stays for
+     * the whole hold (including episode switches) and fades out on release.
+     */
+    private fun showSpeedHint(label: String) {
+        val hint=speedHint ?: return
+        hint.text=label
+        hint.animate().cancel()
+        hint.alpha=1f
+        hint.visibility=View.VISIBLE
+        main.removeCallbacks(hideSpeedHint)
+    }
+    private fun fadeOutSpeedHint() {
+        val hint=speedHint ?: return
+        if(hint.visibility!=View.VISIBLE) return
+        hint.animate().alpha(0f).setDuration(220).withEndAction {
+            if(hint.alpha==0f) hint.visibility=View.GONE
+        }.start()
+    }
+    private fun clearSpeedHint() {
+        main.removeCallbacks(hideSpeedHint)
+        speedHint?.animate()?.cancel()
+        speedHint?.visibility=View.GONE
+    }
+    /**
+     * Abandon the gesture without restoring speed: the player is going away or is
+     * not usable, so there is nothing left to restore.
+     */
+    private fun cancelRightHold() {
+        cancelRightHoldTimer()
+        rightHold.cancel()
+        clearSpeedHint()
+    }
+    /**
+     * Episode/season switch: the gesture (pending timer or active 2x) stays alive
+     * while RIGHT is still down, so the next episode starts at 2x and keeps
+     * fast-forwarding until release.
+     */
+    private fun suspendRightHold() {
+        if(rightHold.fastForwarding) android.util.Log.i("HongguoTV","Right hold carried over episode switch: ${RightHold.SPEED}x")
+    }
+    private fun restoreRightHoldSpeed() {
         val p=player ?: return
         p.setPlaybackSpeed(library.playbackSpeed)
-        Toast.makeText(this,"已恢复 ${PlaybackSpeed.label(library.playbackSpeed)} 倍速",Toast.LENGTH_SHORT).show()
+        showSpeedHint("已恢复 ${PlaybackSpeed.label(library.playbackSpeed)} 倍速")
+        main.removeCallbacks(hideSpeedHint)
+        main.postDelayed(hideSpeedHint,SPEED_HINT_RESTORE_MS)
         android.util.Log.i("HongguoTV","Right long-press released: playback speed ${library.playbackSpeed}")
+    }
+    private fun endRightHold() {
+        cancelRightHoldTimer()
+        val wasFastForwarding=rightHold.fastForwarding
+        rightHold.cancel()
+        if(wasFastForwarding) restoreRightHoldSpeed()
+    }
+    /** ACTION_UP: true when the press must settle as a +10s tap. */
+    private fun releaseRightHold(): Boolean {
+        cancelRightHoldTimer()
+        val wasFastForwarding=rightHold.fastForwarding
+        val tap=rightHold.release()
+        if(wasFastForwarding) restoreRightHoldSpeed()
+        return tap
     }
     private fun showPanel() {
         if(playError) return
@@ -4508,7 +4631,13 @@ class MainActivity: Activity() {
             completed || !p.isPlaying || !foreground,
         )
     }
-    private fun releasePlayer() {
+    /**
+     * @param keepRightHold true only for an episode switch that rebuilds the player:
+     * a RIGHT hold that is still down must survive it.
+     */
+    private fun releasePlayer(keepRightHold: Boolean=false) {
+        if(!keepRightHold) cancelRightHold()
+        else clearSpeedHint()
         cancelRecovery(); cancelPrefetch(); cancelPlaybackControlsAutoHide(); mediaSession.deactivate(); tvTools.close()
         firstFrameWatchdog?.let { main.removeCallbacks(it) }
         firstFrameWatchdog=null
@@ -4654,6 +4783,16 @@ class MainActivity: Activity() {
         if(screen=="player") {
             val key=event.keyCode
             if(key==KeyEvent.KEYCODE_BACK) { if(event.action==KeyEvent.ACTION_UP) goBack(); return true }
+            // A RIGHT hold must always settle on release, even when playback failed or
+            // the preview feed took over while the key was down: otherwise 2x sticks.
+            if(key==KeyEvent.KEYCODE_DPAD_RIGHT && event.action==KeyEvent.ACTION_UP && rightHold.pressed) {
+                val tap=releaseRightHold()
+                if(tap && !playError && !recommendationFeedMode && !focusInside(playerChannelNav)) {
+                    if(panel) hidePlaybackOverlay()
+                    seek(1,0)
+                }
+                return true
+            }
             if(key==KeyEvent.KEYCODE_MENU) {
                 // The preview has no player sidebar; MENU is only meaningful after OK
                 // hands the stream over to the normal player.
@@ -4707,22 +4846,11 @@ class MainActivity: Activity() {
                     return true
                 }
                 // Normal player: a short RIGHT press still seeks +10s, while holding it
-                // switches to 2x playback until release (speed restored to the setting).
-                if(key==KeyEvent.KEYCODE_DPAD_RIGHT && !focusInside(playerChannelNav)) {
-                    if(event.action==KeyEvent.ACTION_DOWN) {
-                        if(event.repeatCount==0) startRightHold()
-                        return true
-                    }
-                    if(event.action==KeyEvent.ACTION_UP) {
-                        val held=rightHoldConsumed
-                        rightHoldConsumed=false
-                        endRightHold()
-                        if(!held) {
-                            if(panel) hidePlaybackOverlay()
-                            seek(1,0)
-                        }
-                        return true
-                    }
+                // switches to 2x playback until release (speed restored to the setting);
+                // the hold survives an episode switch, the release is settled above.
+                if(key==KeyEvent.KEYCODE_DPAD_RIGHT && !focusInside(playerChannelNav) && event.action==KeyEvent.ACTION_DOWN) {
+                    if(event.repeatCount==0) startRightHold()
+                    return true
                 }
                 if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN)) {
                     if(event.action==KeyEvent.ACTION_DOWN) when(key) {
