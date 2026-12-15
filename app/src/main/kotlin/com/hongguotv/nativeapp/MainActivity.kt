@@ -314,6 +314,9 @@ class MainActivity: Activity() {
     private var nextSeasonProbedFor: String?=null
     private var nextSeasonStarting=false
     private var nextSeasonAwaitingStart=false
+    /** Pending silent retry of a failed next-season lookup. */
+    private var nextSeasonRetryRunnable: Runnable?=null
+    private var nextSeasonRetryAttempt=0
     private val recovery=RecoveryBudget()
     private var retryPending=false
     private var autoRecovery=false
@@ -2680,16 +2683,17 @@ class MainActivity: Activity() {
         }
     }
     /**
-     * Upstream detail outages (2026-12-03: every identity answered 200 + empty body)
-     * used to land on a dead error panel. Keep the page alive instead: show the
-     * retry state, re-fetch on a short backoff, and keep going until the user
-     * leaves. The manual button retries at once.
+     * Resolve a series silently in the background. A failed attempt never paints a
+     * "接口暂时没有响应 / 立即重试" page: the quiet loading screen stays up while the
+     * next attempt is scheduled, so the viewer only ever sees a spinner or the
+     * finished page. Back leaves the screen; leaving cancels the pending attempt.
      */
     private fun loadDetailWithRetry(series: Series,resume: Boolean,autoplay: Boolean,attempt: Int) {
-        val body=base(series.title)
-        body.addView(text("正在获取剧集…",18f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
-        if(attempt>0) body.addView(text("接口暂时没有响应，正在自动重试（第 $attempt 次）…",13f,muted).apply { setPadding(0,0,0,dp(10)) },lp(-2,-2))
-        body.addView(TvLoadingUi.inline(this,""),lp(-2,-2))
+        if(attempt==0) {
+            val body=base(series.title)
+            body.addView(text("正在获取剧集…",18f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
+            body.addView(TvLoadingUi.inline(this,""),lp(-2,-2))
+        }
         work({ repository.detail(series.id,series.contentType ?: tabContentType()) }, { result ->
             library.cacheDetail(result)
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
@@ -2700,27 +2704,20 @@ class MainActivity: Activity() {
             if(resume) playEpisode(target.index,target.position,autoplay=detailAutoplay) else showDetail(false)
             fetchRelatedSeries(result.series)
         }, { problem ->
-            val delay=detailRetryDelayMs(attempt+1)
-            val retryNow=Runnable { if(screen=="detail" && pendingDetail?.id==series.id) loadDetailWithRetry(series,resume,autoplay,attempt+1) }
+            val next=attempt+1
+            val delay=com.hongguotv.core.ContentRetry.delayMs(next)
+            android.util.Log.w(
+                "HongguoTV",
+                "Detail retry in ${delay}ms (attempt $next) series=${series.id}: ${problem.javaClass.simpleName}: ${problem.message?.take(120)}",
+            )
+            val retryNow=Runnable {
+                detailRetryRunnable=null
+                if(screen=="detail" && pendingDetail?.id==series.id) loadDetailWithRetry(series,resume,autoplay,next)
+            }
             detailRetryRunnable?.let { main.removeCallbacks(it) }
             detailRetryRunnable=retryNow
             main.postDelayed(retryNow,delay)
-            val panel=base(series.title)
-            panel.addView(text("接口暂时没有响应",21f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
-            panel.addView(text("${delay/1000} 秒后自动重试（第 ${attempt+1} 次），也可以立即重试",13f,muted).apply { setPadding(0,0,0,dp(14)) },lp(-2,-2))
-            val actions=row()
-            addButton(actions,"立即重试") {
-                detailRetryRunnable?.let { main.removeCallbacks(it) }; detailRetryRunnable=null
-                loadDetailWithRetry(series,resume,autoplay,attempt+1)
-            }
-            panel.addView(actions,lp(-2,-2))
-            panel.addView(text(problem.message.orEmpty().replace(Regex("https?://\\S+"),"[地址]").take(160),12f,Color.argb(190,152,152,157)).apply { setPadding(0,dp(16),0,0) },lp(-2,-2))
         })
-    }
-    private fun detailRetryDelayMs(attempt: Int): Long = when {
-        attempt<=5 -> 5_000L
-        attempt<=15 -> 15_000L
-        else -> 30_000L
     }
     private fun showDetail(focusEpisode: Boolean) {
         invalidatePage(); releaseCatalogViews(); screen="detail"; val data=detail ?: return showCatalog()
@@ -2938,6 +2935,9 @@ class MainActivity: Activity() {
         // close the stream the user is about to claim on DOWN.
         if(!recommendationFeedMode) stopPrefetch()
         if(selectedIndex!=data.episodes.lastIndex) {
+            nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
+            nextSeasonRetryRunnable=null
+            nextSeasonRetryAttempt=0
             nextSeasonJob?.cancel(true); nextSeasonJob=null
             nextSeasonPrepared=null; nextSeasonPreparedFor=null; nextSeasonProbedFor=null
             nextSeasonStarting=false; nextSeasonAwaitingStart=false
@@ -3884,62 +3884,83 @@ class MainActivity: Activity() {
             nextSeasonAwaitingStart=true
             return
         }
-        val seriesId=data.series.id
-        val contentType=data.contentType
-        nextSeasonJob?.cancel(true)
-        nextSeasonJob=null
-        nextSeasonJob=relatedWorker.submit {
-            val next=runCatching {
-                val work=RelatedWorks.nextSeason(data.series,repository.related(seriesId))
-                work?.let { it to repository.detail(it.series.id,contentType) }
-            }.getOrNull()
-            main.post {
-                if(isDestroyed || screen!="player" || detail?.series?.id!=seriesId) return@post
-                if(next==null) {
-                    nextSeasonProbedFor=null
-                    nextSeasonAwaitingStart=false
-                    nextSeasonStarting=false
-                    requestedAutoplay=false
-                    playbackText.text="本季已结束"
-                    if(hud.visibility==View.VISIBLE) updatePlaybackText()
-                    else Toast.makeText(this,"本季已结束",Toast.LENGTH_SHORT).show()
-                    return@post
-                }
-                nextSeasonPrepared=next.second
-                nextSeasonPreparedFor=seriesId
-                startNextSeason(next.second)
-            }
-        }
+        // The lookup may still need a silent retry; the season must start as soon
+        // as one attempt succeeds, not only when the first one does.
+        nextSeasonAwaitingStart=true
+        resolveNextSeason(data,attempt=0)
     }
-    /** Resolve the next season while the final episode is still playing. */
-    private fun prefetchNextSeason(data: Detail) {
-        if(!library.autoNext || nextSeasonStarting || nextSeasonAwaitingStart) return
-        if(nextSeasonPreparedFor==data.series.id && nextSeasonPrepared!=null) return
-        if(nextSeasonProbedFor==data.series.id) return
-        if(nextSeasonJob?.isDone==false) return
+    /**
+     * Look up the next season without ever showing an error surface. A failed
+     * attempt used to end the lookup for good, so one stalled route silently
+     * killed the automatic season switch. It now re-schedules itself in the
+     * background until the upstream answers, the series changes, or the user
+     * leaves; only a definitive "no next season" answer stops the season.
+     */
+    private fun resolveNextSeason(data: Detail,attempt: Int) {
         val seriesId=data.series.id
         val contentType=data.contentType
         nextSeasonProbedFor=seriesId
+        nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
+        nextSeasonRetryRunnable=null
+        nextSeasonJob?.cancel(true)
+        nextSeasonJob=null
         nextSeasonJob=relatedWorker.submit {
-            val next=runCatching {
-                RelatedWorks.nextSeason(data.series,repository.related(seriesId))
-                    ?.let { repository.detail(it.series.id,contentType) }
-            }.getOrNull()
+            val outcome=runCatching {
+                val work=RelatedWorks.nextSeason(data.series,repository.related(seriesId))
+                work?.let { repository.detail(it.series.id,contentType) }
+            }
             if(Thread.currentThread().isInterrupted) return@submit
             main.post {
                 if(isDestroyed || detail?.series?.id!=seriesId) return@post
+                val next=outcome.getOrNull()
                 if(next==null) {
-                    nextSeasonProbedFor=null
-                    if(nextSeasonAwaitingStart) {
-                        nextSeasonAwaitingStart=false
-                        nextSeasonStarting=false
-                        requestedAutoplay=false
-                        playbackText.text="本季已结束"
-                        if(hud.visibility==View.VISIBLE) updatePlaybackText()
-                        else Toast.makeText(this,"本集已结束",Toast.LENGTH_SHORT).show()
+                    val problem=outcome.exceptionOrNull()
+                    // A real answer ("this season has no next season") is final; a
+                    // failed lookup is not, so retry it quietly.
+                    if(problem==null) {
+                        nextSeasonProbedFor=null
+                        nextSeasonRetryAttempt=0
+                        if(nextSeasonAwaitingStart) {
+                            nextSeasonAwaitingStart=false
+                            nextSeasonStarting=false
+                            requestedAutoplay=false
+                            playbackText.text="本季已结束"
+                            if(hud.visibility==View.VISIBLE) updatePlaybackText()
+                            else Toast.makeText(this,"本季已结束",Toast.LENGTH_SHORT).show()
+                        }
+                        return@post
                     }
+                    val delay=com.hongguotv.core.ContentRetry.delayMs(attempt+1)
+                    nextSeasonRetryAttempt=attempt+1
+                    nextSeasonProbedFor=null
+                    android.util.Log.w(
+                        "HongguoTV",
+                        "Next season retry in ${delay}ms (attempt ${attempt+1}) series=$seriesId: "+
+                            "${problem.javaClass.simpleName}: ${problem.message?.take(120)}",
+                    )
+                    val retry=Runnable {
+                        nextSeasonRetryRunnable=null
+                        if(isDestroyed || screen!="player" || detail?.series?.id!=seriesId || !library.autoNext || !foreground) {
+                            // Nothing to resume into (left the player, backgrounded, or
+                            // auto-next switched off): release the "looking for next
+                            // season" latch so the next playback starts a fresh lookup
+                            // instead of waiting on a retry that will never come.
+                            nextSeasonRetryAttempt=0
+                            nextSeasonProbedFor=null
+                            nextSeasonStarting=false
+                            nextSeasonAwaitingStart=false
+                            return@Runnable
+                        }
+                        resolveNextSeason(data,attempt+1)
+                    }
+                    nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
+                    nextSeasonRetryRunnable=retry
+                    main.postDelayed(retry,delay)
                     return@post
                 }
+                nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
+                nextSeasonRetryRunnable=null
+                nextSeasonRetryAttempt=0
                 if(nextSeasonPreparedFor==seriesId) return@post
                 nextSeasonPrepared=next
                 nextSeasonPreparedFor=seriesId
@@ -3950,6 +3971,16 @@ class MainActivity: Activity() {
                 }
             }
         }
+    }
+    /** Resolve the next season while the final episode is still playing. */
+    private fun prefetchNextSeason(data: Detail) {
+        if(!library.autoNext || nextSeasonStarting || nextSeasonAwaitingStart) return
+        if(nextSeasonPreparedFor==data.series.id && nextSeasonPrepared!=null) return
+        if(nextSeasonProbedFor==data.series.id) return
+        if(nextSeasonRetryRunnable!=null) return
+        if(nextSeasonJob?.isDone==false) return
+        nextSeasonProbedFor=data.series.id
+        resolveNextSeason(data,attempt=nextSeasonRetryAttempt)
     }
     private fun startNextSeason(next: Detail) {
         nextSeasonAwaitingStart=false
@@ -3968,6 +3999,9 @@ class MainActivity: Activity() {
             return
         }
         android.util.Log.i("HongguoTV","Next season autoplay series=${next.series.id} title=${next.series.title} episodes=${next.episodes.size}")
+        nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
+        nextSeasonRetryRunnable=null
+        nextSeasonRetryAttempt=0
         nextSeasonJob?.cancel(true); nextSeasonJob=null
         nextSeasonPrepared=null; nextSeasonPreparedFor=null; nextSeasonProbedFor=null
         nextSeasonStarting=false; nextSeasonAwaitingStart=false
@@ -4483,6 +4517,9 @@ class MainActivity: Activity() {
         val wasForeground=foreground; foreground=false
         val oldPanel=playerSidebar; playerSidebar=null; oldPanel?.dismiss(); foreground=wasForeground
         playerSeriesJob?.cancel(true); playerSeriesJob=null
+        nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
+        nextSeasonRetryRunnable=null
+        nextSeasonRetryAttempt=0
         nextSeasonJob?.cancel(true); nextSeasonJob=null
         nextSeasonPrepared=null; nextSeasonPreparedFor=null; nextSeasonProbedFor=null
         nextSeasonStarting=false; nextSeasonAwaitingStart=false
@@ -4744,6 +4781,17 @@ class MainActivity: Activity() {
     override fun onPause() {
         endRightHold()
         updater.pause()
+        // A queued next-season retry cannot run while backgrounded, and the
+        // "looking for next season" latch must not outlive it: release both here
+        // so resuming the last episode starts a fresh lookup.
+        nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
+        nextSeasonRetryRunnable=null
+        if(nextSeasonAwaitingStart) {
+            nextSeasonRetryAttempt=0
+            nextSeasonProbedFor=null
+            nextSeasonStarting=false
+            nextSeasonAwaitingStart=false
+        }
         foreground=false; main.removeCallbacks(tick); cancelRecovery(); cancelPrefetch(); cancelPlaybackControlsAutoHide(); mediaSession.deactivate()
         sleepTimer.cancel(); favoriteMonitor.stop(); detailAutoplay=false; requestedAutoplay=false; pausedForLifecycle=true
         player?.pause(); saveProgress(); library.flush(); super.onPause()

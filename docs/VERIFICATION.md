@@ -1548,4 +1548,46 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 
 设备输入均为 ADB 注入的方向键与导航点击，不是物理遥控器。冷启动首条仍受上游详情与播放接口影响，缓存只保存元数据、不保存播放 URL；弱网、断网与真实遥控器连按未验证。
 
+## 2026-12-15 详情/下一季静默重试与超时上限
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.49（versionCode 10149），未发布，仅 Debug 实机验证 |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB 注入方向键、OK、快进键；不是物理遥控器 |
+
+用户反馈两件事：详情页出现“接口暂时没有响应，正在自动重试（第 N 次）”的界面，以及播放时频繁连接超时导致无法自动切到下一季。
+
+### 根因
+
+1. `detail()` / `related()` 没有任何单次超时上限，走共享 client 的 `callTimeout=45s`。`related()` 串行尝试三台主机，最坏 135s 才会换下一台，播放末集时预取下一季会长时间占住查询。
+2. 下一季查询用 `runCatching { ... }.getOrNull()`，把“上游失败”和“没有下一季”混为一谈，一次失败就永久放弃，末集结束后停在“本季已结束”。
+3. 详情页失败时直接渲染重试面板，每次重试都重建整页。
+
+### 修复内容
+
+- `ContentRepository` / `AppApiTransport`：详情网页、App 详情、相关作品每次尝试上限 10s（`CONTENT_CALL_TIMEOUT_MS`），与目录接口既有上限一致；不改变成功路径，不放宽播放预算。
+- `ContentRetry`（core，新增）：1s / 2s / 4s / 8s / 15s 退避，上限 15s。
+- 详情页：去掉重试面板和“立即重试”按钮，失败只在后台重试，界面保持“正在获取剧集…”加载态；按返回或离开即取消。
+- 下一季：失败与“无下一季”分开处理，失败静默重试直到成功、换剧或离开；只有确定的“无下一季”才结束本季。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | PASS | `ContentRepositoryTest` 63 项、`ContentRetryTest` 2 项通过；新增用例断言 related 每次尝试 ≤10s、超时换下一台主机、三台全失败不写缓存且不伪装成“请求已取消”、详情网页超时仍回退 App 接口 |
+| 全量 core 测试 | 1 项环境失败 | 340 项中仅既有联网探针 `Ep46DiagTest` 失败：`IOException: 内容请求失败（HTTP 444）`，与本次改动无关 |
+| app 单测 / 编译 | PASS | `:app:testDebugUnitTest`、`:app:compileDebugKotlin` BUILD SUCCESSFUL |
+| lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease` BUILD SUCCESSFUL |
+| S621 覆盖安装 | PASS | `install -r` 返回 Success，签名证书 SHA-256 `403bddbe...13a5` 与已发布版本一致 |
+| S621 详情页无重试界面 | PASS | 打开《我竟是道祖之狩猎气运之子》详情页与播放页，全程未出现“接口暂时没有响应/立即重试” |
+| S621 下一季失败后重试成功 | PASS | 第 126 集（末集）READY 后日志连续出现 `Next season retry in 1000ms/2000ms/4000ms (attempt 1/2/3) ... IOException: 剧集详情暂不可用`，第 4 次成功：`Next season ready series=7666041184548031550 title=我竟是道祖之狩猎气运之子第二季`。旧逻辑在第 1 次失败时即放弃 |
+| S621 自动切季 | PASS | 末集结束后 `Next season autoplay series=7666041184548031550 ... episodes=127`，随后 `Playback first frame episode=1 ... elapsedMs=2406`，画面进入第二季第 1 集 |
+
+### 未验证
+
+- 详情页静默重试的**界面**未在实机触发：验证时上游在数秒内恢复，日志与单测覆盖逻辑，但“失败期间界面保持加载态”本身没有实机截图证据。
+- 真实遥控器操作、弱网/断网下两处链路的长期表现未验证。
+- 版本发布 NOT_RUN。
+
 产物 SHA-256：`app-release.apk` `DED9D5F072F0D831FC656535A19CB910F3989F0B74E3AF7913AC73AA5E2E9E6E`；`app-release.aab` `86B1D20F3E3683CFC18FFB9466B031665CD4319964323C18BF38EE8012D7AF24`。APK 已确认 `versionName=1.1.43`、`versionCode=10143`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。S621 覆盖安装返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留。

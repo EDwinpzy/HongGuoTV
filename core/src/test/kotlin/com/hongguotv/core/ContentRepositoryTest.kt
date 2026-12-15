@@ -1026,6 +1026,67 @@ class ContentRepositoryTest {
         assertEquals(1,requests.size)
     }
 
+    @Test fun relatedBoundsEveryHostAttemptAndFallsToTheNextHost() {
+        // A stalled route used to hold the next-season lookup for the shared
+        // client's full 45s per host (135s for three hosts). Every attempt must
+        // now be capped, and a timed-out host must hand over to the next one.
+        val timeouts=mutableListOf<Long>()
+        val hosts=mutableListOf<String>()
+        val payload="""{"code":0,"data":[{"show_type":547,"cell_name":"相关作品","video_data":[
+            {"series_id":"701","title":"同系列第二季","content_type":1004,"episode_cnt":60,"season_index":2}
+        ]}]}"""
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            hosts+=chain.request().url.host
+            timeouts+=chain.call().timeout().timeoutNanos()/1_000_000
+            if(hosts.size==1) throw java.net.SocketTimeoutException("stalled route")
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(payload.toResponseBody()).build()
+        }.build()
+        val repo=ContentRepository(http,playbackSession=PlaybackDeviceSession {
+            DeviceRegister.Registered("333","444")
+        })
+        val rows=repo.related("700")
+        assertEquals(listOf("701"),rows.map { it.series.id })
+        assertEquals(
+            listOf("api5-normal-sinfonlinec.fqnovel.com","api5-normal-hl.fqnovel.com"),
+            hosts,
+        )
+        assertTrue("every related attempt must be capped, got $timeouts",timeouts.all { it in 1..10_000 })
+    }
+
+    @Test fun relatedKeepsAllHostsFailingWithoutCachingOrInterrupting() {
+        val timeouts=mutableListOf<Long>()
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            timeouts+=chain.call().timeout().timeoutNanos()/1_000_000
+            throw java.net.SocketTimeoutException("stalled route")
+        }.build()
+        val repo=ContentRepository(http,playbackSession=PlaybackDeviceSession {
+            DeviceRegister.Registered("333","444")
+        })
+        val problem=assertThrows(IOException::class.java) { repo.related("700") }
+        assertFalse("a timeout must not look like a user cancel",problem.message=="请求已取消")
+        assertEquals(3,timeouts.size)
+        assertTrue(timeouts.all { it in 1..10_000 })
+    }
+
+    @Test fun detailCapsTheWebsitePageReadAndStillFallsBackToTheAppEndpoint() {
+        val timeouts=mutableListOf<Long>()
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            val path=chain.request().url.encodedPath
+            timeouts+=chain.call().timeout().timeoutNanos()/1_000_000
+            if(path=="/detail") throw java.net.SocketTimeoutException("stalled website")
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("""{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧集","episode_cnt":2,"video_list":[
+                    {"vid":"111","vid_index":1},{"vid":"222","vid_index":2}]}}}}""".toResponseBody()).build()
+        }.build()
+        val repo=ContentRepository(http,playbackSession=PlaybackDeviceSession {
+            DeviceRegister.Registered("333","444")
+        })
+        val detail=repo.detail("123")
+        assertEquals(listOf("111","222"),detail.episodes)
+        assertTrue("detail reads must be capped, got $timeouts",timeouts.all { it in 1..10_000 })
+    }
+
     @Test fun seasonQueriesFindMissingSeasons() {
         val dramas=listOf(Series("1","暴富：山城故事第2季"),Series("2","暴富：山城故事第3季"),Series("3","无关剧集"))
         val queries=SearchSuggest.seasonQueries("暴富",dramas)
