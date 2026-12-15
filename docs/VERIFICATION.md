@@ -1631,3 +1631,33 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 - 物理遥控器长按未验证；本轮为 ADB 注入持续按键。
 - 长按跨季（本季末集 → 下一季第 1 集）未在实机触发；代码路径已覆盖（`startNextSeason` / 下一季重试守卫改用 `autoNextEnabled()`），但没有实机日志证据。
 - 长按期间发生播放失败/切清晰度时的收敛只由单测与代码路径保证，未实机触发。
+
+## 2026-12-16 快进悬浮提示改为半透明胶囊
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.50（versionCode 10150），Debug 包 |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `sendevent /dev/input/event6 1 106 1/0`（MTK Smart TV IR Receiver，KEY_RIGHT）；不是物理遥控器 |
+
+用户反馈：快进下方的悬浮提示样式要美化，背景增加透明度。原实现是系统 `Toast`，底板不透明且样式不可控。
+
+### 修复内容
+
+- 播放页内新增半透明胶囊 `speedHint`（背景 `argb(128,12,12,14)` 约 50% 透明、白色细描边、22dp 圆角、白色加粗 15sp 文字），替换快进/恢复两条系统 `Toast`。
+- 位置：水平居中，顶部距屏幕 68% 高度，落在字幕带上方，不遮挡字幕；长按期间常驻（含切集），松开后显示“已恢复 N× 倍速”并在 1.4 秒后淡出。
+- 离开播放器、播放失败时立即隐藏，不残留。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 / 构建 | PASS | `:app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL |
+| S621 长按提示 | PASS | 按住 KEY_RIGHT 期间截图：底部居中显示“2× 倍速快进 · 松开右键恢复”，背景半透明、画面内容可见，位于字幕上方不遮挡 |
+| S621 松开提示 | PASS | 松开后截图显示“已恢复 1× 倍速”，同样为半透明胶囊 |
+| 长按跨集期间提示 | PASS | 按住约 25 秒跨到下一集，日志 `Right hold carried over episode switch: 2.0x` → `Right hold active on episode 70: playback speed 2.0`，提示保持显示 |
+
+### 未验证
+
+- 物理遥控器长按未验证；本轮为 ADB 注入持续按键。
+- 提示淡出的动画过程未逐帧截图，仅确认了显示与隐藏两个状态。

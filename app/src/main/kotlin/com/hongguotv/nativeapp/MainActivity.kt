@@ -44,6 +44,7 @@ class MainActivity: Activity() {
         const val PREFETCH_RECOMMEND_BUFFER_MS=4_000L
         const val PREFETCH_BUFFER_PAUSE_MS=15_000L
         const val PLAYER_CONTROLS_AUTO_HIDE_MS=4_000L
+        const val SPEED_HINT_RESTORE_MS=1_400L
         const val DANMAKU_EMPTY_PAGE_RETRIES=3
         const val SILENT_RECOVERY_COOLDOWN_MS=15_000L
     }
@@ -460,6 +461,9 @@ class MainActivity: Activity() {
     private var rightHoldRunnable: Runnable?=null
     /** RIGHT hold: tap seeks +10s, hold plays 2x until release; survives episode switches. */
     private val rightHold=RightHold()
+    /** Translucent floating pill for the fast-forward hint; replaces the opaque system Toast. */
+    private var speedHint: TextView?=null
+    private val hideSpeedHint=Runnable { fadeOutSpeedHint() }
     private var pendingSeek: Long?=null
     private var playError=false
     private var lastSaved=0L
@@ -3034,6 +3038,20 @@ class MainActivity: Activity() {
             root.addView(playerChannelNav,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
                 setMargins(dp(24),dp(16),dp(24),0)
             })
+            // Added last so the fast-forward hint floats above video, danmaku and HUD.
+            speedHint=text("",15f,Color.WHITE).apply {
+                gravity=Gravity.CENTER
+                typeface=TvStyle.typeface(true); letterSpacing=.02f
+                setPadding(dp(20),dp(10),dp(20),dp(10))
+                background=TvStyle.shape(this@MainActivity,Color.argb(128,12,12,14),Color.argb(56,255,255,255),22)
+                visibility=View.GONE
+                isFocusable=false; isClickable=false
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            // Sits in the lower third above the subtitle band so it never covers captions.
+            root.addView(speedHint,FrameLayout.LayoutParams(-2,dp(40),Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin=(resources.displayMetrics.heightPixels*.68f).toInt()
+            })
         }
         playbackTitle.text=data.series.title
         playbackSynopsis.text=data.series.description.trim().ifBlank { data.series.tags.trim() }
@@ -3122,10 +3140,14 @@ class MainActivity: Activity() {
             // A RIGHT hold that is still down keeps fast-forwarding in the new episode.
             val appliedSpeed=rightHold.speed(library.playbackSpeed)
             p.setPlaybackSpeed(appliedSpeed)
-            if(rightHold.fastForwarding) android.util.Log.i(
-                "HongguoTV",
-                "Right hold active on episode ${episodeIndex+1}: playback speed $appliedSpeed",
-            )
+            if(rightHold.fastForwarding) {
+                android.util.Log.i(
+                    "HongguoTV",
+                    "Right hold active on episode ${episodeIndex+1}: playback speed $appliedSpeed",
+                )
+                // A rebuilt player view starts with the hint hidden; keep it up for the hold.
+                showSpeedHint(rightHoldLabel())
+            }
             if(analyticsListener==null) {
                 val analytics=object: AnalyticsListener {
                     override fun onVideoInputFormatChanged(
@@ -4106,7 +4128,7 @@ class MainActivity: Activity() {
             val p=player ?: return@Runnable
             if(panel) hidePlaybackOverlay()
             p.setPlaybackSpeed(RightHold.SPEED)
-            Toast.makeText(this,"2× 倍速播放中，松开右键恢复",Toast.LENGTH_SHORT).show()
+            showSpeedHint(rightHoldLabel())
             android.util.Log.i("HongguoTV","Right long-press: playback speed 2x")
         }
         rightHoldRunnable=runnable
@@ -4116,6 +4138,31 @@ class MainActivity: Activity() {
         rightHoldRunnable?.let { main.removeCallbacks(it) }
         rightHoldRunnable=null
     }
+    private fun rightHoldLabel()="${PlaybackSpeed.label(RightHold.SPEED)} 倍速快进 · 松开右键恢复"
+    /**
+     * Translucent pill floating over the video while fast-forwarding. It stays for
+     * the whole hold (including episode switches) and fades out on release.
+     */
+    private fun showSpeedHint(label: String) {
+        val hint=speedHint ?: return
+        hint.text=label
+        hint.animate().cancel()
+        hint.alpha=1f
+        hint.visibility=View.VISIBLE
+        main.removeCallbacks(hideSpeedHint)
+    }
+    private fun fadeOutSpeedHint() {
+        val hint=speedHint ?: return
+        if(hint.visibility!=View.VISIBLE) return
+        hint.animate().alpha(0f).setDuration(220).withEndAction {
+            if(hint.alpha==0f) hint.visibility=View.GONE
+        }.start()
+    }
+    private fun clearSpeedHint() {
+        main.removeCallbacks(hideSpeedHint)
+        speedHint?.animate()?.cancel()
+        speedHint?.visibility=View.GONE
+    }
     /**
      * Abandon the gesture without restoring speed: the player is going away or is
      * not usable, so there is nothing left to restore.
@@ -4123,6 +4170,7 @@ class MainActivity: Activity() {
     private fun cancelRightHold() {
         cancelRightHoldTimer()
         rightHold.cancel()
+        clearSpeedHint()
     }
     /**
      * Episode/season switch: the gesture (pending timer or active 2x) stays alive
@@ -4135,7 +4183,9 @@ class MainActivity: Activity() {
     private fun restoreRightHoldSpeed() {
         val p=player ?: return
         p.setPlaybackSpeed(library.playbackSpeed)
-        Toast.makeText(this,"已恢复 ${PlaybackSpeed.label(library.playbackSpeed)} 倍速",Toast.LENGTH_SHORT).show()
+        showSpeedHint("已恢复 ${PlaybackSpeed.label(library.playbackSpeed)} 倍速")
+        main.removeCallbacks(hideSpeedHint)
+        main.postDelayed(hideSpeedHint,SPEED_HINT_RESTORE_MS)
         android.util.Log.i("HongguoTV","Right long-press released: playback speed ${library.playbackSpeed}")
     }
     private fun endRightHold() {
@@ -4563,6 +4613,7 @@ class MainActivity: Activity() {
      */
     private fun releasePlayer(keepRightHold: Boolean=false) {
         if(!keepRightHold) cancelRightHold()
+        else clearSpeedHint()
         cancelRecovery(); cancelPrefetch(); cancelPlaybackControlsAutoHide(); mediaSession.deactivate(); tvTools.close()
         firstFrameWatchdog?.let { main.removeCallbacks(it) }
         firstFrameWatchdog=null
