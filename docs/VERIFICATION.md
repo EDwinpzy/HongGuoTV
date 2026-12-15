@@ -1592,3 +1592,42 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 - 真实遥控器操作仍未验证（沿用历史结论）；本轮设备输入均为 ADB 注入。弱网/断网下两处链路的长期表现未验证。
 
 产物 SHA-256：`app-release.apk` `DED9D5F072F0D831FC656535A19CB910F3989F0B74E3AF7913AC73AA5E2E9E6E`；`app-release.aab` `86B1D20F3E3683CFC18FFB9466B031665CD4319964323C18BF38EE8012D7AF24`。APK 已确认 `versionName=1.1.43`、`versionCode=10143`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。S621 覆盖安装返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留。
+
+## 2026-12-16 右键长按 2× 跨集保持并自动连播
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.50（versionCode 10150），Debug 包 |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `sendevent /dev/input/event9 1 106 1/0`（JMGO Controller Keyboard，KEY_RIGHT）；不是物理遥控器 |
+
+用户反馈：长按右键快进时，本集播完换到下一集也必须自动切过去；只要按键没松，下一集继续 2× 快进。
+
+### 根因
+
+1. `playEpisode()` 第一行调用 `endRightHold()`，任何切集都会取消长按并把倍速恢复成默认倍速。
+2. 播放结束时自动连播只看 `library.autoNext` 设置，长按快进到片尾不会触发切集。
+3. `rightHoldConsumed` / `rightHoldSpeed` 两个布尔在 `playEpisode` → `releasePlayer` → `onOpened` 的异步链路里会被清掉或重置，长按状态无法跨集。
+
+### 修复内容
+
+- `RightHold`（新增，纯 Kotlin 状态机）：`pressed` / `consumed` / `fastForwarding`，统一表达“按下 / 计时器已触发 / 正在 2×”。轻点仍结算 +10 秒，长按 500ms 进入 2×，松开才恢复。
+- `MainActivity.playEpisode()`：不再取消长按，改为保留手势；新一集开流时 `setPlaybackSpeed(rightHold.speed(library.playbackSpeed))`，按键没松就继续 2×。
+- `autoNextEnabled()`：自动连播/下一季的判定改为“设置已开 或 长按 2× 生效中”，长按快进到片尾自动进下一集；轻点不改变设置语义。
+- 释放与收敛：`ACTION_UP` 在 `dispatchKeyEvent` 顶部统一结算（含播放失败/预览流期间按下的情况），避免 2× 卡住；离开播放器、播放失败、打开面板/侧栏、退到后台、转屏仍然取消长按。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 | PASS | `:app:testDebugUnitTest` BUILD SUCCESSFUL，新增 `RightHoldTest` 12 项覆盖轻点结算、长按 2×、计时器过期、按键重复、切集保持、长按自动连播、取消手势 |
+| Debug 构建 | PASS | `:app:assembleDebug` BUILD SUCCESSFUL |
+| S621 覆盖安装 | PASS | `install -r` 返回 Success |
+| S621 长按跨集 | PASS | 按住 KEY_RIGHT 约 75 秒不松：第 5 集播完自动进入第 6 集（`Right hold carried over episode switch: 2.0x` → `Right hold active on episode 6: playback speed 2.0` → `Playback ready episode=6 preloaded=true`），继续自动进入第 7 集，全程 2× |
+| S621 松开恢复 | PASS | 松开后 `Right long-press released: playback speed 1.0` |
+
+### 未验证
+
+- 物理遥控器长按未验证；本轮为 ADB 注入持续按键。
+- 长按跨季（本季末集 → 下一季第 1 集）未在实机触发；代码路径已覆盖（`startNextSeason` / 下一季重试守卫改用 `autoNextEnabled()`），但没有实机日志证据。
+- 长按期间发生播放失败/切清晰度时的收敛只由单测与代码路径保证，未实机触发。
