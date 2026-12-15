@@ -1661,3 +1661,44 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 
 - 物理遥控器长按未验证；本轮为 ADB 注入持续按键。
 - 提示淡出的动画过程未逐帧截图，仅确认了显示与隐藏两个状态。
+
+## 2026-12-16 收藏页取消收藏后留在本页
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.50（versionCode 10150），Debug 包 |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `input keyevent` 方向键 / OK / MENU；不是物理遥控器 |
+
+用户反馈：收藏界面点"取消收藏"后会跳回主界面，应当留在收藏界面。
+
+### 根因
+
+取消收藏走 `quickActions` → `refreshLibraryCards(removed=true)`，它直接 `body.removeAllViews()` 重建网格。被移除的正是持有焦点的卡片，Android 于是把焦点交给第一个可聚焦的视图——顶部导航的"首页"按钮；而导航按钮的 `setOnFocusChangeListener` 是"聚焦即切换标签页"，于是页面被切到首页。
+
+实机日志（临时插桩，验证后移除）：
+
+```
+DBG rebuild start tab=6 focus=7663425362340105241#345
+DBG switchTab 6 -> 0 focus=nav:0
+DBG rebuild removed tab=0 focus=nav:0#366
+```
+
+### 修复内容
+
+- 新增 `rebuildCatalogGridInPlace()`：重建前先把焦点暂存到当前标签自己的导航按钮（同索引，不会触发切换），重建期间用 `rebuildingGrid` 屏蔽导航的聚焦切换，重建后把焦点交还给相邻卡片。
+- `refreshLibraryCards` 的两处原地重建（移除卡片 / 云同步落地）都改用该方法。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 / 构建 | PASS | `:app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL |
+| 修复前复现 | PASS | 收藏页对第一张卡片按 MENU → 取消收藏：界面跳回首页（导航"首页"高亮） |
+| 修复后 | PASS | 同一操作后仍停在收藏页，被取消的卡片已移除，焦点落在相邻卡片上；连续两次操作结果一致 |
+
+### 未验证
+
+- 物理遥控器操作未验证；本轮为 ADB 注入按键。
+- 取消收藏后列表为空（收藏夹清空）时的焦点落点未验证：此时没有卡片可聚焦，焦点会留在当前标签的导航按钮上。
+- "删除观看记录""移出稍后看"等同样会移除卡片的路径共用该重建方法，逻辑上一并修复，但未逐项实机验证。

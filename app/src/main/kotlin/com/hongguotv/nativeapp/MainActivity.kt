@@ -2119,7 +2119,7 @@ class MainActivity: Activity() {
             catalogFocus=remaining.getOrNull(index.coerceAtMost((remaining.size-1).coerceAtLeast(0)))?.id.orEmpty()
             val y=catalogScroll?.scrollY ?: 0; scrollPositions[catalogPageKey]=y
             artwork.cancelPage(); favoriteBadges.clear()
-            catalogBody?.let { body -> body.removeAllViews(); catalogGrid(body,false) }
+            rebuildCatalogGridInPlace()
         } else if(changedId.isBlank() && localCatalog()) {
             // Cloud sync landed (onHistoryChanged with no specific card): history merge
             // or favorite sync changed the local shelf — rebuild the visible local grid
@@ -2132,13 +2132,37 @@ class MainActivity: Activity() {
             catalogFocus=remaining.firstOrNull { it.id==focusedId }?.id ?: remaining.firstOrNull()?.id.orEmpty().ifBlank { catalogFocus }
             val y=catalogScroll?.scrollY ?: 0; scrollPositions[catalogPageKey]=y
             artwork.cancelPage(); favoriteBadges.clear()
-            catalogBody?.let { body -> body.removeAllViews(); catalogGrid(body,false) }
+            rebuildCatalogGridInPlace()
         } else {
             // Only re-show the title row while its card actually holds focus; otherwise
             // the collapsed bar would re-expand behind a dialog/nav-bar focus.
             catalog.firstOrNull { it.id==changedId }?.takeIf { catalogCards[it.id]?.hasFocus()==true }?.let { selectionPreview?.show(it,selectionStatus(it)) }
             favoriteBadges[changedId]?.text=library.favoriteLabel(changedId)
         }
+    }
+    /**
+     * Rebuild the visible grid in place after a card was removed or synced.
+     *
+     * Removing the focused card lets Android hand focus to the first focusable view,
+     * which is the nav bar's 首页 button — and the nav switches tabs on focus, so the
+     * user would be thrown back to the home tab. Focus is therefore parked on the
+     * current tab's own nav button (same index, so nothing switches) while the grid
+     * is rebuilt with the nav's focus-to-switch listener suppressed, and handed back
+     * to the neighbouring card afterwards.
+     */
+    private fun rebuildCatalogGridInPlace() {
+        val body=catalogBody ?: return
+        rebuildingGrid=true
+        try {
+            // Park focus on the current tab's own nav button first: removing the focused
+            // card would otherwise let Android hand focus to the first focusable view —
+            // the nav's 首页 button — whose focus listener switches tabs.
+            nav.firstOrNull { it.tag?.toString()=="nav:$tab" }?.requestFocus()
+            body.removeAllViews()
+            catalogGrid(body,false)
+        } finally { rebuildingGrid=false }
+        // The nav button was only a parking spot: hand focus back to the neighbouring card.
+        catalogCards[catalogFocus]?.takeIf { it.isAttachedToWindow }?.requestFocus()
     }
     private fun quickActions(series: Series,anchor: View) {
         val labels=mutableListOf(if(library.progress(series.id)!=null) "继续观看" else "直接播放",
