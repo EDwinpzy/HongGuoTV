@@ -1552,7 +1552,7 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 
 | 项目 | 值 |
 | --- | --- |
-| 应用版本 | 1.1.49（versionCode 10149），未发布，仅 Debug 实机验证 |
+| 应用版本 | 1.1.50（versionCode 10150） |
 | 设备 | JMGO S621，Android 13，1920×1080 |
 | 输入方式 | ADB 注入方向键、OK、快进键；不是物理遥控器 |
 
@@ -1580,6 +1580,8 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 | app 单测 / 编译 | PASS | `:app:testDebugUnitTest`、`:app:compileDebugKotlin` BUILD SUCCESSFUL |
 | lint / Release | PASS | `:app:lintVitalRelease :app:assembleRelease` BUILD SUCCESSFUL |
 | S621 覆盖安装 | PASS | `install -r` 返回 Success，签名证书 SHA-256 `403bddbe...13a5` 与已发布版本一致 |
+| S621 Release 包冒烟 | PASS | 正式包装机后强停重启：`Home displayed cached=true elapsedMs=611`、`Playback first frame episode=2 ... elapsedMs=3295`，无崩溃、无重试界面 |
+| 签名与版本 | PASS | `aapt2` 读取 `versionName=1.1.50`、`versionCode=10150`；`apksigner` 证书 SHA-256 `403bddbe...13a5`，与已发布版本一致 |
 | S621 详情页无重试界面 | PASS | 打开《我竟是道祖之狩猎气运之子》详情页与播放页，全程未出现“接口暂时没有响应/立即重试” |
 | S621 下一季失败后重试成功 | PASS | 第 126 集（末集）READY 后日志连续出现 `Next season retry in 1000ms/2000ms/4000ms (attempt 1/2/3) ... IOException: 剧集详情暂不可用`，第 4 次成功：`Next season ready series=7666041184548031550 title=我竟是道祖之狩猎气运之子第二季`。旧逻辑在第 1 次失败时即放弃 |
 | S621 自动切季 | PASS | 末集结束后 `Next season autoplay series=7666041184548031550 ... episodes=127`，随后 `Playback first frame episode=1 ... elapsedMs=2406`，画面进入第二季第 1 集 |
@@ -1587,7 +1589,6 @@ $adb = 'C:\Users\63054\AppData\Local\Android\Sdk\platform-tools\adb.exe'
 ### 未验证
 
 - 详情页静默重试的**界面**未在实机触发：验证时上游在数秒内恢复，日志与单测覆盖逻辑，但“失败期间界面保持加载态”本身没有实机截图证据。
-- 真实遥控器操作、弱网/断网下两处链路的长期表现未验证。
-- 版本发布 NOT_RUN。
+- 真实遥控器操作仍未验证（沿用历史结论）；本轮设备输入均为 ADB 注入。弱网/断网下两处链路的长期表现未验证。
 
 产物 SHA-256：`app-release.apk` `DED9D5F072F0D831FC656535A19CB910F3989F0B74E3AF7913AC73AA5E2E9E6E`；`app-release.aab` `86B1D20F3E3683CFC18FFB9466B031665CD4319964323C18BF38EE8012D7AF24`。APK 已确认 `versionName=1.1.43`、`versionCode=10143`，v2 签名证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`。S621 覆盖安装返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留。
