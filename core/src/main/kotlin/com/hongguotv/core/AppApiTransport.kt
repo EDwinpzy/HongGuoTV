@@ -9,6 +9,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.TreeMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Transport for the Hongguo App API (api5-normal-sinfonlineb.fqnovel.com): device identity,
@@ -192,13 +193,26 @@ internal class AppApiTransport(
      * were produced by the caller's six-header signature chain; this only sends and
      * validates the response envelope.
      */
-    fun requestUrl(url: String, body: ByteArray?, headers: Map<String,String>, playbackRoute: Boolean = false): JSONObject {
+    fun requestUrl(
+        url: String,
+        body: ByteArray?,
+        headers: Map<String,String>,
+        playbackRoute: Boolean = false,
+        callTimeoutMs: Long? = null,
+    ): JSONObject {
         val builder = Request.Builder().url(url)
         for ((k,v) in headers) builder.header(k,v)
         if (body != null) builder.post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
         val request = builder.build()
         val budgeted = playbackRoute || PlaybackRequestBudget.remainingMillis() != null
         val call = if (budgeted) PlaybackRouteTransport.call(http,request) else http.newCall(request)
+        // A bounded read for the content chains (detail/related): never widens an
+        // active playback budget, only caps an otherwise unbounded 45s call.
+        if (callTimeoutMs != null) {
+            val remaining = PlaybackRequestBudget.remainingMillis()
+            val bounded = if (remaining != null) minOf(callTimeoutMs, remaining) else callTimeoutMs
+            if (bounded > 0) call.timeout().timeout(bounded, TimeUnit.MILLISECONDS)
+        }
         return RequestScope.execute(call) { response ->
             if (!response.isSuccessful) throw IOException("App 接口请求失败（HTTP ${response.code}）")
             val text = response.body?.string() ?: throw IOException("App 接口响应为空")

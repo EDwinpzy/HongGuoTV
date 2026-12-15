@@ -123,13 +123,17 @@ class ContentRepository(
      *  device_ids on the App API (playback + landpage feed) with HTTP 200 + empty body. */
     // ---------- shared HTTP helpers ----------
 
-    private fun text(url: String, headers: Map<String,String> = emptyMap()): String {
+    private fun text(
+        url: String,
+        headers: Map<String,String> = emptyMap(),
+        callTimeoutMs: Long? = null,
+    ): String {
         // The site's CDN edges intermittently 404/5xx a page that serves fine seconds
         // later (verified 2026-10: all four rank boards 404 on one probe, 200 on the
         // next). Retry transient failures once or twice so the blip never surfaces.
         var lastError: IOException? = null
         for (attempt in 1..5) {
-            try { return textOnce(url, headers) }
+            try { return textOnce(url, headers, callTimeoutMs) }
             catch (e: IOException) {
                 lastError = e
                 val transient = e.message?.contains("HTTP 4") == true || e.message?.contains("HTTP 5") == true
@@ -140,10 +144,12 @@ class ContentRepository(
         throw lastError ?: IOException("内容请求失败")
     }
 
-    private fun textOnce(url: String, headers: Map<String,String>): String {
+    private fun textOnce(url: String, headers: Map<String,String>, callTimeoutMs: Long? = null): String {
         val builder = Request.Builder().url(url)
         for ((k,v) in headers) builder.header(k,v)
-        return RequestScope.execute(http.newCall(builder.build())) { response ->
+        val call = http.newCall(builder.build())
+        if (callTimeoutMs != null) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        return RequestScope.execute(call) { response ->
             if (!response.isSuccessful) throw IOException("内容请求失败（HTTP ${response.code}）")
             val body = response.body ?: throw IOException("内容响应为空")
             if (body.contentLength() > 16*1024*1024) throw IOException("内容响应过大")
@@ -156,6 +162,11 @@ class ContentRepository(
 
     private fun webText(url: String, referer: String = "$site/") = text(url, mapOf(
         "User-Agent" to webUa, "Referer" to referer, "Accept-Language" to "zh-CN,zh;q=0.9"))
+
+    /** Same website read with one bounded attempt, for the detail/related chains. */
+    private fun webTextBounded(url: String, referer: String = "$site/") = text(url, mapOf(
+        "User-Agent" to webUa, "Referer" to referer, "Accept-Language" to "zh-CN,zh;q=0.9"),
+        CONTENT_CALL_TIMEOUT_MS)
 
     // ---------- App API transport + playback channels (AppApiTransport / StreamSource) ----------
 
@@ -613,7 +624,7 @@ class ContentRepository(
                 val headers = signed.headers.toMutableMap()
                 if (identity.cookie.isNotBlank()) headers["Cookie"] = identity.cookie
                 val rows = RelatedWorks.parse(
-                    appApi.requestUrl(signed.url, null, headers),
+                    appApi.requestUrl(signed.url, null, headers, callTimeoutMs = CONTENT_CALL_TIMEOUT_MS),
                     id,
                 )
                 synchronized(relatedCache) {
@@ -716,7 +727,7 @@ class ContentRepository(
     }
 
     private fun webDetail(id: String, type: ContentType): Detail {
-        val data = extractRouter(webText("$site/detail?series_id=$id"))
+        val data = extractRouter(webTextBounded("$site/detail?series_id=$id"))
         val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
         val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
             .firstOrNull { it.length() > 0 && it.optJSONObject("seriesDetail") != null })
@@ -786,7 +797,10 @@ class ContentRepository(
             .post(gzip.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
-        val root = RequestScope.execute(transport.newCall(request)) { response ->
+        val call = transport.newCall(request).apply {
+            timeout().timeout(CONTENT_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        }
+        val root = RequestScope.execute(call) { response ->
             if (!response.isSuccessful) throw IOException("剧集详情请求失败（HTTP ${response.code}）")
             val text = response.body?.string()
             if (text.isNullOrBlank()) throw DetailIdentityShieldedException()
@@ -984,6 +998,15 @@ class ContentRepository(
 
     companion object {
         private val logger = java.util.logging.Logger.getLogger("com.hongguotv.core.stream")
+        /**
+         * One attempt of a detail/related read. The shared client allows 45s per
+         * call, and related() walks three hosts in sequence: a stalled route used
+         * to keep the caller (detail page, next-season prefetch) waiting up to
+         * 135s before it even tried the next host. 10s matches the directory
+         * endpoint's own cap and is far above the observed healthy answers
+         * (0.2-2s), so the success path is unchanged.
+         */
+        private const val CONTENT_CALL_TIMEOUT_MS = 10_000L
         private val RELATED_HOSTS = listOf(
             "api5-normal-sinfonlinec.fqnovel.com",
             "api5-normal-hl.fqnovel.com",
