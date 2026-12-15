@@ -1702,3 +1702,34 @@ DBG rebuild removed tab=0 focus=nav:0#366
 - 物理遥控器操作未验证；本轮为 ADB 注入按键。
 - 取消收藏后列表为空（收藏夹清空）时的焦点落点未验证：此时没有卡片可聚焦，焦点会留在当前标签的导航按钮上。
 - "删除观看记录""移出稍后看"等同样会移除卡片的路径共用该重建方法，逻辑上一并修复，但未逐项实机验证。
+
+## 2026-12-16 发布 v1.1.51
+
+| 项目 | 值 |
+| --- | --- |
+| 应用版本 | 1.1.51（versionCode 10151） |
+| 设备 | JMGO S621，Android 13，1920×1080 |
+| 输入方式 | ADB `input keyevent` 方向键 / OK / MENU、`sendevent /dev/input/event6`（KEY_RIGHT）；不是物理遥控器 |
+
+本次发布包含三项：右键长按 2× 跨集保持并自动连播、快进提示改为半透明胶囊、收藏页取消收藏后留在本页。
+
+### 发布门禁
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| core 单测 | 1 项环境失败 | 340 项中仅既有联网探针 `Ep46DiagTest` 失败：`IOException: 内容请求失败（HTTP 444）`；`core/` 自 v1.1.50 起无改动，v1.1.50 发布记录中同一项失败 |
+| app 单测 | PASS | `:app:testDebugUnitTest` BUILD SUCCESSFUL（`RightHoldTest` 12 项） |
+| 静态检查 | PASS | `:app:lintVitalRelease` BUILD SUCCESSFUL |
+| Release 构建 | PASS | `:app:assembleRelease`、`:app:bundleRelease` BUILD SUCCESSFUL |
+| 版本与签名 | PASS | `aapt2` 读取 `versionName=1.1.51`、`versionCode=10151`；`apksigner` 证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与 v1.1.50 一致 |
+| S621 覆盖安装 | PASS | `install -r` 返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留 |
+| S621 正式包启动 / 播放 | PASS | 强停重启后 `Home displayed cached=true elapsedMs=608`，第 76 集 `Playback first frame ... elapsedMs=3585`，无崩溃 |
+| S621 长按跨集 | PASS | 按住 KEY_RIGHT 约 23 秒：第 77 集播完自动进入第 78 集（`Right hold carried over episode switch: 2.0x` → `Right hold active on episode 78: playback speed 2.0`），松开后 `Right long-press released: playback speed 1.0` |
+| S621 快进提示 | PASS | 按住期间截图：底部居中半透明胶囊「2× 倍速快进 · 松开右键恢复」，位于字幕上方 |
+| S621 取消收藏留在本页 | PASS | 收藏页 MENU → 取消收藏后仍停在收藏页，焦点落在相邻卡片 |
+
+### 未验证
+
+- 物理遥控器操作未验证；本轮设备输入均为 ADB 注入。
+- 长按跨季（本季末集 → 下一季第 1 集）未在实机触发。
+- 收藏夹清空时的焦点落点未验证。
