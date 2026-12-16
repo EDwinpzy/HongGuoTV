@@ -1734,29 +1734,37 @@ DBG rebuild removed tab=0 focus=nav:0#366
 - 长按跨季（本季末集 → 下一季第 1 集）未在实机触发。
 - 收藏夹清空时的焦点落点未验证。
 
-## 2026-12-16 快进提示改为底部居中纯文字
+## 2026-12-16 快进提示改为顶部居中纯文字（v1.1.53）
 
 | 项目 | 值 |
 | --- | --- |
 | 基线 | v1.1.52（versionCode 10152，tag `v1.1.52` / `748f32d`） |
+| 发布版本 | v1.1.53（versionCode 10153） |
 | 设备 | JMGO S621，Android 13，1920×1080，density 320 |
-| 输入方式 | 尚未在设备上验证 |
+| 输入方式 | ADB 注入 `/dev/input/event6`（KEY_RIGHT 106）；未使用物理遥控器 |
 
-用户确认的样式：屏幕底部居中、无底色无描边的纯文字「▶▶ 2× 快进」，白色 96% 加柔和阴影，
-替换 v1.1.51 位于屏幕 68% 高度、水平居中的半透明胶囊。松开右键后的「已恢复 N× 倍速」
-沿用原位置与 1.4 秒淡出；底部控制条（HUD）一显示就立即收起提示，避免两者叠在同一区域。
+样式迭代：
+
+- v1.1.51 的半透明胶囊位于画面 68% 高度，用户认为太显眼。
+- v1.1.52 改为底部居中的纯文字「▶▶ 2× 快进」，无底色无描边，白色 96% 加柔和阴影。
+- S621 实测底部提示会压住偏低字幕（ep780 字幕白字约 y≈957–1025，提示文字约 y≈997–1027），
+  因此按用户要求移到顶部居中。
+
+最终样式保持 15sp 常规字重、无底色无描边、顶部 16dp 边距；松开右键后顶部显示
+「已恢复 N× 倍速」，1.4 秒后淡出；底部 HUD 显示时不再强制清除提示。
 
 ### 验证
 
 | 场景 | 结果 | 证据 |
 | --- | --- | --- |
-| app 单测 / 构建 | PASS | `:app:testDebugUnitTest :app:assembleDebug` BUILD SUCCESSFUL；`aapt2` 读取 `versionCode=10152`、`versionName=1.1.52` |
-| 设备字体含提示字符 | PASS | 从 S621 拉取 `NotoSansCJK-Regular.ttc` 检查：`▶`(U+25B6)、`×`(U+00D7)、`快`、`进` 均有字形，不会显示为方块 |
-| 样式模拟 | PASS | 以 S621 实机截图按 1:1 像素模拟，确认样式后实施；模拟图在主工作区 `.work/speed-hint-mockups/`（不入库） |
-| S621 按住右键提示位置 | NOT_RUN | 另一会话正在该设备上实测 v1.1.52，按项目规则等待其完成后再测 |
-| S621 松开后与控制条不重叠 | NOT_RUN | 同上 |
+| app 单测 / lint / Release 构建 | PASS | `:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL；`aapt2` 读取 `versionCode=10153`、`versionName=1.1.53` |
+| core 单测 | 既有失败（非本次改动） | `:core:test` 341 项中仅 `Ep46DiagTest.probe` 因外部内容接口返回 HTTP 444 失败，另 12 项跳过；`core/` 相对 v1.1.52 无改动 |
+| Release 签名 | PASS | `apksigner` 验证 v2 签名通过，证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与 v1.1.51/52 一致 |
+| S621 覆盖安装 | PASS | `adb install -r` 成功；`dumpsys package` 显示 `versionCode=10153`、`versionName=1.1.53` |
+| S621 按住右键提示位置 | PASS | 18:07:59.942 日志 `Right long-press: playback speed 2x`；按住期间截图显示顶部居中纯文字「▶▶ 2× 快进」，无底色，底部字幕完整可见；提示保持在顶部并跨集继续（18:08:08.894 `Right hold carried over episode switch: 2.0x`，18:08:08.917 `Right hold active on episode 784`） |
+| S621 松开右键恢复 | PASS | 18:08:14.039 日志 `Right long-press released: playback speed 1.0`；松开后截图顶部居中显示「已恢复 1× 倍速」，随后淡出 |
 
-### 未验证
+### 未验证 / 风险
 
-- 未在设备上实测：提示的最终位置、字号观感、阴影强度以及松开后与控制条的衔接。
 - 物理遥控器操作未验证。
+- 顶部提示与顶部第一行弹幕处于同一水平带；本轮播放的剧集弹幕为空，未实测两者叠加观感，但不遮挡底部字幕。
