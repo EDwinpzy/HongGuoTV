@@ -461,7 +461,7 @@ class MainActivity: Activity() {
     private var rightHoldRunnable: Runnable?=null
     /** RIGHT hold: tap seeks +10s, hold plays 2x until release; survives episode switches. */
     private val rightHold=RightHold()
-    /** Translucent floating pill for the fast-forward hint; replaces the opaque system Toast. */
+    /** Quiet bottom-centre text for the fast-forward hint; replaces the opaque system Toast. */
     private var speedHint: TextView?=null
     private val hideSpeedHint=Runnable { fadeOutSpeedHint() }
     private var pendingSeek: Long?=null
@@ -3073,18 +3073,17 @@ class MainActivity: Activity() {
                 setMargins(dp(24),dp(16),dp(24),0)
             })
             // Added last so the fast-forward hint floats above video, danmaku and HUD.
-            speedHint=text("",15f,Color.WHITE).apply {
+            speedHint=text("",15f,Color.argb(245,255,255,255)).apply {
                 gravity=Gravity.CENTER
-                typeface=TvStyle.typeface(true); letterSpacing=.02f
-                setPadding(dp(20),dp(10),dp(20),dp(10))
-                background=TvStyle.shape(this@MainActivity,Color.argb(128,12,12,14),Color.argb(56,255,255,255),22)
+                typeface=TvStyle.typeface(false); letterSpacing=.02f
+                setShadowLayer(dp(3).toFloat(),0f,dp(1).toFloat(),Color.argb(215,0,0,0))
                 visibility=View.GONE
                 isFocusable=false; isClickable=false
                 importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
-            // Sits in the lower third above the subtitle band so it never covers captions.
-            root.addView(speedHint,FrameLayout.LayoutParams(-2,dp(40),Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                topMargin=(resources.displayMetrics.heightPixels*.68f).toInt()
+            // Bottom centre, under the subtitle band: a bare line of text, no box, nothing in the picture.
+            root.addView(speedHint,FrameLayout.LayoutParams(-2,dp(36),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin=dp(16)
             })
         }
         playbackTitle.text=data.series.title
@@ -3770,6 +3769,8 @@ class MainActivity: Activity() {
     }
     private fun showHud() {
         if(screen!="player" || recommendationFeedMode) return
+        // The hint now sits in the bottom band, where the HUD lives: never draw both.
+        clearSpeedHint()
         hud.visibility=View.VISIBLE
         progressBar.visibility=View.VISIBLE
         playerChannelNav?.visibility=View.GONE
@@ -4161,10 +4162,10 @@ class MainActivity: Activity() {
         rightHoldRunnable?.let { main.removeCallbacks(it) }
         rightHoldRunnable=null
     }
-    private fun rightHoldLabel()="${PlaybackSpeed.label(RightHold.SPEED)} 倍速快进 · 松开右键恢复"
+    private fun rightHoldLabel()="▶▶ ${PlaybackSpeed.label(RightHold.SPEED)} 快进"
     /**
-     * Translucent pill floating over the video while fast-forwarding. It stays for
-     * the whole hold (including episode switches) and fades out on release.
+     * Bare text at the bottom centre while fast-forwarding. It stays for the whole
+     * hold (including episode switches) and fades out on release.
      */
     private fun showSpeedHint(label: String) {
         val hint=speedHint ?: return
