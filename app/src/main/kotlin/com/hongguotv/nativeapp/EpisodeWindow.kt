@@ -15,6 +15,37 @@ internal fun episodeWindow(ids: List<String>, current: Int, quality: Int, limit:
 internal fun nextEpisodeToPrepare(window: List<String>, ready: Set<String>, retries: Map<String,Long>, now: Long) =
     window.firstOrNull { it !in ready && now >= (retries[it] ?: 0L) }
 
+/** Keep misses across switches, but allow only one normal playback lookup per next episode. */
+internal class EpisodeRetries {
+    val deadlines = mutableMapOf<String, Long>()
+    private val promoted = mutableSetOf<String>()
+
+    fun switchTo(window: List<String>, hasNext: Boolean = true) {
+        deadlines.keys.retainAll(window.toSet())
+        promoted.retainAll(deadlines.keys)
+        if (hasNext) window.firstOrNull()?.let { if (needsRecovery(it)) deadlines[it] = 0L }
+    }
+
+    fun needsRecovery(key: String) = key in deadlines && key !in promoted
+
+    fun recoverNext(key: String, next: String?) = key == next && needsRecovery(key)
+
+    fun missed(key: String, next: String?, recovery: Boolean, now: Long) {
+        if (recovery) promoted.add(key)
+        val delay = when {
+            key == next && key !in promoted -> 2_000L
+            key in deadlines -> 45_000L
+            else -> 15_000L
+        }
+        deadlines[key] = now + delay
+    }
+
+    fun forget(key: String) {
+        deadlines.remove(key)
+        promoted.remove(key)
+    }
+}
+
 /** A distant download must never postpone an adjacent retry. */
 internal fun episodePrefetchDelay(window: List<String>, ready: Set<String>, retries: Map<String,Long>,
                                   now: Long, nearCount: Int, cooldown: Long): Long =

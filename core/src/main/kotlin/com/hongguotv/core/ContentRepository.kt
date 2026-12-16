@@ -959,37 +959,51 @@ class ContentRepository(
         metadataAhead: List<String> = emptyList(),
         speculative: Boolean = false,
         seriesId: String = "",
-    ): List<StreamInfo> {
+    ): List<StreamInfo> =
+        playbackPlan(id, maxQuality, type, metadataAhead, speculative, seriesId).allTiers
+
+    class PlaybackPlan internal constructor(
+        val primary: List<StreamInfo>,
+        loadAll: () -> List<StreamInfo> = { primary },
+    ) {
+        val allTiers by lazy(loadAll)
+    }
+
+    /** Probe the returned ladder before spending any time on optional web AVC. */
+    fun playbackPlan(
+        id: String,
+        maxQuality: Int = 1080,
+        type: ContentType = ContentType.SHORT,
+        metadataAhead: List<String> = emptyList(),
+        speculative: Boolean = false,
+        seriesId: String = "",
+    ): PlaybackPlan {
         require(EpisodeDirectory.isEpisodeId(id))
         require(metadataAhead.size <= 2 && metadataAhead.all(EpisodeDirectory::isEpisodeId))
-        if (!EpisodeDirectory.isNumeric(id)) {
-            return PlaybackRequestBudget.run(if (speculative) 6_000 else 10_000) {
-                listOf(webFallback.stream(id, maxQuality, type, emptyList(), speculative, seriesId))
-            }
-        }
         return PlaybackRequestBudget.run(if (speculative) 6_000 else 10_000) {
+            if (!EpisodeDirectory.isNumeric(id)) {
+                return@run PlaybackPlan(listOf(webFallback.stream(id, maxQuality, type, emptyList(), speculative, seriesId)))
+            }
             val tiers = streams.ladder(id, maxQuality, type, metadataAhead, speculative, seriesId)
             logger.info("ladder $id: " + tiers.joinToString {
                 "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps"
             })
-            if (tiers.isEmpty() || tiers.any { it.isAvc() } || speculative) return@run tiers
-            // v5 can still return a HEVC-only ladder. Keep one verified full-episode
-            // H264 rendition as the last resort, but stay inside the same request
-            // deadline so a failing website edge cannot add another 45s of waiting.
-            runCatching {
-                val fallback = webFallback.stream(
-                    id,
-                    maxQuality,
-                    type,
-                    metadataAhead,
-                    speculative,
-                    seriesId,
-                )
-                logger.info("web fallback $id: ${fallback.quality}/${fallback.codec}")
-                tiers + fallback
-            }.onFailure {
-                logger.warning("web fallback failed for $id: $it")
-            }.getOrDefault(tiers)
+            if (tiers.isEmpty() || tiers.any { it.isAvc() || it.isFallback } || speculative)
+                return@run PlaybackPlan(tiers)
+
+            // Keep the original deadline even when probes consume part of the budget.
+            val deadline = checkNotNull(PlaybackRequestBudget.deadlineNanos())
+            PlaybackPlan(tiers) {
+                val left = (deadline - System.nanoTime()) / 1_000_000L
+                if (left <= 0 || Thread.currentThread().isInterrupted) tiers
+                else PlaybackRequestBudget.run(left) {
+                    runCatching {
+                        tiers + webFallback.stream(id, maxQuality, type, metadataAhead, speculative, seriesId)
+                    }.onFailure {
+                        logger.warning("web fallback failed for $id: $it")
+                    }.getOrDefault(tiers)
+                }
+            }
         }
     }
 

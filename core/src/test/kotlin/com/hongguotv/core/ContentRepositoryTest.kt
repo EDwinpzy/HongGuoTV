@@ -219,9 +219,14 @@ class ContentRepositoryTest {
             System::currentTimeMillis,
             PlaybackDeviceSession { DeviceRegister.Registered("333", "444") },
         )
-        val tiers=repo.playbackTiers("123", 1080, ContentType.SHORT)
-        assertEquals(listOf("https://example.com/hevc"), tiers.map { it.url })
-        assertTrue(requests.any { it.url.encodedPath=="/api/video/protected/fallback-play-info" })
+        val plan=repo.playbackPlan("123", 1080, ContentType.SHORT)
+        fun fallbackCalls() = requests.count { it.url.encodedPath=="/api/video/protected/fallback-play-info" }
+        assertEquals(listOf("https://example.com/hevc"), plan.primary.map { it.url })
+        assertEquals(0, fallbackCalls())
+        assertEquals(plan.primary, plan.allTiers)
+        assertEquals(1, fallbackCalls())
+        assertEquals(plan.primary, plan.allTiers)
+        assertEquals(1, fallbackCalls())
     }
 
     @Test fun legacyMissingCodecLabelKeepsQualityLimit() {

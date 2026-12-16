@@ -35,7 +35,7 @@ class MainActivity: Activity() {
         const val TAB_RECOMMEND=10
         const val RECOMMENDATION_PAGE_LOOKAHEAD=3
         const val PREFETCH_AHEAD=20
-        const val PREFETCH_NEAR=3
+        const val PREFETCH_NEAR=4 // three upcoming episodes plus the previous slot
         /** Feed rows kept warm behind the playing one (detail + stream). */
         const val PREFETCH_RECOMMEND_ITEMS=2
         const val PREFETCH_COOLDOWN_MS=8_000L
@@ -108,7 +108,8 @@ class MainActivity: Activity() {
     private var prefetchScope: RequestScope?=null
     private var prefetchEpoch=0
     private var activeEpisodeKey: String?=null
-    private val prefetchRetries=mutableMapOf<String,Long>()
+    private val episodeRetries=EpisodeRetries()
+    private val prefetchRetries get()=episodeRetries.deadlines
     private var prefetchNextAt=0L
     private var readySince=0L
     // Verified-downgrade state (upstream 2026-11-14 capability port): the picked tier,
@@ -3016,7 +3017,9 @@ class MainActivity: Activity() {
         }
         attemptedQuality=0; currentTrack=null; currentTier=null; currentTiers=emptyList()
         failureLearnedForAttempt=false; capabilityConfirmedForAttempt=false
-        prefetchRetries.clear(); prefetchNextAt=0
+        val retryWindow=if(recommendationFeedMode) emptyList() else prefetchTargets(data,selectedIndex,playQuality)
+        episodeRetries.switchTo(retryWindow, selectedIndex<data.episodes.lastIndex)
+        prefetchNextAt=0
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if(!reuse) {
             root.removeAllViews(); root.setBackgroundColor(Color.BLACK)
@@ -3468,7 +3471,7 @@ class MainActivity: Activity() {
         stopPrefetch()
         cancelRecommendationStreamPrefetch()
         prunePreparedEpisodes(emptySet())
-        prefetchRetries.clear(); prefetchNextAt=0
+        episodeRetries.switchTo(emptyList()); prefetchNextAt=0
     }
     /**
      * One worker fills adjacent slots first, then throttles distant episodes.
@@ -3490,8 +3493,12 @@ class MainActivity: Activity() {
         val targets=prefetchTargets(data,episodeIndex,quality)
         prunePreparedEpisodes(targets.toSet())
         val key=nextEpisodeToPrepare(targets,preparedEpisodes.keys,prefetchRetries,now) ?: return
+        val next=targets.firstOrNull().takeIf { episodeIndex<data.episodes.lastIndex }
+        val recoverNext=episodeRetries.recoverNext(key,next)
+        // Do not start another long download during the short next-episode retry gap.
+        if(next!=null && key!=next && episodeRetries.needsRecovery(next)) return
         val requiredBuffer=when(targets.indexOf(key)) {
-            0 -> 4_000L
+            0 -> if(recoverNext) PREFETCH_BUFFER_NEAR_MS else 4_000L
             in 1 until PREFETCH_NEAR -> PREFETCH_BUFFER_NEAR_MS
             else -> PREFETCH_BUFFER_FAR_MS
         }
@@ -3513,15 +3520,17 @@ class MainActivity: Activity() {
                 var opened: OpenedStream?=null
                 try {
                     val source=ContentRepository(http)
+                    if(recoverNext) android.util.Log.i("HongguoTV","Next episode recovery episode=${episodePos+1}")
                     opened=scope.run {
-                        openStream(http,source,id,quality,type,
-                            supportsTier={ CodecCapabilities.supports(it) },
-                            metadataAhead=data.episodes.drop(episodePos+1).take(2),
-                            speculative=true,
-                            supportsTrack={ it==null || CodecCapabilities.supports(it) },
-                            learnedFailure={ CodecCapabilities.learnedFailure(it) },
-                            seriesId=data.series.id)
-                            ?: throw java.io.IOException("预加载没有可用清晰度")
+                        PlaybackBudget.run(10_000L) {
+                            openStream(http,source,id,quality,type,
+                                supportsTier={ CodecCapabilities.supports(it) },
+                                metadataAhead=data.episodes.drop(episodePos+1).take(2),
+                                speculative=!recoverNext,
+                                supportsTrack={ it==null || CodecCapabilities.supports(it) },
+                                learnedFailure={ CodecCapabilities.learnedFailure(it) },
+                                seriesId=data.series.id)
+                        } ?: throw java.io.IOException("预加载没有可用清晰度")
                     }
                     // Publish the verified header before filling the 2 MiB prefix.
                     // A switch cancels only the speculative reads. Playback can
@@ -3534,7 +3543,7 @@ class MainActivity: Activity() {
                             preparedEpisodes.putIfAbsent(key,PreparedEpisode(ready,http))!=null) {
                             ready.close(); closeTransport(http)
                         } else {
-                            prefetchRetries.remove(key)
+                            episodeRetries.forget(key)
                             android.util.Log.i("HongguoTV","Prepared episode ${episodePos+1} quality=${quality}P progress=${preparedEpisodes.size}/${targets.size}")
                         }
                     }
@@ -3551,7 +3560,7 @@ class MainActivity: Activity() {
                 if(epoch!=prefetchEpoch) return@post
                 prefetchJob=null; prefetchScope=null
                 val finished=android.os.SystemClock.elapsedRealtime()
-                if(failed) prefetchRetries[key]=finished+15_000L
+                if(failed) episodeRetries.missed(key,next,recoverNext,finished)
                 // Fill the adjacent slots serially, then throttle distant episodes.
                 val delay=episodePrefetchDelay(targets,preparedEpisodes.keys,prefetchRetries,
                     finished,PREFETCH_NEAR,PREFETCH_COOLDOWN_MS)

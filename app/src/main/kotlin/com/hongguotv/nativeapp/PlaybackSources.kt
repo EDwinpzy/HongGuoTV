@@ -180,7 +180,7 @@ private fun openStreamWithinBudget(
     seriesId: String = "",
 ): OpenedStream? {
     val resolveStartedAt=android.os.SystemClock.elapsedRealtime()
-    val ladder = repository.playbackTiers(
+    val plan = repository.playbackPlan(
         id,
         maxQuality,
         type,
@@ -188,13 +188,13 @@ private fun openStreamWithinBudget(
         speculative,
         seriesId,
     )
+    val ladder = plan.primary
     Log.i(
         "HongguoTV",
         "Playback ladder(${android.os.SystemClock.elapsedRealtime()-resolveStartedAt}ms): " + ladder.joinToString {
             "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps"
         },
     )
-    val fallback = ladder.filter { it.isFallback }
     Log.i(
         "HongguoTV",
         "Playback candidates: " + ladder.joinToString {
@@ -251,6 +251,8 @@ private fun openStreamWithinBudget(
     // The website fallback is a continuation source, never proof that the signed
     // primary ladder failed capability checks. Only reach it after every primary
     // candidate was attempted.
+    val allTiers = plan.allTiers
+    val fallback = allTiers.filter { it.isFallback }
     var fallbackError: Exception? = null
     var fallbackDeterministic: PlaybackSourceUnavailableException? = null
     for (tier in fallback.sortedWith(bestFirstTier)) {
@@ -261,7 +263,7 @@ private fun openStreamWithinBudget(
             val track = video.trackInfo()
             if (supportsTrack(track)) {
                 Log.i("HongguoTV", "Playback fallback selected: ${tier.quality}/${track?.width}x${track?.height}")
-                return OpenedStream(video, tier, ladder, track)
+                return OpenedStream(video, tier, allTiers, track)
             }
             video.close()
         } catch (error: Exception) {
@@ -274,7 +276,7 @@ private fun openStreamWithinBudget(
     }
     if (ladder.isNotEmpty()) {
         throwNoOpenedStream(
-            ladder,
+            allTiers,
             primaryDeterministic ?: fallbackDeterministic ?: primaryError ?: fallbackError,
         )
     }

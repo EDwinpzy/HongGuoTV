@@ -7,6 +7,33 @@ import org.junit.Test
 class EpisodeWindowTest {
     private val ids=(1..50).map { it.toString() }
 
+    @Test fun onlyNextMissGetsOneNormalLookupAcrossSwitches() {
+        val retries = EpisodeRetries()
+        retries.missed("818", "817", false, 1000L)
+        assertFalse(retries.recoverNext("818", "817"))
+        assertEquals(16000L, retries.deadlines.getValue("818"))
+        retries.switchTo(listOf("818", "816", "819"))
+        assertEquals(0L, retries.deadlines.getValue("818"))
+        assertTrue(retries.recoverNext("818", "818"))
+        retries.missed("818", "818", true, 2000L)
+        retries.switchTo(listOf("818", "816", "819"))
+        assertFalse(retries.recoverNext("818", "818"))
+        assertEquals(47000L, retries.deadlines.getValue("818"))
+        retries.forget("818")
+        assertTrue(retries.deadlines.isEmpty())
+    }
+
+    @Test fun firstMissRetriesSoonAndDistantMissesBackOff() {
+        val retries = EpisodeRetries()
+        retries.missed("2", "2", false, 1000L)
+        retries.missed("5", "2", false, 1000L)
+        assertEquals(3000L, retries.deadlines.getValue("2"))
+        retries.missed("5", "2", false, 16000L)
+        assertEquals(61000L, retries.deadlines.getValue("5"))
+        retries.switchTo(emptyList())
+        assertTrue(retries.deadlines.isEmpty())
+    }
+
     @Test fun adjacentEpisodesComeFirstWithoutGrowingTheCache() {
         val window=episodeWindow(ids,10,1080,20)
         assertEquals(listOf("12:1080","10:1080","13:1080"),window.take(3))
