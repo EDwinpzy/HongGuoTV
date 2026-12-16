@@ -703,7 +703,13 @@ class ContentRepository(
 
     // ---------- detail (website page) ----------
 
-    fun detail(id: String, type: ContentType = ContentType.SHORT): Detail {
+    fun detail(id: String, type: ContentType = ContentType.SHORT): Detail =
+        resolveDetail(id, type, null)
+
+    fun detail(series: Series, type: ContentType = series.contentType ?: ContentType.SHORT): Detail =
+        resolveDetail(series.id, type, series)
+
+    private fun resolveDetail(id: String, type: ContentType, card: Series?): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
         // The website page + App directory is the primary source: it does not
         // touch the playback identity and returns the complete ordered
@@ -713,7 +719,7 @@ class ContentRepository(
         // registration churn was itself a risk-control signal for playback).
         var webFailure: Exception? = null
         try {
-            return webDetail(id, type)
+            return webDetail(id, type, card)
         } catch (problem: Exception) {
             if (Thread.currentThread().isInterrupted) throw problem
             webFailure = problem
@@ -726,13 +732,15 @@ class ContentRepository(
         }
     }
 
-    private fun webDetail(id: String, type: ContentType): Detail {
-        val data = extractRouter(webTextBounded("$site/detail?series_id=$id"))
-        val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
-        val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
-            .firstOrNull { it.length() > 0 && it.optJSONObject("seriesDetail") != null })
-            ?: throw IOException("剧集详情暂不可用")
-        val o = page.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
+    private fun webDetail(id: String, type: ContentType, card: Series?): Detail {
+        // A script-only page has no metadata. The independent all-items directory
+        // can still supply the ordered IDs for a card we already have.
+        val o = try {
+            webSeries(id)
+        } catch (problem: Exception) {
+            if (card == null || Thread.currentThread().isInterrupted) throw problem
+            return Detail(card, directoryEpisodes(id, 0), type)
+        }
         // The website now exposes only the first few episodes (and only as
         // opaque v1_ tokens). Fetch the complete ordered directory from the App
         // API; if that also fails, keep the playable website tokens so the page
@@ -752,6 +760,15 @@ class ContentRepository(
             o.str("episode_right_text").ifEmpty { if(count>0) "全 $count 集" else "" },
             (0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) })
         return Detail(series, episodes, type)
+    }
+
+    private fun webSeries(id: String): JSONObject {
+        val data = extractRouter(webTextBounded("$site/detail?series_id=$id"))
+        val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
+        val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
+            .firstOrNull { it.length() > 0 && it.optJSONObject("seriesDetail") != null })
+            ?: throw IOException("剧集详情暂不可用")
+        return page.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
     }
 
     /**

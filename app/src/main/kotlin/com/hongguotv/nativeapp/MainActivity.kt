@@ -1087,7 +1087,7 @@ class MainActivity: Activity() {
     }
     private fun recommendationDetail(item: Series): Detail {
         val type=item.contentType ?: ContentType.SHORT
-        val data=library.cachedDetail(item.id)?.takeIf { it.contentType==type } ?: repository.detail(item.id,type)
+        val data=library.cachedDetail(item.id)?.takeIf { it.contentType==type } ?: repository.detail(item,type)
         if(data.episodes.isEmpty()) throw java.io.IOException("推荐没有可播放的集数")
         return data.copy(series=data.series.copy(contentType=type))
     }
@@ -2701,7 +2701,7 @@ class MainActivity: Activity() {
     private fun refreshDetailInBackground(series: Series) {
         val ticket=generation
         io.submit {
-            val fresh=runCatching { repository.detail(series.id,series.contentType ?: tabContentType()) }.getOrNull()
+            val fresh=runCatching { repository.detail(series,series.contentType ?: tabContentType()) }.getOrNull()
             fresh?.let { library.cacheDetail(it) }
             main.post {
                 if(fresh!=null && !isDestroyed && generation==ticket && screen=="detail" && detail?.series?.id==series.id) {
@@ -2723,7 +2723,7 @@ class MainActivity: Activity() {
             body.addView(text("正在获取剧集…",18f).apply { typeface=TvStyle.typeface(true); setPadding(0,dp(20),0,dp(6)) },lp(-2,-2))
             body.addView(TvLoadingUi.inline(this,""),lp(-2,-2))
         }
-        work({ repository.detail(series.id,series.contentType ?: tabContentType()) }, { result ->
+        work({ repository.detail(series,series.contentType ?: tabContentType()) }, { result ->
             library.cacheDetail(result)
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(series.id)
@@ -3977,7 +3977,7 @@ class MainActivity: Activity() {
         nextSeasonJob=relatedWorker.submit {
             val outcome=runCatching {
                 val work=RelatedWorks.nextSeason(data.series,repository.related(seriesId))
-                work?.let { repository.detail(it.series.id,contentType) }
+                work?.let { repository.detail(it.series,contentType) }
             }
             if(Thread.currentThread().isInterrupted) return@submit
             main.post {

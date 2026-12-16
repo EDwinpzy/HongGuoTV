@@ -445,6 +445,29 @@ class ContentRepositoryTest {
         assertEquals(listOf("111","222"),result.episodes)
     }
 
+    @Test fun scriptOnlyDetailUsesCardAndIndependentDirectory() {
+        val card=Series("123","第二季","cover",contentType=ContentType.COMIC)
+        val repo=repository { request ->
+            when(request.url.encodedPath) {
+                "/detail" -> "<html><script>var glb</script></html>"
+                "/reading/bookapi/directory/all_items/v/" -> {
+                    assertEquals(card.id,request.url.queryParameter("book_id"))
+                    """{"code":0,"data":{"item_data_list":[{"item_id":"222"},{"item_id":"111"}]}}"""
+                }
+                else -> error("unexpected request")
+            }
+        }
+        assertEquals(Detail(card,listOf("222","111"),ContentType.COMIC),repo.detail(card))
+    }
+
+    @Test fun missingMetadataDoesNotAcceptDuplicateDirectoryIds() {
+        val repo=repository { request ->
+            if(request.url.encodedPath=="/detail") "<script>_ROUTER_DATA={};</script>"
+            else """{"code":0,"data":{"item_data_list":[{"item_id":"111"},{"item_id":"111"}]}}"""
+        }
+        assertThrows(IOException::class.java) { repo.detail(Series("123","第二季")) }
+    }
+
     @Test fun detailRejectsDuplicateEpisodes() {
         val repo=repository { request ->
             """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"123","series_name":"测试","vid_list":["111","111"]}}}};</script>"""
