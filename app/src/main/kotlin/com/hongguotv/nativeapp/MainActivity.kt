@@ -461,7 +461,7 @@ class MainActivity: Activity() {
     private var rightHoldRunnable: Runnable?=null
     /** RIGHT hold: tap seeks +10s, hold plays 2x until release; survives episode switches. */
     private val rightHold=RightHold()
-    /** Quiet bottom-centre text for the fast-forward hint; replaces the opaque system Toast. */
+    /** Quiet top-centre text for the fast-forward hint; replaces the opaque system Toast. */
     private var speedHint: TextView?=null
     private val hideSpeedHint=Runnable { fadeOutSpeedHint() }
     private var pendingSeek: Long?=null
@@ -3081,9 +3081,10 @@ class MainActivity: Activity() {
                 isFocusable=false; isClickable=false
                 importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
-            // Bottom centre, under the subtitle band: a bare line of text, no box, nothing in the picture.
-            root.addView(speedHint,FrameLayout.LayoutParams(-2,dp(36),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                bottomMargin=dp(16)
+            // Top centre: a bare line of text, no box. Subtitles sit low on some
+            // episodes and covered the hint when it lived in the bottom band.
+            root.addView(speedHint,FrameLayout.LayoutParams(-2,dp(36),Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin=dp(16)
             })
         }
         playbackTitle.text=data.series.title
@@ -3769,8 +3770,6 @@ class MainActivity: Activity() {
     }
     private fun showHud() {
         if(screen!="player" || recommendationFeedMode) return
-        // The hint now sits in the bottom band, where the HUD lives: never draw both.
-        clearSpeedHint()
         hud.visibility=View.VISIBLE
         progressBar.visibility=View.VISIBLE
         playerChannelNav?.visibility=View.GONE
@@ -4164,7 +4163,7 @@ class MainActivity: Activity() {
     }
     private fun rightHoldLabel()="▶▶ ${PlaybackSpeed.label(RightHold.SPEED)} 快进"
     /**
-     * Bare text at the bottom centre while fast-forwarding. It stays for the whole
+     * Bare text at the top centre while fast-forwarding. It stays for the whole
      * hold (including episode switches) and fades out on release.
      */
     private fun showSpeedHint(label: String) {
