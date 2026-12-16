@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package com.hongguotv.nativeapp
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class EpisodeWindowTest {
+    private val ids=(1..50).map { it.toString() }
+
+    @Test fun adjacentEpisodesComeFirstWithoutGrowingTheCache() {
+        val window=episodeWindow(ids,10,1080,20)
+        assertEquals(listOf("12:1080","10:1080","13:1080"),window.take(3))
+        assertEquals(20,window.distinct().size)
+        assertFalse("11:1080" in window)
+        assertEquals("30:1080",window.last())
+    }
+
+    @Test fun forwardBackAndQualityChange() {
+        val ready=episodeWindow(ids,0,720,20).toMutableSet()
+        assertTrue(ready.remove("2:720"))
+        ready.add("1:720")
+        ready.retainAll(episodeWindow(ids,1,720,20).toSet())
+        assertTrue(ready.remove("1:720"))
+        assertEquals("2:1080",nextEpisodeToPrepare(episodeWindow(ids,0,1080,20),ready,emptyMap(),0))
+        assertEquals(listOf("49:720"),episodeWindow(ids,49,720,20))
+        assertTrue(episodeWindow(listOf("1"),0,720,20).isEmpty())
+    }
+
+    @Test fun oneSlowEpisodeDoesNotBlockTheOtherDirection() {
+        val window=episodeWindow(ids,1,720,20)
+        val retry=mapOf("3:720" to 15000L)
+        assertEquals("1:720",nextEpisodeToPrepare(window,emptySet(),retry,14999))
+        assertEquals("3:720",nextEpisodeToPrepare(window,emptySet(),retry,15000))
+        assertNull(nextEpisodeToPrepare(window,window.toSet(),retry,15000))
+    }
+
+    @Test fun onlyDistantSlotsWaitForTheFullCooldown() {
+        val window=episodeWindow(ids,1,720,20)
+        fun delay(ready: Set<String>, retries: Map<String,Long> = emptyMap()) =
+            episodePrefetchDelay(window,ready,retries,12000,3,8000)
+        assertEquals(0L,delay(setOf("3:720")))
+        assertEquals(0L,delay(setOf("3:720","1:720")))
+        assertEquals(3000L,delay(setOf("1:720","4:720"),mapOf("3:720" to 15000L)))
+        assertEquals(8000L,delay(window.take(3).toSet()))
+    }
+}

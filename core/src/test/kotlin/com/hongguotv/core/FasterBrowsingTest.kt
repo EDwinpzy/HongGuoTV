@@ -140,6 +140,51 @@ class FasterBrowsingTest {
         } finally { server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
     }
 
+    @Test fun switchingDuringSlowWarmKeepsTheHeaderPlayable() {
+        val head=be32(16)+"ftypisom0000".toByteArray()+be32(8)+"moov".toByteArray()
+        val data=head+ByteArray(3*1024*1024-head.size)
+        val waiting=java.util.concurrent.CountDownLatch(1)
+        val release=java.util.concurrent.CountDownLatch(1)
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/video") { exchange ->
+            val (start,end)=exchange.requestHeaders.getFirst("Range").removePrefix("bytes=").split('-').map(String::toInt)
+            if(start>0) {
+                waiting.countDown()
+                release.await(5,java.util.concurrent.TimeUnit.SECONDS)
+            }
+            exchange.responseHeaders.add("Content-Range","bytes $start-$end/${data.size}")
+            exchange.sendResponseHeaders(206,(end-start+1).toLong())
+            exchange.responseBody.use { it.write(data,start,end-start+1) }
+        }
+        server.start()
+        val client=OkHttpClient()
+        val worker=java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            RemoteVideo(client,StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"720P")).use { video ->
+                video.prepare()
+                val scope=RequestScope()
+                val warm=worker.submit { scope.run { video.warmForPlayback() } }
+                assertTrue(waiting.await(3,java.util.concurrent.TimeUnit.SECONDS))
+                assertArrayEquals(head,video.readBlock(0,head.size))
+                assertFalse(warm.isDone)
+                scope.cancel()
+                assertThrows(java.util.concurrent.ExecutionException::class.java) {
+                    warm.get(2,java.util.concurrent.TimeUnit.SECONDS)
+                }
+                assertFalse(video.warmed)
+                release.countDown()
+                assertArrayEquals(head,video.readBlock(0,head.size))
+                assertArrayEquals(ByteArray(32),video.readBlock(262144,32))
+            }
+        } finally {
+            release.countDown()
+            worker.shutdownNow()
+            server.stop(0)
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdownNow()
+        }
+    }
+
     @Test fun warmDoesNotMarkTheStreamWarmedForPlayback() {
         fun box(type: String,body: ByteArray)=be32(body.size+8)+type.toByteArray()+body
         val head=box("ftyp","isom0000".toByteArray())+box("moov",byteArrayOf())

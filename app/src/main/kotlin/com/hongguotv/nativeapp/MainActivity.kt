@@ -107,8 +107,8 @@ class MainActivity: Activity() {
     private var prefetchJob: java.util.concurrent.Future<*>?=null
     private var prefetchScope: RequestScope?=null
     private var prefetchEpoch=0
-    private var prefetchPlan=""
-    private var prefetchRetryAt=0L
+    private var activeEpisodeKey: String?=null
+    private val prefetchRetries=mutableMapOf<String,Long>()
     private var prefetchNextAt=0L
     private var readySince=0L
     // Verified-downgrade state (upstream 2026-11-14 capability port): the picked tier,
@@ -2988,6 +2988,16 @@ class MainActivity: Activity() {
         } else releasePlayer(keepRightHold=true)
         val previousVideo=video
         val previousHttp=playbackHttp
+        // Keep the actual stream identity across rapid switches, even when an
+        // intermediate request never opened. The old DataSource owns its own reads.
+        val previousKey=activeEpisodeKey
+        val previousTier=currentTier
+        val previousStream=if(reuse && !recommendationFeedMode && playbackReady &&
+            previousVideo!=null && previousTier!=null && previousKey!=null &&
+            previousKey in prefetchTargets(data,selectedIndex,playQuality))
+            PreparedEpisode(OpenedStream(previousVideo,previousTier,currentTiers,currentTrack),previousHttp)
+        else null
+        activeEpisodeKey=null
         artwork.cancelPage(clearMemory=true)
         var firstReady=true; var firstFrame=true
         if(!recovering) recovery.reset()
@@ -3006,7 +3016,7 @@ class MainActivity: Activity() {
         }
         attemptedQuality=0; currentTrack=null; currentTier=null; currentTiers=emptyList()
         failureLearnedForAttempt=false; capabilityConfirmedForAttempt=false
-        prefetchRetryAt=0; prefetchNextAt=0
+        prefetchRetries.clear(); prefetchNextAt=0
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if(!reuse) {
             root.removeAllViews(); root.setBackgroundColor(Color.BLACK)
@@ -3135,6 +3145,7 @@ class MainActivity: Activity() {
             }
             val remote=opened.video
             video=remote
+            activeEpisodeKey=if(recommendationFeedMode || autoDowngrade || qualityOverride!=null) null else selectedKey
             playbackHttp=prepared?.http
             quality=when {
                 opened.info.isFallback -> "${opened.info.quality}（网页兜底）"
@@ -3269,6 +3280,7 @@ class MainActivity: Activity() {
                         }
                         if(firstReady) { firstReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
                         if(episodeIndex==data.episodes.lastIndex) prefetchNextSeason(data)
+                        if(!recommendationFeedMode) main.post { prefetchAhead() }
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
                     if(state==Player.STATE_BUFFERING) {
@@ -3348,8 +3360,13 @@ class MainActivity: Activity() {
             p.prepare()
             // The new source owns the surface now. Only then detach the previous
             // stream; until this point its decoded frame stayed visible on screen.
-            previousVideo?.close()
-            closeTransport(previousHttp)
+            if(previousStream!=null && previousKey!=null && foreground &&
+                preparedEpisodes.putIfAbsent(previousKey,previousStream)==null) {
+                prunePreparedEpisodes(prefetchTargets(data,selectedIndex,playQuality).toSet())
+            } else {
+                previousVideo?.close()
+                closeTransport(previousHttp)
+            }
         }
         val onFailed: (Throwable)->Unit={ problem ->
             video=null; playbackHttp=null
@@ -3431,12 +3448,11 @@ class MainActivity: Activity() {
         replacement.player=player
     }
     private fun prefetchTargets(data: Detail,index: Int,quality: Int): List<String> =
-        data.episodes.drop(index+1).take(PREFETCH_AHEAD).map { prefetchKey(it,quality) }
+        episodeWindow(data.episodes,index,quality,PREFETCH_AHEAD)
     private fun stopPrefetch() {
         prefetchEpoch++
         prefetchScope?.cancel(); prefetchScope=null
         prefetchJob?.cancel(true); prefetchJob=null
-        prefetchPlan=""
     }
     private fun prunePreparedEpisodes(keep: Set<String>) {
         val iterator=preparedEpisodes.entries.iterator()
@@ -3452,13 +3468,11 @@ class MainActivity: Activity() {
         stopPrefetch()
         cancelRecommendationStreamPrefetch()
         prunePreparedEpisodes(emptySet())
-        prefetchRetryAt=0; prefetchNextAt=0
+        prefetchRetries.clear(); prefetchNextAt=0
     }
     /**
-     * Keep a rolling window of up to 20 upcoming episodes warm on one background lane.
-     * Only one stream is opened per idle tick: filling the whole window in one burst
-     * competes with playback bandwidth. The lane pauses while the active episode is
-     * buffering; each item owns its transport until playEpisode() claims it.
+     * One worker fills adjacent slots first, then throttles distant episodes.
+     * Each stream owns its transport until playback claims it.
      */
     private fun prefetchAhead() {
         if(recommendationFeedMode) return
@@ -3468,30 +3482,24 @@ class MainActivity: Activity() {
         if(library.filterPortrait && data.series.id in library.portraitIds()) return
         val p=player ?: return
         if(screen!="player" || !foreground || playError || sleepStopped || !playbackReady) return
-        if(p.playbackState==Player.STATE_BUFFERING) return
-        if(prefetchJob?.isDone==false) return
+        if(p.playbackState!=Player.STATE_READY || prefetchJob!=null) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
         val now=android.os.SystemClock.elapsedRealtime()
-        // Drop the 2s idle wait: the first speculative stream only reads the MP4
-        // header plus one block, and the 10s/25s buffer gate below already keeps
-        // it from competing with a still-filling current episode.
         if(now<prefetchNextAt || readySince==0L) return
         val quality=library.maxQuality
         val targets=prefetchTargets(data,episodeIndex,quality)
-        if(targets.isEmpty()) { prefetchRetryAt=0; return }
         prunePreparedEpisodes(targets.toSet())
-        val key=targets.firstOrNull { it !in preparedEpisodes }
-        if(key==null) { prefetchRetryAt=0; return }
-        val nearReady=targets.take(PREFETCH_NEAR).count { it in preparedEpisodes }
-        val requiredBuffer=if(nearReady<PREFETCH_NEAR) PREFETCH_BUFFER_NEAR_MS else PREFETCH_BUFFER_FAR_MS
+        val key=nextEpisodeToPrepare(targets,preparedEpisodes.keys,prefetchRetries,now) ?: return
+        val requiredBuffer=when(targets.indexOf(key)) {
+            0 -> 4_000L
+            in 1 until PREFETCH_NEAR -> PREFETCH_BUFFER_NEAR_MS
+            else -> PREFETCH_BUFFER_FAR_MS
+        }
         if(!canSparePlaybackBandwidth(p,requiredBuffer)) return
-        val plan=key
-        if(plan==prefetchPlan && prefetchRetryAt>now) return
         val epoch=++prefetchEpoch
         val startIndex=episodeIndex
         val type=data.contentType
         val scope=RequestScope(); prefetchScope=scope
-        prefetchPlan=plan
         prefetchJob=prefetchWorker.submit {
             var failed=false
             val id=key.substringBeforeLast(':')
@@ -3515,49 +3523,40 @@ class MainActivity: Activity() {
                             seriesId=data.series.id)
                             ?: throw java.io.IOException("预加载没有可用清晰度")
                     }
-                    // openStream() only caches the MP4 header + 256KB, which is not
-                    // enough for the decoder to reach its first frame: every 256KB
-                    // block beyond that is one more CDN round trip on the switch
-                    // path. Warm to 2MB in the background instead so a prepared
-                    // episode starts from memory. A warm failure is not fatal: the
-                    // header is still prepared and the stream remains playable.
-                    runCatching { scope.run { opened?.video?.warmForPlayback() } }
+                    // Publish the verified header before filling the 2 MiB prefix.
+                    // A switch cancels only the speculative reads. Playback can
+                    // already consume the volatile prefix with its own read scope.
                     val ready=opened
                     opened=null
                     val scheduled=main.post {
-                        val current=detail
-                        if(epoch!=prefetchEpoch || screen!="player" || current!==data || episodeIndex!=startIndex || key !in prefetchTargets(data,startIndex,quality)) {
-                            ready.close(); closeTransport(http)
-                        } else if(preparedEpisodes.putIfAbsent(key,PreparedEpisode(ready,http))!=null) {
+                        if(epoch!=prefetchEpoch || screen!="player" || detail!==data ||
+                            episodeIndex!=startIndex || library.maxQuality!=quality ||
+                            preparedEpisodes.putIfAbsent(key,PreparedEpisode(ready,http))!=null) {
                             ready.close(); closeTransport(http)
                         } else {
-                            prefetchRetryAt=0
-                            prunePreparedEpisodes(prefetchTargets(data,episodeIndex,quality).toSet())
-                            val window=prefetchTargets(data,episodeIndex,quality)
-                            val readyCount=window.count { it in preparedEpisodes }
-                            prefetchNextAt=android.os.SystemClock.elapsedRealtime()+PREFETCH_COOLDOWN_MS
-                            android.util.Log.i(
-                                "HongguoTV",
-                                "Prepared episode ${episodePos+1} quality=${quality}P progress=$readyCount/${window.size}",
-                            )
+                            prefetchRetries.remove(key)
+                            android.util.Log.i("HongguoTV","Prepared episode ${episodePos+1} quality=${quality}P progress=${preparedEpisodes.size}/${targets.size}")
                         }
                     }
-                    if(!scheduled) { ready.close(); closeTransport(http) }
+                    if(scheduled) runCatching { scope.run { ready.video.warmForPlayback() } }
+                    else { ready.close(); closeTransport(http) }
                 } catch(e: Exception) {
                     failed=true
+                    if(!Thread.currentThread().isInterrupted) android.util.Log.i(
+                        "HongguoTV","Episode prefetch missed episode=${episodePos+1} reason=${e.javaClass.simpleName}")
                     opened?.close(); closeTransport(http)
                 }
             }
             main.post {
                 if(epoch!=prefetchEpoch) return@post
                 prefetchJob=null; prefetchScope=null
-                if(failed) {
-                    prefetchRetryAt=android.os.SystemClock.elapsedRealtime()+15_000
-                    prefetchNextAt=prefetchRetryAt
-                } else {
-                    prefetchPlan=""
-                    prefetchRetryAt=0
-                }
+                val finished=android.os.SystemClock.elapsedRealtime()
+                if(failed) prefetchRetries[key]=finished+15_000L
+                // Fill the adjacent slots serially, then throttle distant episodes.
+                val delay=episodePrefetchDelay(targets,preparedEpisodes.keys,prefetchRetries,
+                    finished,PREFETCH_NEAR,PREFETCH_COOLDOWN_MS)
+                prefetchNextAt=finished+delay
+                if(delay==0L) prefetchAhead()
             }
         }
     }
@@ -4657,6 +4656,7 @@ class MainActivity: Activity() {
         playerListener?.let { player?.removeListener(it) }; playerListener=null
         analyticsListener?.let { player?.removeAnalyticsListener(it) }; analyticsListener=null
         playbackPoster?.animate()?.cancel(); playbackPoster=null
+        activeEpisodeKey=null
         video?.close(); video=null; playerView?.player=null; playerView=null; stopDanmakuFetch(); danmakuOverlay?.shutdown(); danmakuOverlay=null; player?.release(); player=null; playbackReady=false; playbackSpinner=null; transportPlay=null; sleepButton=null
         playerChannelNav=null; playerChannelButtons.clear()
         closeTransport(playbackHttp); playbackHttp=null
