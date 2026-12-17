@@ -179,6 +179,37 @@ class MobilePlaybackStreamSourceTest {
         assertTrue(spareUsed)
     }
 
+    @Test
+    fun speculativeMissDoesNotIssueAnUnusedSpareRequest() {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            calls.incrementAndGet()
+            response(chain.request(), "")
+        }.build()
+        session.profile(http)
+        val source = MobilePlaybackStreamSource(http, session, { now }, signer)
+        val failure = runCatching { source.ladder(episode, 1080, ContentType.SHORT, speculative = true) }
+        assertTrue(failure.exceptionOrNull() is EmptyPlaybackResponseException)
+        assertEquals(2, calls.get())
+    }
+
+    @Test
+    fun recentTabSuccessAvoidsEmptyPostUntilExpiry() {
+        val methods = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var time = now
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            methods.add(request.method)
+            response(request, if (request.method == "GET") tabResponse() else "")
+        }.build()
+        val source = MobilePlaybackStreamSource(http, session, { time }, signer)
+        repeat(2) { source.ladder(episode, 1080, ContentType.SHORT) }
+        assertEquals(listOf("POST", "GET", "GET"), methods)
+        time += 60_001
+        source.ladder(episode, 1080, ContentType.SHORT)
+        assertEquals(listOf("POST", "GET"), methods.takeLast(2))
+    }
+
     private fun tabResponse(): String = JSONObject()
         .put("code", 0)
         .put(

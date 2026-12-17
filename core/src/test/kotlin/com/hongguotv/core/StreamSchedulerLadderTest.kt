@@ -47,6 +47,30 @@ class StreamSchedulerLadderTest {
     private val preview = StreamInfo("https://site/video/public/123/360p.mp4", null, "360P")
 
     @Test
+    fun recentBatchWinGetsBoundedPriorityAndCanFallBack() {
+        val mobile = ScriptedSource("mobile-v5", mutableListOf(
+            { throw EmptyPlaybackResponseException("miss") }, { listOf(hd) }, { listOf(hd) }
+        ))
+        val batch = ScriptedSource("multi-video-model", mutableListOf(
+            { listOf(hd) },
+            { listOf(hd) },
+            {
+                assertTrue(PlaybackRequestBudget.remainingMillis()!! <= 3000L)
+                throw IOException("failed")
+            },
+        ))
+        val scheduler = StreamScheduler(listOf(mobile, batch))
+        scheduler.ladder("123", 1080, ContentType.SHORT)
+        scheduler.ladder("124", 1080, ContentType.SHORT, speculative = true)
+        assertEquals(1, batch.calls)
+        assertEquals(listOf(hd), scheduler.ladder("125", 1080, ContentType.SHORT))
+        assertEquals(2, mobile.calls)
+        assertEquals(listOf(hd), scheduler.ladder("126", 1080, ContentType.SHORT))
+        assertEquals(3, batch.calls)
+        assertEquals(3, mobile.calls)
+    }
+
+    @Test
     fun retriesTransientEmptyAnswersOnFreshIdentities() {
         val signed = ScriptedSource("app-api", mutableListOf(
             { throw AppApiEmptyResponseException() },

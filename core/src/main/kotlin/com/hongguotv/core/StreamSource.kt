@@ -105,6 +105,13 @@ interface StreamSource {
  */
 internal class StreamScheduler(private val sources: List<StreamSource>) {
     private val log = java.util.logging.Logger.getLogger("com.hongguotv.core.stream")
+    private val batchedModels = sources.filterIsInstance<MultiVideoModelStreamSource>().firstOrNull()
+    @Volatile private var preferBatchUntil = 0L
+
+    private val batchFirst = if (sources.getOrNull(0)?.name == "mobile-v5" &&
+        sources.getOrNull(1)?.name == "multi-video-model") {
+        listOf(sources[1], sources[0]) + sources.drop(2)
+    } else null
 
     /**
      * One refresh is enough to prove whether the anonymous identity is the problem.
@@ -170,13 +177,18 @@ internal class StreamScheduler(private val sources: List<StreamSource>) {
     ): List<StreamInfo> = PlaybackRequestBudget.run(
         if (speculative) SPECULATIVE_BUDGET_MS else FOREGROUND_BUDGET_MS
     ) {
+        batchedModels?.cachedLadder(id)?.let { return it }
         var refreshes = 0
         while (true) {
             var last: IOException? = null
             var lastRecoverable = false
             var deterministic: PlaybackSourceUnavailableException? = null
             var recoverable = false
-            for (source in sources) {
+            val deadline = preferBatchUntil
+            val preferBatch = !speculative && refreshes == 0 && batchFirst != null &&
+                deadline != 0L && deadline - System.nanoTime() > 0L
+            val order = if (preferBatch) checkNotNull(batchFirst) else sources
+            for ((index, source) in order.withIndex()) {
                 // Capability-first playback must stay on the SIGNED App API channels
                 // (2026-11-14). The website's 360p channel serves a 10-second PREVIEW
                 // clip for many episodes (mvhd duration 10.0s / 514KB) while the signed
@@ -189,15 +201,23 @@ internal class StreamScheduler(private val sources: List<StreamSource>) {
                 // after the signed identity refresh has been exhausted.
                 if (source.name == "public-mp4" && refreshes == 0) continue
                 try {
-                    val tiers = source.ladder(
-                        id,
-                        maxQuality,
-                        type,
-                        metadataAhead,
-                        speculative,
-                        seriesId,
-                    )
-                    if (tiers.isNotEmpty()) return tiers
+                    val preferred = preferBatch && index == 0
+                    val tiers = if (preferred) {
+                        preferBatchUntil = 0L
+                        PlaybackRequestBudget.run(3_000L) {
+                            source.ladder(id, maxQuality, type, metadataAhead, speculative, seriesId)
+                        }
+                    } else source.ladder(id, maxQuality, type, metadataAhead, speculative, seriesId)
+                    if (tiers.isNotEmpty()) {
+                        if (!speculative) {
+                            preferBatchUntil = when {
+                                preferred -> deadline
+                                source.name == "multi-video-model" -> System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30)
+                                else -> 0L
+                            }
+                        }
+                        return tiers
+                    }
                 } catch (e: IOException) {
                     if (source.name == "public-mp4") {
                         // The public URL is an opportunistic last resort, not proof

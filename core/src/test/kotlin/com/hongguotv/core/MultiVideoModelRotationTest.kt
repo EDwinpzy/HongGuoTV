@@ -188,6 +188,20 @@ class MultiVideoModelRotationTest {
     }
 
     @Test
+    fun schedulerUsesBatchedModelBeforeCallingTheNetwork() {
+        val id = "7799000111222333444"
+        val model = JSONObject(mixedModel()).getJSONObject("video_info").getJSONObject("data")
+        val map = JSONObject().put(id, JSONObject().put("video_model", model))
+        UpcomingModelCache.shared.store(map, listOf("123", id))
+        val http = OkHttpClient.Builder().addInterceptor { throw AssertionError("Unexpected network request") }.build()
+        val session = PlaybackDeviceSession { throw AssertionError("Unexpected registration") }
+        val scheduler = StreamScheduler(listOf(MobilePlaybackStreamSource(http, session), source(http, session)))
+        val tiers = scheduler.ladder(id, 1080, ContentType.SHORT)
+        assertEquals("https://example.test/h265-video", tiers.single().url)
+        assertEquals(null, UpcomingModelCache.shared.claim(id))
+    }
+
+    @Test
     fun mixedCodecsSkipTheCompatRequest() {
         val fallbackRequests = java.util.concurrent.CopyOnWriteArrayList<Request>()
         val http = OkHttpClient.Builder()

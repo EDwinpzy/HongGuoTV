@@ -30,6 +30,31 @@ internal fun episodeWindow(ids: List<String>, current: Int, quality: Int, limit:
 internal fun nextEpisodeToPrepare(window: List<String>, ready: Set<String>, retries: Map<String,Long>, now: Long) =
     window.firstOrNull { it !in ready && now >= (retries[it] ?: 0L) }
 
+internal class PrefetchBackoff {
+    private var misses = 0
+    private var retryAt = 0L
+
+    fun allows(now: Long, urgent: Boolean) = urgent || now >= retryAt
+
+    fun record(success: Boolean, now: Long): Long {
+        if (success) {
+            misses = 0
+            retryAt = 0L
+            return 0L
+        }
+        misses = (misses + 1).coerceAtMost(5)
+        val delay = when (misses) {
+            1 -> 0L
+            2 -> 60_000L
+            3 -> 120_000L
+            4 -> 240_000L
+            else -> 300_000L
+        }
+        retryAt = now + delay
+        return delay
+    }
+}
+
 /** Keep misses across switches, but allow only one normal playback lookup per next episode. */
 internal class EpisodeRetries {
     val deadlines = mutableMapOf<String, Long>()

@@ -113,6 +113,7 @@ class MainActivity: Activity() {
     private var prefetchEpoch=0
     private var activeEpisodeKey: String?=null
     private val episodeRetries=EpisodeRetries()
+    private val prefetchBackoff=PrefetchBackoff()
     private val prefetchRetries get()=episodeRetries.deadlines
     private var prefetchNextAt=0L
     private var readySince=0L
@@ -1245,9 +1246,12 @@ class MainActivity: Activity() {
         val keys=window.mapNotNullTo(mutableSetOf(),::recommendationStreamKey)
         recommendationRetries.keys.retainAll(keys)
         prunePreparedEpisodes(keys)
+        val current=player ?: return
+        if(!playbackReady || !current.isPlaying || !canSparePlaybackBandwidth(current,PREFETCH_RECOMMEND_BUFFER_MS)) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
         val now=android.os.SystemClock.elapsedRealtime()
-        for(index in window) {
+        val extend=prefetchBackoff.allows(now,false) && canSparePlaybackBandwidth(current,PREFETCH_BUFFER_FAR_MS)
+        for(index in if(extend) window else window.take(PREFETCH_NEAR)) {
             if(recommendationFeedDetailJobs.size>=2) break
             if(now>=(detailRetries[recommendationFeedItems[index].id] ?: 0L)) prefetchRecommendationFeedItem(index)
         }
@@ -1292,7 +1296,7 @@ class MainActivity: Activity() {
         if(!recommendationFeedMode || screen!="player" || !foreground || playError || sleepStopped) return
         val p=player ?: return
         val now=android.os.SystemClock.elapsedRealtime()
-        if(!playbackReady || p.playbackState!=Player.STATE_READY || now<prefetchNextAt) return
+        if(!playbackReady || !p.isPlaying || now<prefetchNextAt) return
         if(!canSparePlaybackBandwidth(p,PREFETCH_RECOMMEND_BUFFER_MS)) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
         prefetchRecommendationFeedWindow()
@@ -1309,7 +1313,8 @@ class MainActivity: Activity() {
         if(recommendationStreamJob!=null) return
         val nextIndex=window.firstOrNull { index ->
             val key=recommendationStreamKey(index)
-            key!=null && key !in preparedEpisodes && now>=(recommendationRetries[key] ?: 0L)
+            key!=null && key !in preparedEpisodes && now>=(recommendationRetries[key] ?: 0L) &&
+                prefetchBackoff.allows(now,index==adjacent && key !in recommendationRetries)
         } ?: return
         val distant=window.indexOf(nextIndex)>=PREFETCH_NEAR
         if(distant && !canSparePlaybackBandwidth(p,PREFETCH_BUFFER_FAR_MS)) return
@@ -1369,7 +1374,7 @@ class MainActivity: Activity() {
                 }
                 if(!scheduled) { ready.close(); closeTransport(http) }
                 else if(!ready.blockedByRecommendationOrientation(filterPortrait)) {
-                    runCatching { scope.run { ready.video.warmForPlayback() } }
+                    runCatching { scope.run { warmPrefetch(ready.video,distant) } }
                 }
             } catch(e: Exception) {
                 opened?.close(); closeTransport(http)
@@ -1379,6 +1384,7 @@ class MainActivity: Activity() {
                     if(epoch!=recommendationStreamEpoch) return@post
                     recommendationStreamJob=null; recommendationStreamScope=null
                     pendingRecommendation=null
+                    recordPrefetch(succeeded)
                     if(!succeeded) {
                         recommendationRetries[key]=android.os.SystemClock.elapsedRealtime()+15_000L
                         if(pending.deliver(null)) return@post
@@ -3574,7 +3580,7 @@ class MainActivity: Activity() {
         val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
         val load=object: DefaultLoadControl(
             androidx.media3.exoplayer.upstream.DefaultAllocator(true,C.DEFAULT_BUFFER_SEGMENT_SIZE),
-            20000,40000,1000,4000,24*1024*1024,
+            20000,40000,500,4000,24*1024*1024,
             DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS,DEFAULT_BACK_BUFFER_DURATION_MS,
             DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME
         ) {
@@ -3644,10 +3650,13 @@ class MainActivity: Activity() {
         prunePreparedEpisodes(emptySet())
         episodeRetries.switchTo(emptyList()); prefetchNextAt=0
     }
-    /**
-     * One worker fills adjacent slots first, then throttles distant episodes.
-     * Each stream owns its transport until playback claims it.
-     */
+    private fun recordPrefetch(success: Boolean) {
+        val delay=prefetchBackoff.record(success,android.os.SystemClock.elapsedRealtime())
+        if(delay>0) android.util.Log.i("HongguoTV","Background prefetch paused after misses delayMs=$delay")
+    }
+    private fun warmPrefetch(remote: RemoteVideo,distant: Boolean) {
+        if(distant) remote.warmForPlayback(512L*1024) else remote.warmForPlayback()
+    }
     private fun prefetchAhead() {
         if(recommendationFeedMode) return
         val data=detail ?: return
@@ -3656,7 +3665,7 @@ class MainActivity: Activity() {
         if(library.filterPortrait && data.series.id in library.portraitIds()) return
         val p=player ?: return
         if(screen!="player" || !foreground || playError || sleepStopped || !playbackReady) return
-        if(p.playbackState!=Player.STATE_READY) return
+        if(!p.isPlaying) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
         val now=android.os.SystemClock.elapsedRealtime()
         if(episodeIndex<data.episodes.lastIndex && standby==null && !standbyDisabled && now>=standbyNextAt &&
@@ -3673,6 +3682,8 @@ class MainActivity: Activity() {
         val key=nextEpisodeToPrepare(targets,preparedEpisodes.keys,prefetchRetries,now) ?: return
         val next=targets.firstOrNull().takeIf { episodeIndex<data.episodes.lastIndex }
         val recoverNext=episodeRetries.recoverNext(key,next)
+        if(!prefetchBackoff.allows(now,recoverNext || (key==next && key !in prefetchRetries))) return
+        val distant=targets.indexOf(key)>=PREFETCH_NEAR
         // Do not start another long download during the short next-episode retry gap.
         if(next!=null && key!=next && episodeRetries.needsRecovery(next)) return
         val requiredBuffer=when(targets.indexOf(key)) {
@@ -3733,7 +3744,7 @@ class MainActivity: Activity() {
                             android.util.Log.i("HongguoTV","Prepared episode ${episodePos+1} quality=${quality}P progress=${preparedEpisodes.size}/${targets.size}")
                         }
                     }
-                    if(scheduled) runCatching { scope.run { ready.video.warmForPlayback() } }
+                    if(scheduled) runCatching { scope.run { warmPrefetch(ready.video,distant) } }
                     else { ready.close(); closeTransport(http) }
                 } catch(e: Exception) {
                     failed=true
@@ -3751,6 +3762,7 @@ class MainActivity: Activity() {
                 pendingEpisode=null
                 prefetchJob=null; prefetchScope=null
                 val finished=android.os.SystemClock.elapsedRealtime()
+                recordPrefetch(!failed)
                 if(failed) episodeRetries.missed(key,next,recoverNext,finished)
                 // Fill the adjacent slots serially, then throttle distant episodes.
                 val delay=episodePrefetchDelay(targets,preparedEpisodes.keys,prefetchRetries,

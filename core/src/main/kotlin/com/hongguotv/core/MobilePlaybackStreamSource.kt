@@ -37,6 +37,7 @@ internal class MobilePlaybackStreamSource(
     private val signer: Signer = sharedSigner,
 ) : StreamSource {
     override val name = "mobile-v5"
+    @Volatile private var tabPreferredUntil = 0L
 
     /** Current App/SDK requests are accepted with the platform HTTP agent. */
     private val playbackUa: String
@@ -74,8 +75,19 @@ internal class MobilePlaybackStreamSource(
         val profile = if (speculative) session.existing()
             ?: throw IOException("播放设备尚未就绪")
         else session.profile(http)
+        val preferTab = !speculative && clock() < tabPreferredUntil
+        if (preferTab) {
+            val tiers = try {
+                PlaybackRequestBudget.run(1_500L) { videoTab(id, profile, false) }
+            } catch (error: IOException) {
+                if (Thread.currentThread().isInterrupted) throw error
+                null
+            }
+            if (!tiers.isNullOrEmpty()) return tiers
+            tabPreferredUntil = 0L
+        }
         return try {
-            currentModel(id, profile)
+            currentModel(id, profile).also { if (!speculative) tabPreferredUntil = 0L }
         } catch (empty: EmptyPlaybackResponseException) {
             // Same identity, current profile: the GET is the server's documented
             // fallback when the primary preload path answers a zero-byte body.
@@ -84,9 +96,14 @@ internal class MobilePlaybackStreamSource(
             // the tab read instead of failing the whole episode switch: the spare
             // identity is registered ahead of time and served immediately, so the
             // extra attempt costs one GET, not a fresh registration in the path.
-            videoTab(id, profile, speculative)
-                ?: spareTab(id, speculative).takeIf { !speculative }
-                ?: throw empty
+            if (!preferTab) {
+                videoTab(id, profile, speculative)?.let {
+                    if (!speculative) tabPreferredUntil = clock() + 60_000L
+                    return it
+                }
+            }
+            if (speculative) throw empty
+            spareTab(id, false) ?: throw empty
         }
     }
 

@@ -169,14 +169,7 @@ internal class MultiVideoModelStreamSource(
         // The cache also serves the recovery retries of the SAME episode (a failed
         // playback retries with a cached model instead of burning another request
         // against the quota).
-        upcoming.claim(id)?.let { cached ->
-            try {
-                val model = cached.optJSONObject("video_model") ?: JSONObject(cached.str("video_model"))
-                if (hasVideoList(model)) return Resolved(model)
-            } catch (_: Exception) {
-                // A stale/invalid cached row falls through to a fresh request.
-            }
-        }
+        claimModel(id)?.let { return Resolved(it) }
         // Identity rotation moved BEFORE the preferred endpoint (upstream 94187f7):
         // the tab GET is the first request of the round - a blocked identity wastes
         // it. Rotating first lets the fresh identity serve the tab call directly.
@@ -655,6 +648,25 @@ internal class MultiVideoModelStreamSource(
         is JSONObject -> value
         is String -> JSONObject(value)
         else -> throw IOException("播放信息格式异常")
+    }
+
+    private fun claimModel(id: String): JSONObject? {
+        val cached = upcoming.claim(id) ?: return null
+        return try {
+            val model = cached.optJSONObject("video_model") ?: JSONObject(cached.str("video_model"))
+            model.takeIf(::hasVideoList)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun cachedLadder(id: String): List<StreamInfo>? {
+        val model = claimModel(id) ?: return null
+        return try {
+            ladderTiers(model, null).takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun hasVideoList(model: JSONObject): Boolean {
