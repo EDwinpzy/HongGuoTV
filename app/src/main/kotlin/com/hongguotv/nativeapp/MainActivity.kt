@@ -106,8 +106,11 @@ class MainActivity: Activity() {
     private class PreparedEpisode(val opened: OpenedStream,val http: okhttp3.OkHttpClient?)
     private val preparedEpisodes=linkedMapOf<String,PreparedEpisode>()
     private var pendingEpisode: EpisodeHandoff<PreparedEpisode>?=null
+    private var claimedEpisode: EpisodeHandoff<PreparedEpisode>?=null
+    private var playbackRequest=0
     private var standby: EpisodeStandby?=null
     private var standbyDisabled=false
+    private var standbyNextAt=0L
     private var prefetchJob: java.util.concurrent.Future<*>?=null
     private var prefetchScope: RequestScope?=null
     private var prefetchEpoch=0
@@ -2953,6 +2956,7 @@ class MainActivity: Activity() {
         // until the key is released.
         suspendRightHold()
         updater.interrupt()
+        val request=++playbackRequest
         cancelCatalogPrefetch()
         val forceBest=forceBestOnNextPlay
         forceBestOnNextPlay=false
@@ -3015,7 +3019,7 @@ class MainActivity: Activity() {
         var firstReady=true; var firstFrame=true
         if(!recovering) recovery.reset()
         autoRecovery=false; recoveryStableSince=0L
-        readySince=0; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
+        readySince=0; standbyNextAt=0L; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
         retryPosition=startPosition
         if(autoplay) sleepStopped=false
         screen="player"; episodeIndex=selectedIndex; episodeSection=selectedIndex/20
@@ -3219,7 +3223,9 @@ class MainActivity: Activity() {
                             "HongguoTV",
                             "Video input ${format.codecs}/${format.width}x${format.height}@${frameRate}fps",
                         )
-                        if(frameRate>0f) main.post { applyPlaybackDisplayMode(frameRate) }
+                        if(frameRate>0f) main.post {
+                            if(player===p && generation==ticket) applyPlaybackDisplayMode(frameRate)
+                        }
                     }
                     override fun onVideoFrameProcessingOffset(
                         eventTime: AnalyticsListener.EventTime,
@@ -3317,6 +3323,8 @@ class MainActivity: Activity() {
                                     "prefetching=$wasPrefetching",
                             )
                         }
+                        discardStandby()
+                        if(!firstReady) standbyNextAt=android.os.SystemClock.elapsedRealtime()+PREFETCH_BUFFER_PAUSE_MS
                         stopPrefetch()
                         if(recommendationStreamJob!=null) cancelRecommendationStreamPrefetch()
                         if(!firstReady || wasPrefetching) {
@@ -3382,8 +3390,13 @@ class MainActivity: Activity() {
                 p.playWhenReady=shouldPlay
                 listener.showFirstFrame()
                 listener.onPlaybackStateChanged(p.playbackState)
+                val frameRate=p.videoFormat?.frameRate?.takeIf { it>0f }
+                if(frameRate!=null) applyPlaybackDisplayMode(frameRate)
                 hot.view.postOnAnimation {
-                    if(player===p) android.util.Log.i("HongguoTV","Episode handoff nextVsyncMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
+                    if(player===p) {
+                        if(frameRate==null) p.videoFormat?.frameRate?.takeIf { it>0f }?.let(::applyPlaybackDisplayMode)
+                        android.util.Log.i("HongguoTV","Episode handoff nextVsyncMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
+                    }
                 }
             } else {
                 p.setMediaSource(playbackSource(remote,requestedId),position.coerceAtLeast(0))
@@ -3419,16 +3432,17 @@ class MainActivity: Activity() {
         if(prefetched!=null) onOpened(prefetched)
         else if(handoff==null) openNormally()
         else {
-            workJob=prefetchJob; workScope=prefetchScope
-            prefetchJob=null; prefetchScope=null; pendingEpisode=null; prefetchEpoch++
+            pendingEpisode=null
+            claimedEpisode=handoff
             handoff.claim { result ->
+                if(claimedEpisode===handoff) claimedEpisode=null
                 val discard={ result?.opened?.close(); closeTransport(result?.http) }
                 val deliver={
-                    workScope?.cancel(); workScope=null; workJob=null
                     if(result==null) openNormally()
                     else { prepared=result; onOpened(result.opened) }
                 }
-                if(isDestroyed || generation!=ticket || screen!="player" || workScope==null) discard()
+                if(isDestroyed || generation!=ticket || request!=playbackRequest || screen!="player" || detail!==data || playError ||
+                    episodeIndex!=selectedIndex) discard()
                 else if(foreground) deliver()
                 else deferredWork=DeferredUi(deliver,discard)
             }
@@ -3501,6 +3515,7 @@ class MainActivity: Activity() {
     private inner class EpisodeStandby(val video: RemoteVideo,val view: PlayerView,val player: ExoPlayer): Player.Listener {
         private var rendered=false
         override fun onRenderedFirstFrame() {
+            if(standby!==this) return
             rendered=true
             android.util.Log.i("HongguoTV","Standby first frame episode=${episodeIndex+2}")
         }
@@ -3563,10 +3578,13 @@ class MainActivity: Activity() {
         }
     }
     private fun stopPrefetch() {
+        val claimed=claimedEpisode
+        claimedEpisode=null
         pendingEpisode=null
         prefetchEpoch++
         prefetchScope?.cancel(); prefetchScope=null
         prefetchJob?.cancel(true); prefetchJob=null
+        if(claimed!=null) main.post { claimed.deliver(null) }
     }
     private fun prunePreparedEpisodes(keep: Set<String>) {
         val iterator=preparedEpisodes.entries.iterator()
@@ -3600,14 +3618,14 @@ class MainActivity: Activity() {
         if(screen!="player" || !foreground || playError || sleepStopped || !playbackReady) return
         if(p.playbackState!=Player.STATE_READY) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
-        if(episodeIndex<data.episodes.lastIndex && standby==null && !standbyDisabled &&
-            playerView?.tag==PlaybackSurfaceKind.TEXTURE_VIEW && canSparePlaybackBandwidth(p,4_000L)) {
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(episodeIndex<data.episodes.lastIndex && standby==null && !standbyDisabled && now>=standbyNextAt &&
+            playerView?.tag==PlaybackSurfaceKind.TEXTURE_VIEW && canSparePlaybackBandwidth(p,1_000L)) {
             val nextId=data.episodes[episodeIndex+1]
             val ready=preparedEpisodes[prefetchKey(nextId,library.maxQuality)]?.opened
             if(ready?.video?.warmed==true) prepareStandby(ready.video,nextId)
         }
         if(prefetchJob!=null) return
-        val now=android.os.SystemClock.elapsedRealtime()
         if(now<prefetchNextAt || readySince==0L) return
         val quality=library.maxQuality
         val targets=prefetchTargets(data,episodeIndex,quality)
@@ -3660,7 +3678,11 @@ class MainActivity: Activity() {
                     val ready=opened
                     opened=null
                     val scheduled=main.post {
-                        if(pending.deliver(PreparedEpisode(ready,http))) return@post
+                        if(pending.deliver(PreparedEpisode(ready,http))) {
+                            episodeRetries.forget(key)
+                            android.util.Log.i("HongguoTV","Episode handoff accepted episode=${episodePos+1} quality=${quality}P")
+                            return@post
+                        }
                         if(epoch!=prefetchEpoch || screen!="player" || detail!==data ||
                             episodeIndex!=startIndex || library.maxQuality!=quality ||
                             preparedEpisodes.putIfAbsent(key,PreparedEpisode(ready,http))!=null) {
@@ -3680,7 +3702,10 @@ class MainActivity: Activity() {
                 }
             }
             main.post {
-                if(failed && pending.deliver(null)) return@post
+                if(failed && pending.deliver(null)) {
+                    prefetchJob=null; prefetchScope=null
+                    return@post
+                }
                 if(epoch!=prefetchEpoch) return@post
                 pendingEpisode=null
                 prefetchJob=null; prefetchScope=null
