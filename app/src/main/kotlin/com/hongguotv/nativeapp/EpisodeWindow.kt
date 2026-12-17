@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
 
+internal class EpisodeHandoff<Result>(private val key: String) {
+    private var receiver: ((Result?) -> Unit)? = null
+    fun matches(selected: String) = selected == key
+    fun claim(callback: (Result?) -> Unit) {
+        check(receiver == null)
+        receiver = callback
+    }
+    fun deliver(result: Result?): Boolean {
+        val callback = receiver ?: return false
+        receiver = null
+        callback(result)
+        return true
+    }
+}
+
 /** Keep the same memory budget even when reserving one slot for going back. */
 internal fun episodeWindow(ids: List<String>, current: Int, quality: Int, limit: Int): List<String> =
     buildList {
@@ -33,7 +48,7 @@ internal class EpisodeRetries {
     fun missed(key: String, next: String?, recovery: Boolean, now: Long) {
         if (recovery) promoted.add(key)
         val delay = when {
-            key == next && key !in promoted -> 2_000L
+            key == next && key !in promoted -> 0L
             key in deadlines -> 45_000L
             else -> 15_000L
         }

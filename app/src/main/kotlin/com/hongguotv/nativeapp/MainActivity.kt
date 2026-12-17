@@ -20,6 +20,7 @@ import android.text.TextUtils
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.DecoderReuseEvaluation
@@ -104,6 +105,9 @@ class MainActivity: Activity() {
     private var playbackHttp: okhttp3.OkHttpClient?=null
     private class PreparedEpisode(val opened: OpenedStream,val http: okhttp3.OkHttpClient?)
     private val preparedEpisodes=linkedMapOf<String,PreparedEpisode>()
+    private var pendingEpisode: EpisodeHandoff<PreparedEpisode>?=null
+    private var standby: EpisodeStandby?=null
+    private var standbyDisabled=false
     private var prefetchJob: java.util.concurrent.Future<*>?=null
     private var prefetchScope: RequestScope?=null
     private var prefetchEpoch=0
@@ -2964,7 +2968,11 @@ class MainActivity: Activity() {
         val selectedKey="${data.episodes[selectedIndex]}:$playQuality"
         // Recommendation prefetch owns preparedEpisodes; stopPrefetch() here would
         // close the stream the user is about to claim on DOWN.
-        if(!recommendationFeedMode) stopPrefetch()
+        val handoff=pendingEpisode?.takeIf {
+            reuse && !recommendationFeedMode && !forceBest && !autoDowngrade &&
+                it.matches(selectedKey) && selectedKey !in preparedEpisodes
+        }
+        if(!recommendationFeedMode && handoff==null) stopPrefetch()
         if(selectedIndex!=data.episodes.lastIndex) {
             nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
             nextSeasonRetryRunnable=null
@@ -2973,8 +2981,12 @@ class MainActivity: Activity() {
             nextSeasonPrepared=null; nextSeasonPreparedFor=null; nextSeasonProbedFor=null
             nextSeasonStarting=false; nextSeasonAwaitingStart=false
         }
-        val prepared=if(!recovering) preparedEpisodes.remove(selectedKey) else null
+        var prepared=if(!recovering) preparedEpisodes.remove(selectedKey) else null
         val prefetched=prepared?.opened
+        val hot=standby?.takeIf {
+            reuse && !recommendationFeedMode && position==0L && it.video===prefetched?.video && it.ready()
+        }
+        if(hot==null) discardStandby()
         if(saveCurrent) saveProgress()
         library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
         // Episode switches keep the current decoder and its last rendered frame alive
@@ -3165,11 +3177,20 @@ class MainActivity: Activity() {
                         "fallback=${opened.info.isFallback} size=${opened.track?.width}x${opened.track?.height}",
                 )
             }
-            replacePlaybackView(surfaceKind)
+            if(hot!=null) {
+                val oldPlayer=player
+                val oldView=playerView
+                analyticsListener?.let { oldPlayer?.removeAnalyticsListener(it) }
+                analyticsListener=null
+                standby=null
+                hot.activate(frameResizeMode())
+                player=hot.player
+                playerView=hot.view
+                oldView?.let { it.player=null; root.removeView(it) }
+                main.post { oldPlayer?.release() }
+            } else replacePlaybackView(surfaceKind)
             val p=player ?: run {
-                val load=DefaultLoadControl.Builder().setBufferDurationsMs(20000,40000,1000,4000).setTargetBufferBytes(24*1024*1024).build()
-                val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
-                ExoPlayer.Builder(this,renderers).setLoadControl(load).build().also {
+                buildEpisodePlayer(false).also {
                     player=it; playerView?.player=it
                     it.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
                     it.setHandleAudioBecomingNoisy(true)
@@ -3281,7 +3302,7 @@ class MainActivity: Activity() {
                             firstFrameWatchdog=watchdog
                             main.postDelayed(watchdog, 12_000L)
                         }
-                        if(firstReady) { firstReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
+                        if(firstReady) { firstReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prepared!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
                         if(episodeIndex==data.episodes.lastIndex) prefetchNextSeason(data)
                         if(!recommendationFeedMode) main.post { prefetchAhead() }
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
@@ -3326,7 +3347,8 @@ class MainActivity: Activity() {
                         }
                     }
                 }
-                override fun onRenderedFirstFrame() {
+                override fun onRenderedFirstFrame() = showFirstFrame()
+                fun showFirstFrame() {
                     if(!active()) return
                     firstFrameWatchdog?.let { main.removeCallbacks(it) }
                     firstFrameWatchdog=null
@@ -3334,7 +3356,8 @@ class MainActivity: Activity() {
                         firstFrame=false
                         playbackSpinner?.visibility=View.GONE
                         revealPlaybackVideo()
-                        android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=${prefetched!=null} warmed=${prefetched?.warmed==true} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
+                        val event=if(hot!=null) "predecoded handoff" else "first frame"
+                        android.util.Log.i("HongguoTV","Playback $event episode=${episodeIndex+1} preloaded=${prepared!=null} warmed=${prepared?.opened?.video?.warmed==true} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
                         if(!panel) hidePlaybackOverlay()
                     }
                 }
@@ -3354,13 +3377,19 @@ class MainActivity: Activity() {
                 override fun onPlayerError(error: PlaybackException) { if(active()) playerFailure(error) }
             }
             playerListener=listener; p.addListener(listener)
-            val source=playbackSource(remote,requestedId)
-            // Set playWhenReady BEFORE prepare(): when the source is a prepared
-            // episode the first frame can land within the same main-loop pass, and
-            // the old order (prepare then set playWhenReady) cost one extra frame.
-            p.setMediaSource(source,position.coerceAtLeast(0))
-            p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && playerSidebar==null
-            p.prepare()
+            val shouldPlay=foreground && requestedAutoplay && !pausedForLifecycle && playerSidebar==null
+            if(hot!=null) {
+                p.playWhenReady=shouldPlay
+                listener.showFirstFrame()
+                listener.onPlaybackStateChanged(p.playbackState)
+                hot.view.postOnAnimation {
+                    if(player===p) android.util.Log.i("HongguoTV","Episode handoff nextVsyncMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
+                }
+            } else {
+                p.setMediaSource(playbackSource(remote,requestedId),position.coerceAtLeast(0))
+                p.playWhenReady=shouldPlay
+                p.prepare()
+            }
             // The new source owns the surface now. Only then detach the previous
             // stream; until this point its decoded frame stayed visible on screen.
             if(previousStream!=null && previousKey!=null && foreground &&
@@ -3377,8 +3406,7 @@ class MainActivity: Activity() {
             closeTransport(previousHttp)
             playerFailure(problem)
         }
-        if(prefetched!=null) onOpened(prefetched)
-        else work({
+        fun openNormally()=work({
             openStream(repository.http,repository,requestedId,maxQuality,data.contentType,
                     supportsTier={ CodecCapabilities.supports(it) },
                     metadataAhead=ahead,
@@ -3388,6 +3416,23 @@ class MainActivity: Activity() {
                     seriesId=data.series.id)
                 ?: throw java.io.IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
         }, ::onOpened, onFailed)
+        if(prefetched!=null) onOpened(prefetched)
+        else if(handoff==null) openNormally()
+        else {
+            workJob=prefetchJob; workScope=prefetchScope
+            prefetchJob=null; prefetchScope=null; pendingEpisode=null; prefetchEpoch++
+            handoff.claim { result ->
+                val discard={ result?.opened?.close(); closeTransport(result?.http) }
+                val deliver={
+                    workScope?.cancel(); workScope=null; workJob=null
+                    if(result==null) openNormally()
+                    else { prepared=result; onOpened(result.opened) }
+                }
+                if(isDestroyed || generation!=ticket || screen!="player" || workScope==null) discard()
+                else if(foreground) deliver()
+                else deferredWork=DeferredUi(deliver,discard)
+            }
+        }
     }
     private fun closeTransport(http: okhttp3.OkHttpClient?) {
         if(http==null) return
@@ -3435,6 +3480,7 @@ class MainActivity: Activity() {
         val layout=if(kind==PlaybackSurfaceKind.TEXTURE_VIEW) R.layout.tv_player_texture_view else R.layout.tv_player_surface_view
         return (layoutInflater.inflate(layout,root,false) as PlayerView).apply {
             useController=false; resizeMode=frameResizeMode(); isFocusable=false
+            setBackgroundColor(Color.BLACK)
             setKeepContentOnPlayerReset(true); setShutterBackgroundColor(Color.BLACK); setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             tag=kind
         }
@@ -3452,7 +3498,72 @@ class MainActivity: Activity() {
     }
     private fun prefetchTargets(data: Detail,index: Int,quality: Int): List<String> =
         episodeWindow(data.episodes,index,quality,PREFETCH_AHEAD)
+    private inner class EpisodeStandby(val video: RemoteVideo,val view: PlayerView,val player: ExoPlayer): Player.Listener {
+        private var rendered=false
+        override fun onRenderedFirstFrame() {
+            rendered=true
+            android.util.Log.i("HongguoTV","Standby first frame episode=${episodeIndex+2}")
+        }
+        override fun onPlayerError(error: PlaybackException) {
+            if(standby!==this) return
+            standbyDisabled=true
+            android.util.Log.w("HongguoTV","Standby disabled: ${error.errorCodeName}")
+            discardStandby()
+        }
+        fun ready()=rendered && player.playbackState==Player.STATE_READY &&
+            player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+        fun activate(mode: Int) {
+            player.removeListener(this)
+            view.resizeMode=mode
+            player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
+            player.setHandleAudioBecomingNoisy(true)
+        }
+    }
+    private fun discardStandby() {
+        val old=standby ?: return
+        standby=null
+        old.player.removeListener(old)
+        old.view.player=null
+        root.removeView(old.view)
+        old.player.release()
+    }
+    private fun buildEpisodePlayer(predecode: Boolean): ExoPlayer {
+        val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+        val load=object: DefaultLoadControl(
+            androidx.media3.exoplayer.upstream.DefaultAllocator(true,C.DEFAULT_BUFFER_SEGMENT_SIZE),
+            20000,40000,1000,4000,24*1024*1024,
+            DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS,DEFAULT_BACK_BUFFER_DURATION_MS,
+            DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME
+        ) {
+            private var waiting=predecode
+            override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
+                if(waiting && !parameters.playWhenReady && parameters.bufferedDurationUs>=3_000_000L) false
+                else {
+                    if(parameters.playWhenReady) waiting=false
+                    super.shouldContinueLoading(parameters)
+                }
+        }
+        return ExoPlayer.Builder(this,renderers).setLoadControl(load).build()
+    }
+    private fun prepareStandby(remote: RemoteVideo,id: String) {
+        try {
+            val view=newPlaybackView(PlaybackSurfaceKind.TEXTURE_VIEW)
+            val next=buildEpisodePlayer(true)
+            val slot=EpisodeStandby(remote,view,next)
+            standby=slot
+            root.addView(view,0,FrameLayout.LayoutParams(-1,-1))
+            view.player=next
+            next.addListener(slot)
+            next.setMediaSource(playbackSource(remote,id))
+            next.prepare()
+        } catch(error: RuntimeException) {
+            standbyDisabled=true
+            discardStandby()
+            android.util.Log.w("HongguoTV","Standby unavailable",error)
+        }
+    }
     private fun stopPrefetch() {
+        pendingEpisode=null
         prefetchEpoch++
         prefetchScope?.cancel(); prefetchScope=null
         prefetchJob?.cancel(true); prefetchJob=null
@@ -3463,11 +3574,13 @@ class MainActivity: Activity() {
             val entry=iterator.next()
             if(entry.key in keep) continue
             iterator.remove()
+            if(standby?.video===entry.value.opened.video) discardStandby()
             entry.value.opened.close()
             closeTransport(entry.value.http)
         }
     }
     private fun cancelPrefetch() {
+        discardStandby()
         stopPrefetch()
         cancelRecommendationStreamPrefetch()
         prunePreparedEpisodes(emptySet())
@@ -3485,8 +3598,15 @@ class MainActivity: Activity() {
         if(library.filterPortrait && data.series.id in library.portraitIds()) return
         val p=player ?: return
         if(screen!="player" || !foreground || playError || sleepStopped || !playbackReady) return
-        if(p.playbackState!=Player.STATE_READY || prefetchJob!=null) return
+        if(p.playbackState!=Player.STATE_READY) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
+        if(episodeIndex<data.episodes.lastIndex && standby==null && !standbyDisabled &&
+            playerView?.tag==PlaybackSurfaceKind.TEXTURE_VIEW && canSparePlaybackBandwidth(p,4_000L)) {
+            val nextId=data.episodes[episodeIndex+1]
+            val ready=preparedEpisodes[prefetchKey(nextId,library.maxQuality)]?.opened
+            if(ready?.video?.warmed==true) prepareStandby(ready.video,nextId)
+        }
+        if(prefetchJob!=null) return
         val now=android.os.SystemClock.elapsedRealtime()
         if(now<prefetchNextAt || readySince==0L) return
         val quality=library.maxQuality
@@ -3498,7 +3618,7 @@ class MainActivity: Activity() {
         // Do not start another long download during the short next-episode retry gap.
         if(next!=null && key!=next && episodeRetries.needsRecovery(next)) return
         val requiredBuffer=when(targets.indexOf(key)) {
-            0 -> if(recoverNext) PREFETCH_BUFFER_NEAR_MS else 4_000L
+            0 -> 4_000L
             in 1 until PREFETCH_NEAR -> PREFETCH_BUFFER_NEAR_MS
             else -> PREFETCH_BUFFER_FAR_MS
         }
@@ -3507,6 +3627,8 @@ class MainActivity: Activity() {
         val startIndex=episodeIndex
         val type=data.contentType
         val scope=RequestScope(); prefetchScope=scope
+        val pending=EpisodeHandoff<PreparedEpisode>(key)
+        pendingEpisode=pending
         prefetchJob=prefetchWorker.submit {
             var failed=false
             val id=key.substringBeforeLast(':')
@@ -3538,6 +3660,7 @@ class MainActivity: Activity() {
                     val ready=opened
                     opened=null
                     val scheduled=main.post {
+                        if(pending.deliver(PreparedEpisode(ready,http))) return@post
                         if(epoch!=prefetchEpoch || screen!="player" || detail!==data ||
                             episodeIndex!=startIndex || library.maxQuality!=quality ||
                             preparedEpisodes.putIfAbsent(key,PreparedEpisode(ready,http))!=null) {
@@ -3557,7 +3680,9 @@ class MainActivity: Activity() {
                 }
             }
             main.post {
+                if(failed && pending.deliver(null)) return@post
                 if(epoch!=prefetchEpoch) return@post
+                pendingEpisode=null
                 prefetchJob=null; prefetchScope=null
                 val finished=android.os.SystemClock.elapsedRealtime()
                 if(failed) episodeRetries.missed(key,next,recoverNext,finished)
@@ -3565,7 +3690,7 @@ class MainActivity: Activity() {
                 val delay=episodePrefetchDelay(targets,preparedEpisodes.keys,prefetchRetries,
                     finished,PREFETCH_NEAR,PREFETCH_COOLDOWN_MS)
                 prefetchNextAt=finished+delay
-                if(delay==0L) prefetchAhead()
+                if(delay==0L || key==next) prefetchAhead()
             }
         }
     }

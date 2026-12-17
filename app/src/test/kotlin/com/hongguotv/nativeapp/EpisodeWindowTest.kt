@@ -27,11 +27,33 @@ class EpisodeWindowTest {
         val retries = EpisodeRetries()
         retries.missed("2", "2", false, 1000L)
         retries.missed("5", "2", false, 1000L)
-        assertEquals(3000L, retries.deadlines.getValue("2"))
+        assertEquals(1000L, retries.deadlines.getValue("2"))
         retries.missed("5", "2", false, 16000L)
         assertEquals(61000L, retries.deadlines.getValue("5"))
         retries.switchTo(emptyList())
         assertTrue(retries.deadlines.isEmpty())
+    }
+
+    @Test fun handoffRequiresMatchingEpisodeAndQualityAndDeliversOnce() {
+        val pending=EpisodeHandoff<String>("2:1080")
+        assertFalse(pending.matches("3:1080"))
+        assertFalse(pending.matches("2:720"))
+        assertTrue(pending.matches("2:1080"))
+        assertFalse(pending.deliver("unclaimed"))
+        val results=mutableListOf<String?>()
+        pending.claim { results.add(it) }
+        assertTrue(pending.deliver("video"))
+        assertFalse(pending.deliver(null))
+        assertEquals(listOf("video"),results)
+    }
+
+    @Test fun failedHandoffFallsBackOnce() {
+        val pending=EpisodeHandoff<String>("2:720")
+        var retries=0
+        pending.claim { if(it==null) retries++ }
+        assertTrue(pending.deliver(null))
+        assertFalse(pending.deliver(null))
+        assertEquals(1,retries)
     }
 
     @Test fun adjacentEpisodesComeFirstWithoutGrowingTheCache() {
