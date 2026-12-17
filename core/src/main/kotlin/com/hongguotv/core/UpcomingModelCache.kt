@@ -22,7 +22,7 @@ import org.json.JSONObject
  */
 internal class UpcomingModelCache(
     private val ttl: Long = 10 * 60_000L,
-    private val max: Int = 6,
+    private val max: Int = 20,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private data class Entry(val row: JSONObject, val savedAt: Long)
