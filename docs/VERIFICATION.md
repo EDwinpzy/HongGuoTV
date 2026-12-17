@@ -1783,3 +1783,34 @@ DBG rebuild removed tab=0 focus=nav:0#366
 - 运行 `:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease :core:test --continue`。客户端 52 项通过，lint、APK 和 AAB 构建通过。核心 330 项通过、12 项跳过、1 项失败，整体命令返回 1。与 v1.1.54 相同，Ep46DiagTest.probe 在搜索阶段收到 HTTP 444。
 - APK v2 和 AAB 验签通过，证书与 v1.1.54 一致。jarsigner 提示自签名和无时间戳。
 - S621 通过 ADB 注入暂停键，保留数据覆盖安装正式版，冷启动 815 ms。实测《帝归渔・惊澜第二季》从第 10 集 43.8 秒续播，首帧 3208 ms，第 11 集复用预加载，首帧 482 ms。正式包续播已有缓存，未清数据测试。未单独验收物理遥控器。
+
+## 2026-12-17 下一集预解码与在途请求交接（v1.1.56，10156）
+
+- 基于 v1.1.55。下一集预取命中时，除复用已预热片源外，还在缓冲充足且剩余网络带宽允许时，用独立 TextureView/ExoPlayer 预解码下一集首帧并暂停等待；切集直接接管该播放器，旧画面保持到新播放器上屏。
+- 切集若命中仍在进行的下一集预取，直接接管请求结果；失败或取消时只回退一次正常打开。快速连切、返回后台或播放失败会通过请求序号/播放代次丢弃迟到结果，避免重复交接。
+- 预解码播放器错误时自动关闭该优化并回退原路径；主片源进入缓冲时释放预解码播放器；热切时同步新视频帧率并保留右键长按倍速。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 / lint / Release 构建 | PASS | `:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL；54 项客户端单测全部通过 |
+| core 单测 | 1 项既有环境失败 | 343 项中仅联网探针 `Ep46DiagTest` 因外部内容接口返回 HTTP 444 失败，12 项跳过；`core/` 相对 v1.1.55 无改动 |
+| 版本与签名 | PASS | `aapt2` 读取 `versionName=1.1.56`、`versionCode=10156`；APK v2 签名通过，证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致；AAB 已签名 |
+| S621 覆盖安装 | PASS | `adb install -r` 返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留 |
+| S621 冷启动 | PASS | 最终产物 `am start -W` TotalTime 532 ms；日志 `Home displayed cached=true elapsedMs=607` |
+| S621 预解码就绪 | PASS | 最终产物第 422 集首帧 3898 ms；`Standby first frame episode=423` 后继续准备 424、425 |
+| S621 手动下一集 | PASS | 最终产物 ADB 注入 `KEYCODE_MEDIA_NEXT`：422→423 `44 ms`（下一帧同步 `50 ms`），423→424 `52 ms`（`59 ms`）；均为 1080P、预解码命中 |
+| S621 自动连播 / 快速回退 | PASS（同实现预发布构建） | 412→413 自动连播 `83 ms`（`89 ms`）；连续注入下一集时 419→420 在下一集尚未预解码，回退预加载片源首帧 `275 ms`，无卡死或重复交接 |
+| S621 稳定性 | PASS | 全程无 `FATAL EXCEPTION`、无 ANR，`topResumedActivity` 保持为红果短剧 |
+
+预发布迭代期间设备上还出现非本轮脚本注入的物理遥控器输入：417→418、421→422 等切集同样命中预解码（54–93 ms），右键长按 2× 自动跨集到 422 为 62 ms；期间出现一次 HEVC 解码失败，由既有静默恢复在约 1 秒内重启，无崩溃。最终产物只调整了预解码冷却时机，并重新验证了两次连续热切。
+
+### 未验证 / 风险
+
+- “0 等待”是体感效果，实际预解码交接仍需 44–93 ms（约 3–6 帧）完成换屏；若用户在下一集预解码完成前再次连点切集，会回退到预加载片源路径，本轮实测约 275–412 ms。
+- 后台/取消交接回退已由代码审查与客户端单测覆盖，但本轮未单独在 S621 上构造“等待交接时 Home 后返回”的受控场景。
+- 预解码需要同时占用两个硬件解码器；设备若在预解码阶段报错会永久回退本 Activity 的原播放路径。低端设备、弱网长时间连播和跨季预解码未验证。
+- AAB 的 `jarsigner` 验签提示自签名、无时间戳及部分 Bundle 元数据条目差异；发布下载以已通过 v2 验签的 APK 为主。
+
+产物：`app-release.apk` `7F9E84BA418D8E6E251CB8B4B45808C0A85C952480CF334A1ABB88E57F05DC8D`（3,027,815 字节）；`app-release.aab` `98B77329F54057B879DEE6B6B3681ECCCB7C58EA0D3DBB8E77AE3114B7314D95`（4,492,440 字节）。
