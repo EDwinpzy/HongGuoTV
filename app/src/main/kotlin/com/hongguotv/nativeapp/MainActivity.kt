@@ -64,6 +64,7 @@ class MainActivity: Activity() {
          * episode look stale.
          */
         const val WATCH_RECORDS_REFRESH_MS=5_000L
+        const val WATCH_HISTORY_REFRESH_MS=5_000L
     }
     private val bg=TvStyle.background; private val surface=TvStyle.surface
     private val accent=TvStyle.accent; private val white=TvStyle.text; private val muted=TvStyle.muted
@@ -520,6 +521,7 @@ class MainActivity: Activity() {
     private val disarmExit=Runnable { exitArmed=false }
     private var screen="catalog"
     private var tab=0
+    private var watchHistorySignature=""
     private var page=1
     private var query=""
     private var catalog=emptyList<Series>()
@@ -625,7 +627,16 @@ class MainActivity: Activity() {
         override fun run() {
             if(!foreground || isDestroyed) return
             if(::cloudAccount.isInitialized) {
-                cloudAccount.syncIfStale()
+                if(library.isLoaded) {
+                    if(isWatchingHistorySurface()) {
+                        cloudAccount.syncIfStale(WATCH_HISTORY_REFRESH_MS)
+                        refreshWatchHistoryIfChanged()
+                    } else {
+                        cloudAccount.syncIfStale()
+                    }
+                } else {
+                    cloudAccount.syncIfStale()
+                }
                 cloudAccount.syncReservationsIfStale()
             }
             if(screen=="player") {
@@ -749,7 +760,7 @@ class MainActivity: Activity() {
         // local shelves; TV-side favorite toggles mirror to the account immediately.
         cloudAccount.onHistoryChanged={
             accountButton?.text="红果账号  ·  ${cloudAccount.accountLabel}"
-            refreshLibraryCards("",false)
+            refreshWatchHistoryIfChanged(force=true)
         }
         updater=AppUpdater(this) { foreground && library.isLoaded && screen=="catalog" && !tvTools.showing && !cloudAccount.showing }
         connectivity=getSystemService(ConnectivityManager::class.java)
@@ -1082,6 +1093,34 @@ class MainActivity: Activity() {
         collection=kind; page=1; catalogFocus=""; showCatalog()
     }
     private fun localCatalog()=tab==6 || tab==7 || tab==8 || collection!=null
+    /** Home's "接着看", the History tab, and the full resume collection are the
+     *  watching-history surfaces. Other tabs keep the normal sync cadence. */
+    private fun isWatchingHistorySurface(): Boolean =
+        screen=="catalog" && (tab==7 || collection=="resume" || (tab==0 && page==1 && collection==null))
+    private fun watchHistorySignature(rows: List<WatchProgress>, watched: Set<String>): String = buildString {
+        rows.forEach { row ->
+            append(row.series.id).append(':')
+            append(row.episodeId).append(':')
+            append(row.episodeIndex).append(':')
+            append(row.position).append(':')
+            append(row.duration).append(':')
+            append(row.completed).append(':')
+            append(row.updatedAt).append(':')
+            append(row.series.id in watched).append(';')
+        }
+    }
+    private fun currentWatchHistorySignature(): String {
+        val rows=library.history()
+        val watched=rows.mapNotNull { row -> row.series.id.takeIf { library.watched(it) } }.toSet()
+        return watchHistorySignature(rows,watched)
+    }
+    private fun refreshWatchHistoryIfChanged(force: Boolean=false) {
+        if(!library.isLoaded || screen!="catalog") return
+        val signature=currentWatchHistorySignature()
+        if(!force && signature==watchHistorySignature) return
+        watchHistorySignature=signature
+        refreshLibraryCards("",false)
+    }
     /**
      * Content filter for every catalog surface. Portrait rows are dropped only when the
      * row's orientation is known and vertical (the website payloads carry no orientation
@@ -2140,6 +2179,7 @@ class MainActivity: Activity() {
             }
         }
         invalidatePage(); screen="catalog"; releaseCatalogViews(); val container=base()
+        watchHistorySignature=currentWatchHistorySignature()
         // Entering the reservation tab pulls the phone's reservation list (throttled
         // inside); entering either local shelf (favorites/history/reservations) re-syncs
         // the account when the last pull is stale: phone-side favorites/watch progress
