@@ -36,6 +36,12 @@ internal class PrefetchBackoff {
 
     fun allows(now: Long, urgent: Boolean) = urgent || now >= retryAt
 
+    /** 2026-12-18: a new feed session must not inherit a 300s cooldown. */
+    fun reset() {
+        misses = 0
+        retryAt = 0L
+    }
+
     fun record(success: Boolean, now: Long): Long {
         if (success) {
             misses = 0

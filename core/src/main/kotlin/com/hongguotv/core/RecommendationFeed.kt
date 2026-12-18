@@ -76,6 +76,16 @@ data class RecommendationSeen(
  * key, because the feed may expose another season under a different id.
  */
 object RecommendationRanking {
+    /**
+     * 2026-12-18 (v1.1.58): the feed must never queue a drama the user already has watch
+     * history for. The caller filters before the rows ever reach the queue, so a watched
+     * row costs no resolve, no prefetch slot and no auto-advance. Matched by series id and
+     * by the season-insensitive family key, because the catalog may expose another season
+     * of the same drama under a different id.
+     */
+    fun isWatchedSeries(series: Series, watched: RecommendationSeen): Boolean =
+        isWatched(series.id, recommendationFamilyKey(series.title), watched.ids, watched.families)
+
     fun demoteWatched(
         items: List<Series>,
         watchedIds: Set<String>,
@@ -102,15 +112,91 @@ object RecommendationRanking {
     }
 }
 
-class RecommendationQueue {
-    private val unavailable = mutableSetOf<Pair<ContentType?, String>>()
+/**
+ * Feed de-duplication for the recommendation tab.
+ *
+ * The tab reads a finite website catalog (24 rows per channel page, three channels
+ * interleaved), so a permanent blacklist can only starve it. The previous round
+ * persisted every shown row into `shownRecommendations` and hard-dropped all of them
+ * together with the watch history: 259 entries had accumulated on the test device and
+ * every page came back `fresh=0`, which also kept the 20-row prefetch window empty and
+ * made every switch wait for a network resolve.
+ *
+ * Rules:
+ *  - hard drop: a row already offered in this feed session (id or family) and a row the
+ *    feed had to skip this session (orientation, unplayable). That is what removes the
+ *    visible duplicates - the three channels carry the same drama under one id.
+ *  - soft demote: rows shown recently (persisted window) and rows with watch history sink
+ *    behind the unseen rows of the same batch but are never dropped, so a page cannot
+ *    come back empty just because the user has already been through the catalog.
+ */
+class RecommendationQueue(recent: String = "") {
+    private val shown = recent.lineSequence().filter { ':' in it }.take(RECENT_LIMIT).toMutableList()
+    private val recentIds = shown.mapTo(mutableSetOf()) { it.substringBefore(':') }
+    private val recentFamilies = shown.mapTo(mutableSetOf()) { it.substringAfter(':') }
+    private val sessionIds = mutableSetOf<String>()
+    private val sessionFamilies = mutableSetOf<String>()
 
-    fun markUnavailable(item: Series) {
-        unavailable += item.contentType to item.id
+    /** Rows of the last [offer] that were neither shown recently nor watched before. */
+    var lastNovelCount: Int = 0
+        private set
+
+    fun recordShown(item: Series): String {
+        val family = recommendationFamilyKey(item.title)
+        sessionIds += item.id
+        if (family.isNotBlank()) sessionFamilies += family
+        recentIds += item.id
+        if (family.isNotBlank()) recentFamilies += family
+        val key = item.id + ":" + family
+        shown.remove(key)
+        shown.add(0, key)
+        while (shown.size > RECENT_LIMIT) shown.removeLast()
+        return shown.joinToString("\n")
     }
 
-    fun offer(items: List<Series>): List<Series> =
-        items.filterNot { (it.contentType to it.id) in unavailable }
+    /**
+     * 2026-12-18: a row the feed had to drop (vertical video, no episodes, unplayable)
+     * must not come back on a later page of the same visit.
+     *
+     * The returned snapshot is what the caller must persist: without it the demotion
+     * only lived in memory, so re-entering the tab led with the same row again.
+     */
+    fun markUnavailable(item: Series): String = recordShown(item)
+
+    /**
+     * Accept the batch first, then consume the keys: filtering while mutating made a
+     * rejected sibling of the same family permanently disappear from every later page.
+     */
+    fun offer(items: List<Series>, watched: RecommendationSeen = RecommendationSeen()): List<Series> {
+        val accepted = items.filter { item ->
+            val family = recommendationFamilyKey(item.title)
+            item.id !in sessionIds && (family.isBlank() || family !in sessionFamilies)
+        }
+        val batchIds = mutableSetOf<String>()
+        val batchFamilies = mutableSetOf<String>()
+        val unique = accepted.filter { item ->
+            val family = recommendationFamilyKey(item.title)
+            batchIds.add(item.id) && (family.isBlank() || batchFamilies.add(family))
+        }
+        sessionIds += unique.map { it.id }
+        sessionFamilies += unique.mapNotNull { recommendationFamilyKey(it.title).takeIf(String::isNotBlank) }
+        val (novel, repeat) = unique.partition { item ->
+            val family = recommendationFamilyKey(item.title)
+            item.id !in recentIds && item.id !in watched.ids &&
+                (family.isBlank() || (family !in recentFamilies && family !in watched.families))
+        }
+        lastNovelCount = novel.size
+        return novel + repeat
+    }
+
+    companion object {
+        /**
+         * Persisted demotion window. Large enough that re-entering the tab leads with
+         * rows the user has not just seen, small enough that the catalog still has
+         * unseen rows left in front of them.
+         */
+        private const val RECENT_LIMIT = 40
+    }
 }
 
 interface RecommendationSeenStore {
@@ -127,9 +213,9 @@ internal object IgnoreRecommendationSeenStore : RecommendationSeenStore
 internal fun recommendationFamilyKey(title: String): String {
     val compact = title.trim().lowercase()
         .replace(Regex("\\s+"), "")
-        .replace(Regex("[，。！？、；：·•“”‘’\"'（）()\\[\\]【】《》<>—–_\\-]"), "")
+        .replace(Regex("[，。！？、；：:·•“”‘’\"'（）()\\[\\]【】《》<>—–_\\-]"), "")
     val withoutSeason = compact
-        .replace(Regex("第[0-9零〇一二三四五六七八九十百千万两]+[季部]"), "")
+        .replace(Regex("第[0-9零〇一二三四五六七八九十百千万两]+[季部期篇卷]"), "")
         .replace(Regex("(番外篇|番外|前传|后传|续集|特别篇|特别版|完整版|合集)"), "")
         .ifBlank { compact }
     // Some feeds append a bare season number ("母凭子贵后被皇家宠上天3"); a digit

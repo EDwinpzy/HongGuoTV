@@ -61,8 +61,11 @@ class StreamSchedulerLadderTest {
         ))
         val scheduler = StreamScheduler(listOf(mobile, batch))
         scheduler.ladder("123", 1080, ContentType.SHORT)
-        scheduler.ladder("124", 1080, ContentType.SHORT, speculative = true)
-        assertEquals(1, batch.calls)
+        // 2026-12-18: background reads skip mobile-v5 (its preload POST answers empty
+        // on every measured build), so the prefetch is served by the batch channel.
+        assertEquals(listOf(hd), scheduler.ladder("124", 1080, ContentType.SHORT, speculative = true))
+        assertEquals(1, mobile.calls)
+        assertEquals(2, batch.calls)
         assertEquals(listOf(hd), scheduler.ladder("125", 1080, ContentType.SHORT))
         assertEquals(2, mobile.calls)
         assertEquals(listOf(hd), scheduler.ladder("126", 1080, ContentType.SHORT))
@@ -123,6 +126,28 @@ class StreamSchedulerLadderTest {
         assertEquals(1, signed.calls)   // speculative: no retry, no quota burn
         assertEquals(0, signed.refreshes)
         assertEquals(0, website.calls)
+    }
+
+    /**
+     * 2026-12-18 regression: a background (speculative) read must never reach the
+     * website's 360p channels. Prefetching a 360p tier silently downgraded the whole
+     * recommendation feed, so the protected web fallback is skipped for speculative
+     * reads exactly like public-mp4.
+     */
+    @Test
+    fun backgroundReadsNeverServeTheWebsite360pChannels() {
+        val signed = ScriptedSource("app-api", mutableListOf({ throw AppApiEmptyResponseException() }))
+        val protectedWeb = ScriptedSource("web-fallback", mutableListOf({ listOf(preview) }))
+        val public = ScriptedSource("public-mp4", mutableListOf({ listOf(preview) }))
+        val error = runCatching {
+            StreamScheduler(listOf(signed, protectedWeb, public))
+                .ladder("123", 1080, ContentType.SHORT, speculative = true)
+        }.exceptionOrNull()
+        assertTrue("expected IOException, got $error", error is IOException)
+        assertEquals(1, signed.calls)
+        assertEquals(0, signed.refreshes)
+        assertEquals(0, protectedWeb.calls)
+        assertEquals(0, public.calls)
     }
 
     /**

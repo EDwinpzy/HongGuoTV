@@ -55,7 +55,13 @@ class VideoReadAhead(private val video: RemoteVideo) : Closeable {
 
     private companion object {
         const val BLOCK_BYTES = 256 * 1024L
-        val executor = Executors.newFixedThreadPool(2) { runnable ->
+        // 2026-12-18 (S621 measured): every live player owns one VideoDataSource, and each
+        // of those keeps one block read-ahead in flight. A rapid recommendation press has
+        // the active player, the parked previousPreview and the pre-decoding standby alive
+        // at once, so two threads made a block wait for a full ~1.1 s block download
+        // (hg_a3: "cached=true" yet "buffering ended stalledMs=1329"). Four threads keep
+        // one block per player in flight.
+        val executor = Executors.newFixedThreadPool(4) { runnable ->
             Thread(runnable, "hongguotv-video-read").apply { isDaemon = true }
         }
     }

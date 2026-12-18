@@ -77,6 +77,6 @@ internal class AppApiStreamSource(private val transport: AppApiTransport) : Stre
         val spade = encryption?.str("spade_a")?.ifEmpty { item.str("spade_a") } ?: item.str("spade_a")
         val key = if (spade.isNotEmpty()) runCatching { MediaCrypto.deriveKey(spade) }.getOrNull() else null
         val quality = if (selected.first > 0) "${selected.first}P" + (if (selected.first > maxQuality) "（兼容资源）" else "") else "自动"
-        return StreamInfo(url, key, quality)
+        return StreamInfo(url = url, key = key, quality = quality, channel = name)
     }
 }

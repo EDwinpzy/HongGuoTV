@@ -226,6 +226,71 @@ class MultiVideoModelRotationTest {
         assertEquals(1, fallbackRequests.size) // h265 present - no compat request
     }
 
+    /**
+     * 2026-12-18 regression (S621): a BACKGROUND miss used to cool the shared GET
+     * route for 30s, so the next FOREGROUND switch could not use the cheap tab path
+     * and fell back to the slow signed POST ladder. A speculative miss must leave the
+     * route map untouched.
+     */
+    @Test
+    fun backgroundMissLeavesTheSharedRouteMapHealthy() {
+        val routes = PlaybackRoutes { 0L }
+        val source = MultiVideoModelStreamSource(
+            AppApiTransport(blockedHttp()), blockedHttp(),
+            PlaybackDeviceSession { DeviceRegister.Registered("333", "444") },
+            routes = routes, sleep = {},
+        )
+
+        val miss = runCatching {
+            source.ladder("123", 1080, ContentType.SHORT, speculative = true)
+        }.exceptionOrNull()
+        assertTrue("expected EmptyPlaybackResponseException, got $miss", miss is EmptyPlaybackResponseException)
+        // The GET route still leads the foreground plan: nothing was cooled.
+        assertTrue(routes.plan().first().get)
+        assertFalse(routes.exhausted())
+    }
+
+    /**
+     * 2026-12-18 regression (S621): with EVERY route cooling, plan() carries no GET
+     * at all, so a background read issued NO request - the next press then waited on
+     * a cold resolve. The background read must always spend exactly one tab GET, and
+     * it must not rotate the identity (that budget belongs to the foreground).
+     */
+    @Test
+    fun backgroundReadAlwaysProbesOneTabGetEvenWhenEveryRouteIsCooling() {
+        val registrations = AtomicInteger()
+        val session = PlaybackDeviceSession { registrations.incrementAndGet(); DeviceRegister.Registered("333", "444") }
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Request>()
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                requests.add(request)
+                respond(
+                    request, "",
+                    setCookie = request.url.encodedPath == "/service/2/device_register/",
+                )
+            }
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+        val routes = PlaybackRoutes { 0L }
+        // Drain the shared picture: every route answered empty and is cooling.
+        routes.plan().forEach { routes.failed(it, emptyAnswer = true) }
+        assertFalse(routes.plan().any { it.get })
+        val source = MultiVideoModelStreamSource(AppApiTransport(http), http, session, routes = routes, sleep = {})
+
+        val miss = runCatching {
+            source.ladder("123", 1080, ContentType.SHORT, speculative = true)
+        }.exceptionOrNull()
+        assertTrue("expected EmptyPlaybackResponseException, got $miss", miss is EmptyPlaybackResponseException)
+        val tabGets = requests.filter { it.url.encodedPath == MultiVideoModelStreamSource.TAB_PATH }
+        // ONE route only (the v5 + Argus carrier pair of that one host), never a walk
+        // over the remaining hosts and never the signed POST ladder.
+        assertEquals(1, tabGets.map { it.url.host }.distinct().size)
+        assertTrue(tabGets.all { it.method == "GET" })
+        assertEquals(0, requests.count { it.method == "POST" })
+        assertEquals(1, registrations.get()) // no identity rotation on the background path
+    }
+
     // ---------- fixtures ----------
 
     private fun respond(request: Request, body: String, setCookie: Boolean = false): Response =

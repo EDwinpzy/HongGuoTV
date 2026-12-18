@@ -169,7 +169,7 @@ private fun registerOnAnyHost(http: OkHttpClient): DeviceRegister.Registered? {
                 DeviceRegister.parse(cloudResponse(response), response.headers("Set-Cookie"))
             }
         } catch (error: IOException) {
-            if (Thread.currentThread().isInterrupted || error is InterruptedIOException) throw error
+            if (PlaybackCancellation.isCancelled(error)) throw error
             lastError = error
         }
     }
