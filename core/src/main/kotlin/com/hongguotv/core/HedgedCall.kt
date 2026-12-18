@@ -111,12 +111,16 @@ internal object HedgedCall {
                     }
                     Verdict.Empty -> empties++
                     is Verdict.Failed -> {
-                        failures++
-                        lastError = verdict.error
-                        if (verdict.error is InterruptedIOException && Thread.currentThread().isInterrupted) {
+                        // 2026-12-18 (S621 measured): a cancelled route must end the whole
+                        // hedge at once. It used to count as a plain failure, so the loop
+                        // launched the next host and finally reported "every route failed"
+                        // - an app-side cancel looked like a dead channel to the caller.
+                        if (PlaybackCancellation.isCancelled(verdict.error)) {
                             cancelAll()
                             throw verdict.error
                         }
+                        failures++
+                        lastError = verdict.error
                     }
                 }
                 // An EMPTY or FAILED answer is final for that route: it is not

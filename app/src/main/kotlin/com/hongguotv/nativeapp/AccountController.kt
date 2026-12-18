@@ -419,9 +419,15 @@ class AccountController(
         }
     }
 
-    private fun changed() {
-        onHistoryChanged?.invoke()
+    private fun changed(notify: Boolean = true) {
+        if (notify) onHistoryChanged?.invoke()
     }
+
+    private fun historySignature(): List<Pair<WatchProgress, Boolean>> =
+        if (!library.isLoaded) emptyList() else
+            library.history().map { row ->
+                row to library.watched(row.series.id)
+            }
 
     val showing
         get() =
@@ -1151,9 +1157,13 @@ class AccountController(
 
     private fun refresh() {
         val account = credentials ?: return
-        if (busy || closed) return
+        // The session can be restored while MainActivity is still loading the local
+        // library. Defer the sync until the tick retries after the load finishes.
+        if (!library.isLoaded || busy || closed) return
         lastSyncAt = android.os.SystemClock.elapsedRealtime()
         status = "正在自动同步账号记录…"
+        val historyBefore = historySignature()
+        val favoritesBefore = library.favorites()
         task(
             {
                 // All network reads happen on the worker. Profile must succeed (it also
@@ -1166,11 +1176,13 @@ class AccountController(
                 )
             },
             { (user, rows, cloudFavorites) ->
+                val profileChanged = profile != user
                 profile = user
                 android.util.Log.i(
                     "HongguoAccount",
                     "auto sync history=${rows?.size ?: -1} favorites=${cloudFavorites?.size ?: -1}",
                 )
+                var historyChanged = false
                 if (rows != null) {
                     historyLoaded = true
                     val cloudRows =
@@ -1185,6 +1197,7 @@ class AccountController(
                     val plan = CloudHistorySync.plan(cloudRows, library.history(), deleted)
                     plan.apply.forEach { progress ->
                         library.save(progress)
+                        historyChanged = true
                         if (library.watched(progress.series.id)) {
                             library.setWatched(progress.series.id, false)
                         }
@@ -1194,14 +1207,15 @@ class AccountController(
                     status = "云端观看记录读取失败，稍后重试"
                 }
                 if (cloudFavorites != null) syncFavorites(account, cloudFavorites)
-                changed()
+                val favoritesChanged = library.favorites() != favoritesBefore
+                val signature = historySignature()
+                val signatureChanged = signature != historyBefore
+                changed(historyChanged || signatureChanged || favoritesChanged || profileChanged)
             },
             {
                 android.util.Log.w("HongguoAccount", "auto sync failed: ${safeError(it)}")
-                changed()
             },
         )
-        changed()
     }
 
     /**
@@ -1458,13 +1472,15 @@ class AccountController(
     /**
      * Periodic background sync for the foreground app: login-time data alone would go
      * stale when the phone changes favorites or watch progress. The main-thread tick
-     * calls this continuously; the 90-second guard coalesces calls and [busy] prevents
-     * overlapping requests.
+     * calls this continuously; the interval guard coalesces calls and [busy] prevents
+     * overlapping requests. Home/history pass a 5-second interval; other screens keep
+     * the default cadence.
      */
-    fun syncIfStale() {
-        if (!signedIn || busy || closed) return
+    fun syncIfStale(minIntervalMs: Long = DEFAULT_SYNC_INTERVAL_MS) {
+        if (!library.isLoaded || !signedIn || busy || closed) return
+        val interval = minIntervalMs.coerceAtLeast(MIN_SYNC_INTERVAL_MS)
         val now = android.os.SystemClock.elapsedRealtime()
-        if (lastSyncAt != 0L && now - lastSyncAt < 90 * 1000L) return
+        if (lastSyncAt != 0L && now - lastSyncAt < interval) return
         refresh()
     }
 
@@ -1546,5 +1562,10 @@ class AccountController(
             http.dispatcher.executorService.shutdown()
         }
         worker.shutdown()
+    }
+
+    private companion object {
+        const val DEFAULT_SYNC_INTERVAL_MS = 90_000L
+        const val MIN_SYNC_INTERVAL_MS = 5_000L
     }
 }

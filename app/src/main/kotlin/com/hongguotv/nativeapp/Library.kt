@@ -39,6 +39,12 @@ class Library(context: Context) {
     // Series ids whose coded size proved vertical at playback time. The list payloads
     // carry no orientation field, so this verdict is the only durable truth for them.
     private val portrait = mutableSetOf<String>()
+    var shownRecommendations = ""
+        private set
+    fun saveShownRecommendations(snapshot: String) {
+        shownRecommendations = snapshot
+        put("shownRecommendations", snapshot)
+    }
     private var loading = false
     private var closed = false
     private val readyCallbacks = mutableListOf<() -> Unit>()
@@ -100,7 +106,7 @@ class Library(context: Context) {
                     prefs.edit().also { edit -> oldKeys.forEach(edit::remove) }.commit()
                 }
                 val portraits = (values["portraitIds"] as? Set<*>)?.filterIsInstance<String>()?.take(2000)?.toSet().orEmpty()
-                listOf(loaded, cached, stamps, cachedThemes, themeStamps, portraits)
+                listOf(loaded, cached, stamps, cachedThemes, themeStamps, portraits, values["shownRecommendations"] as? String ?: "")
             }
             main.post {
                 loading = false
@@ -117,6 +123,7 @@ class Library(context: Context) {
                     index = loaded; homes.putAll(cached); homeSavedAt.putAll(stamps)
                     themes.putAll(cachedThemes); themeSavedAt.putAll(themeStamps)
                     portrait.addAll(portraits)
+                    shownRecommendations = parts[6] as String
                     ready.forEach { it() }
                 }.onFailure { failure -> errors.forEach { it(failure) } }
             }
@@ -151,6 +158,8 @@ class Library(context: Context) {
     fun progress(id: String): WatchProgress? = state().progress(id)
     fun searches() = state().searches()
     fun watched(id: String) = state().watched(id)
+    /** Every series the user finished. The feed demotes these, it never drops them. */
+    fun watchedIds(): Set<String> = state().watched()
     fun hidden() = state().hidden()
     fun favoriteUpdate(id: String) = state().favoriteUpdate(id)
     fun updatedFavorites() = state().updatedFavorites()
@@ -167,7 +176,7 @@ class Library(context: Context) {
     fun rememberSearch(query: String, type: ContentType) { state().rememberSearch(query, type); persist("searches") }
     fun clearSearches() { state().clearSearches(); persist("searches") }
     fun removeHistory(id: String) { state().removeHistory(id); persist("progress", "watched") }
-    fun clearHistory() { state().clearHistory(); persist("progress", "watched") }
+    fun clearHistory() { state().clearHistory(); persist("progress", "watched"); saveShownRecommendations("") }
     fun observeFavorite(id: String, count: Int, now: Long, acknowledge: Boolean = false) {
         if (state().observeFavorite(id, count, now, acknowledge)) persist("favoriteUpdates")
     }

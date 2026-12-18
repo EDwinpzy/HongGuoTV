@@ -72,6 +72,8 @@ class RequestScope {
         calls.clear()
     }
 
+    @Synchronized fun isCancelled(): Boolean = cancelled
+
     @Synchronized private fun attach(call: Call) {
         if (cancelled || Thread.currentThread().isInterrupted) {
             call.cancel()
@@ -95,11 +97,32 @@ class RequestScope {
 
     companion object {
         private val current = ThreadLocal<RequestScope>()
+
+        /**
+         * 2026-12-18: true when the scope that owns this thread's read was already
+         * cancelled. OkHttp reports `Call.cancel()` as a plain IOException("Canceled")
+         * (or a "Socket closed" read error), which the playback chain used to count as
+         * a channel failure. [PlaybackCancellation] asks this first, so a cancelled
+         * read can never poison route health or rotate an identity.
+         */
+        fun currentCancelled(): Boolean = current.get()?.isCancelled() == true
+
+        /** Normalize a failure that happened after its owning scope was cancelled. */
+        private fun afterCancel(owner: RequestScope?, error: IOException): IOException =
+            if (owner?.isCancelled() == true) {
+                InterruptedIOException("请求已取消").apply { initCause(error) }
+            } else error
+
         fun <T> execute(call: Call, consume: (Response) -> T): T {
             val owner = current.get()
             owner?.attach(call)
-            try { return call.execute().use(consume) }
-            finally { owner?.detach(call) }
+            try {
+                return call.execute().use(consume)
+            } catch (error: IOException) {
+                throw afterCancel(owner, error)
+            } finally {
+                owner?.detach(call)
+            }
         }
 
         /**
@@ -119,7 +142,7 @@ class RequestScope {
             call.enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     owner?.detach(call)
-                    onDone(e)
+                    onDone(afterCancel(owner, e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -127,7 +150,7 @@ class RequestScope {
                         response.use(consume)
                         onDone(null)
                     } catch (error: IOException) {
-                        onDone(error)
+                        onDone(afterCancel(owner, error))
                     } catch (error: RuntimeException) {
                         onDone(IOException("播放接口返回了无法解析的内容", error))
                     } finally {

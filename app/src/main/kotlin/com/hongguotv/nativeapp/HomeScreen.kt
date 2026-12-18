@@ -127,6 +127,14 @@ class HomeScreen(
         return true
     }
 
+    /** Ids currently rendered on the given shelf, in render order. */
+    fun entryIds(shelfKey: String): List<String> =
+        shelves.firstOrNull { it.key==shelfKey }?.entries?.map { it.series.id } ?: emptyList()
+
+    /** The entry currently rendered for [id] on [shelfKey], or null when it is not on screen. */
+    fun entryOf(shelfKey: String,id: String): Entry? =
+        shelves.firstOrNull { it.key==shelfKey }?.entries?.firstOrNull { it.series.id==id }
+
     /** Re-announce the focused card (library updates). Guarded by real focus: when the
      *  focus sits on the nav bar / refresh button the preview row must stay collapsed,
      *  not re-expand with the last card's title. */

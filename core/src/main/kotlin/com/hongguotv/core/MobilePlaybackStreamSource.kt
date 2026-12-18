@@ -37,6 +37,8 @@ internal class MobilePlaybackStreamSource(
     private val signer: Signer = sharedSigner,
 ) : StreamSource {
     override val name = "mobile-v5"
+    @Volatile private var tabPreferredUntil = 0L
+    private val log = java.util.logging.Logger.getLogger("com.hongguotv.core.stream")
 
     /** Current App/SDK requests are accepted with the platform HTTP agent. */
     private val playbackUa: String
@@ -74,9 +76,52 @@ internal class MobilePlaybackStreamSource(
         val profile = if (speculative) session.existing()
             ?: throw IOException("播放设备尚未就绪")
         else session.profile(http)
+        val attempts = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val preferTab = !speculative && clock() < tabPreferredUntil
+        if (preferTab) {
+            val tiers = try {
+                PlaybackRequestBudget.run(1_500L) { videoTab(id, profile, false, attempts, "fg") }
+            } catch (error: IOException) {
+                if (PlaybackCancellation.isCancelled(error)) throw error
+                null
+            }
+            if (!tiers.isNullOrEmpty()) return tiers
+            tabPreferredUntil = 0L
+        }
+        // 2026-12-18 (S621 measured, v1.1.58): the background read uses the SAME request
+        // the foreground is served by - the preload POST on the main identity - and
+        // nothing else. Measured on S621:
+        //   speculative miss ... post=EmptyPlaybackResponseException spare-tab=200/0B
+        //   spare-tab=200/0B
+        // while the foreground resolved the SAME episode seconds later with
+        //   "ladder <id>: 1080P/bytevc1/..." and NO channel failure.
+        // The video_tab GET answers HTTP 200 + 0 bytes for every identity on this
+        // channel, so probing it only burned the spare identity's quota and the
+        // speculative budget; the spare identity is reserved for the foreground tab
+        // read (see spareTab), where it is the documented recovery.
+        if (speculative) {
+            val post = try {
+                currentModel(id, profile)
+            } catch (error: IOException) {
+                // 2026-12-18 (S621 measured): a cancelled background read must stop
+                // here. It used to become a "speculative miss", which the scheduler
+                // counted as an empty round and answered with an identity refresh.
+                if (PlaybackCancellation.isCancelled(error)) throw error
+                attempts += "post=${error.javaClass.simpleName}"
+                null
+            }
+            if (!post.isNullOrEmpty()) return post
+            // An empty/failed background read is a MISS, not an episode failure:
+            // surface the same EmptyPlaybackResponseException the ladder expects
+            // so the scheduler moves on to the next channel.
+            val summary = attempts.joinToString(" ")
+            log.warning("speculative miss for $id $summary")
+            throw EmptyPlaybackResponseException("speculative $summary")
+        }
         return try {
-            currentModel(id, profile)
+            currentModel(id, profile).also { if (!speculative) tabPreferredUntil = 0L }
         } catch (empty: EmptyPlaybackResponseException) {
+            if (PlaybackCancellation.isCancelled(empty)) throw empty
             // Same identity, current profile: the GET is the server's documented
             // fallback when the primary preload path answers a zero-byte body.
             // When this identity is risk-controlled on the GET too, the upstream
@@ -84,9 +129,14 @@ internal class MobilePlaybackStreamSource(
             // the tab read instead of failing the whole episode switch: the spare
             // identity is registered ahead of time and served immediately, so the
             // extra attempt costs one GET, not a fresh registration in the path.
-            videoTab(id, profile, speculative)
-                ?: spareTab(id, speculative).takeIf { !speculative }
-                ?: throw empty
+            if (!preferTab) {
+                videoTab(id, profile, speculative, attempts, "fg")?.let {
+                    if (!speculative) tabPreferredUntil = clock() + 60_000L
+                    return it
+                }
+            }
+            if (speculative) throw empty
+            spareTab(id, false, attempts) ?: throw empty
         }
     }
 
@@ -99,7 +149,7 @@ internal class MobilePlaybackStreamSource(
         id: String,
         profile: PlaybackDeviceSession.Profile,
     ): List<StreamInfo> {
-        if (Thread.currentThread().isInterrupted) throw IOException("请求已取消")
+        if (PlaybackCancellation.isCancelledNow()) throw java.io.InterruptedIOException("请求已取消")
         val now = clock()
         val query = currentQuery(profile) + ("_rticket" to now.toString())
         val payload = JSONObject()
@@ -163,8 +213,10 @@ internal class MobilePlaybackStreamSource(
         id: String,
         profile: PlaybackDeviceSession.Profile,
         speculative: Boolean,
+        attempts: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf()),
+        label: String = "tab",
     ): List<StreamInfo>? {
-        if (Thread.currentThread().isInterrupted) return null
+        if (PlaybackCancellation.isCancelledNow()) throw java.io.InterruptedIOException("请求已取消")
         val now = clock()
         val values = currentQuery(profile) + linkedMapOf(
             "video_id" to id,
@@ -178,6 +230,13 @@ internal class MobilePlaybackStreamSource(
             "from_video_id" to "",
             "_rticket" to now.toString(),
         )
+        // 2026-12-18: the speculative read keeps both tab hosts. HedgedCall launches the
+        // second host the moment the first one answers EMPTY (no 1.2s stagger), so a
+        // risk-controlled primary host costs one extra request instead of a whole
+        // miss - and a background miss no longer cools the shared route map.
+        // A background read no longer probes this route at all (see ladder); the
+        // foreground tab read keeps every host so a risk-controlled primary is
+        // recovered by the next host instead of failing the whole episode switch.
         val hosts = if (speculative) TAB_HOSTS.take(1) else TAB_HOSTS
         val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
         // Delayed hedge across the equivalent tab hosts (upstream `race`): the
@@ -186,24 +245,50 @@ internal class MobilePlaybackStreamSource(
         // answers before the delay wins alone, so the healthy path still costs
         // one request. An empty body is not a win (risk-control signal) - the
         // remaining hosts keep their chance before the empty answer is returned.
-        val routes = hosts.map { host -> tabRoute(host, values, now, transport) }
+        val routes = hosts.map { host -> tabRoute(host, values, now, transport, profile.cookie) }
         return HedgedCall.run(routes, HEDGE_DELAY_MS, { PlaybackRequestBudget.deadlineNanos() }) { response ->
-            if (!response.isSuccessful) throw IOException("video_tab HTTP ${response.code}")
+            if (!response.isSuccessful) {
+                attempts += "$label-tab=HTTP${response.code}"
+                throw IOException("video_tab HTTP ${response.code}")
+            }
             val text = readLimited(response, "video_tab")
-            if (text.isBlank()) return@run HedgedCall.Verdict.Empty
+            if (text.isBlank()) {
+                attempts += "$label-tab=${response.code}/0B"
+                return@run HedgedCall.Verdict.Empty
+            }
             val root = json(text)
-            if (root.optInt("code", root.optInt("Code", -1)) != 0) return@run HedgedCall.Verdict.Empty
-            val data = root.optJSONObject("data") ?: return@run HedgedCall.Verdict.Empty
+            val code = root.optInt("code", root.optInt("Code", -1))
+            if (code != 0) {
+                attempts += "$label-tab=${response.code}/${text.length}B/c$code"
+                return@run HedgedCall.Verdict.Empty
+            }
+            val data = root.optJSONObject("data")
+            if (data == null) {
+                attempts += "$label-tab=${response.code}/${text.length}B/nodata"
+                return@run HedgedCall.Verdict.Empty
+            }
             val rows = data.optJSONObject("video_model_data") ?: data
             val row = rows.optJSONObject(id)
                 ?: rows.keys().asSequence()
                     .mapNotNull { rows.optJSONObject(it) }
-                    .firstOrNull { it.opt("video_model") != null }
-                ?: return@run HedgedCall.Verdict.Empty
-            val model = modelValue(row.opt("video_model")) ?: return@run HedgedCall.Verdict.Empty
+                    .firstOrNull { it.has("video_model") }
+            if (row == null) {
+                attempts += "$label-tab=${response.code}/${text.length}B/norow"
+                return@run HedgedCall.Verdict.Empty
+            }
+            val model = modelValue(row.opt("video_model"))
+            if (model == null) {
+                attempts += "$label-tab=${response.code}/${text.length}B/nomodel"
+                return@run HedgedCall.Verdict.Empty
+            }
             val tiers = tiersOrCompatible(model, transport)
-            if (tiers.isEmpty()) HedgedCall.Verdict.Empty
-            else HedgedCall.Verdict.Usable(tiers)
+            if (tiers.isEmpty()) {
+                attempts += "$label-tab=${response.code}/${text.length}B/notier"
+                HedgedCall.Verdict.Empty
+            } else {
+                attempts += "$label-tab=${response.code}/${text.length}B/ok${tiers.size}"
+                HedgedCall.Verdict.Usable(tiers)
+            }
         }
     }
 
@@ -214,10 +299,14 @@ internal class MobilePlaybackStreamSource(
      * of pre-registered identities for exactly this case; the shield is keyed to
      * the device id, so a different identity is served while the main one cools.
      */
-    private fun spareTab(id: String, speculative: Boolean): List<StreamInfo>? {
-        if (Thread.currentThread().isInterrupted) return null
+    private fun spareTab(
+        id: String,
+        speculative: Boolean,
+        attempts: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf()),
+    ): List<StreamInfo>? {
+        if (PlaybackCancellation.isCancelledNow()) throw java.io.InterruptedIOException("请求已取消")
         val spare = session.spare(http) ?: return null
-        return videoTab(id, spare, speculative)
+        return videoTab(id, spare, speculative, attempts, "spare")
     }
 
     /** One signed tab GET on [host]; the call inherits the playback budget slice. */
@@ -226,6 +315,7 @@ internal class MobilePlaybackStreamSource(
         values: Map<String, String>,
         now: Long,
         transport: OkHttpClient,
+        cookie: String,
     ): () -> okhttp3.Call {
         // signPlayback appends and signs the final query; passing a URL that
         // already carries '?' would produce a second query string.
@@ -239,6 +329,10 @@ internal class MobilePlaybackStreamSource(
             .removeHeader("x-ss-stub")
             .removeHeader("Content-Type")
             .removeHeader("Content-Encoding")
+            // 2026-12-18: the tab GET carries the registration cookies, exactly like the
+            // tab request that is known to be served (MultiVideoModelStreamSource).
+            // Without them every tab read answered empty on S621.
+            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
             .get()
             .build()
         // Each hedge gets the same playback budget slice a direct call would.
@@ -276,7 +370,11 @@ internal class MobilePlaybackStreamSource(
                 }
             } catch (interrupted: java.io.InterruptedIOException) {
                 throw interrupted
-            } catch (_: IOException) {
+            } catch (error: IOException) {
+                // 2026-12-18: a cancelled compat read must not be swallowed into
+                // "no compatible tier" - that answer sends the caller to the next
+                // codec probe and finally to a deterministic "not playable" error.
+                if (PlaybackCancellation.isCancelled(error)) throw error
                 emptyList()
             }
             if (compatible.isNotEmpty()) return compatible
@@ -374,6 +472,7 @@ internal class MobilePlaybackStreamSource(
             qualityValue = quality,
             bitrate = bitrate,
             fps = fps,
+            channel = name,
         )
     }.getOrNull()
 

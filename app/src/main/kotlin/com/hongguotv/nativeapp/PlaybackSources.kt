@@ -7,6 +7,7 @@ import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.MediaRangeHttpException
 import com.hongguotv.core.PlaybackBudget
+import com.hongguotv.core.PlaybackCancellation
 import com.hongguotv.core.PlaybackSourceUnavailableException
 import com.hongguotv.core.RemoteVideo
 import com.hongguotv.core.RequestScope
@@ -15,8 +16,6 @@ import com.hongguotv.core.VideoTracks
 import okhttp3.OkHttpClient
 import java.io.Closeable
 import java.io.IOException
-import java.io.InterruptedIOException
-import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
@@ -192,13 +191,13 @@ private fun openStreamWithinBudget(
     Log.i(
         "HongguoTV",
         "Playback ladder(${android.os.SystemClock.elapsedRealtime()-resolveStartedAt}ms): " + ladder.joinToString {
-            "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps"
+            "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps/${it.channel}"
         },
     )
     Log.i(
         "HongguoTV",
         "Playback candidates: " + ladder.joinToString {
-            "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps=${supportsTier(it)}"
+            "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps/${it.channel}=${supportsTier(it)}"
         },
     )
     val primaryOrder = primaryPlaybackAttempts(ladder,maxQuality,supportsTier,learnedFailure,retryLearned)
@@ -213,14 +212,19 @@ private fun openStreamWithinBudget(
     var primaryDeterministic: PlaybackSourceUnavailableException? = null
     // Start probes together, but hand back the highest-priority usable result
     // as soon as it is known. Slower lower-priority tiers cannot gate first frame.
-    val probed = probeTiers(primaryOrder, accept = { attempt, outcome ->
+    // A BACKGROUND read probes one tier at a time: three speculative streams used
+    // to launch up to 15 simultaneous MP4 header ranges on a ~240 KB/s link and
+    // starve each other into six-second timeouts. Foreground keeps the parallel
+    // race because a lower tier must never delay the visible first frame.
+    val accept: (PlaybackAttempt, TierProbe.Opened) -> Boolean = { attempt, outcome ->
         val track = outcome.track
         val supported = supportsTrack(track)
         Log.i("HongguoTV", "Playback track: ${track?.fourcc}/${track?.width}x${track?.height} supported=$supported")
         // Preserve the forced runtime attempt for the requested tier. Learned
         // decoder failures are excluded when building primaryOrder.
         attempt.forced || supported
-    }) { tier ->
+    }
+    val probe: (StreamInfo) -> TierProbe = { tier ->
         val video = RemoteVideo(http, tier)
         try {
             TierProbe.Opened(video, video.prepare().trackInfo())
@@ -229,6 +233,15 @@ private fun openStreamWithinBudget(
             TierProbe.Failed(error)
         }
     }
+    val probed = if (speculative) {
+        val outcomes = linkedMapOf<StreamInfo, TierProbe>()
+        for (attempt in primaryOrder) {
+            val one = probeTiers(listOf(attempt), accept = accept, probe = probe)
+            outcomes.putAll(one)
+            if (one.values.any { it is TierProbe.Opened }) break
+        }
+        outcomes
+    } else probeTiers(primaryOrder, accept = accept, probe = probe)
     for ((tier, outcome) in probed) {
         when (outcome) {
             is TierProbe.Opened -> {
@@ -236,7 +249,8 @@ private fun openStreamWithinBudget(
                 Log.i(
                     "HongguoTV",
                     "Playback selected(${android.os.SystemClock.elapsedRealtime()-resolveStartedAt}ms): " +
-                        "${tier.quality}/${tier.codec}/${track?.width}x${track?.height}/${tier.bitrate}bps",
+                        "${tier.quality}/${tier.codec}/${track?.width}x${track?.height}/${tier.bitrate}bps/" +
+                        "channel=${tier.channel}",
                 )
                 return OpenedStream(outcome.video, tier, ladder, track)
             }
@@ -251,6 +265,11 @@ private fun openStreamWithinBudget(
     // The website fallback is a continuation source, never proof that the signed
     // primary ladder failed capability checks. Only reach it after every primary
     // candidate was attempted.
+    // 2026-12-18: a BACKGROUND (speculative) read must not continue on the 360p
+    // website fallback. Prefetching a 360p tier silently downgraded the whole
+    // recommendation feed; background reads fail instead and the foreground
+    // switch retries on the signed HD path.
+    if (speculative) throwNoOpenedStream(ladder, primaryDeterministic ?: primaryError)
     val allTiers = plan.allTiers
     val fallback = allTiers.filter { it.isFallback }
     var fallbackError: Exception? = null
@@ -377,12 +396,7 @@ internal fun throwNoOpenedStream(ladder: List<StreamInfo>, lastError: Exception?
 }
 
 internal fun cancelledPlayback(error: Throwable): Boolean =
-    Thread.currentThread().isInterrupted || generateSequence(error) { it.cause }.take(8).any {
-        (it is InterruptedIOException && it !is java.net.SocketTimeoutException &&
-            it.message?.contains("timeout", ignoreCase=true)!=true) ||
-            (it is SocketException && it.message?.contains("cancel",ignoreCase=true)==true) ||
-            it.message?.contains("请求已取消")==true
-    }
+    PlaybackCancellation.isCancelled(error)
 
 /** Lowest ladder tier strictly below the attempted quality; null = no dead-end button. */
 internal fun nextLowerQuality(attempted: Int, tiers: List<StreamInfo>): Int? =

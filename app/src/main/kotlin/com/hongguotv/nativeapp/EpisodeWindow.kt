@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
 
+internal class EpisodeHandoff<Result>(private val key: String) {
+    private var receiver: ((Result?) -> Unit)? = null
+    fun matches(selected: String) = selected == key
+    fun claim(callback: (Result?) -> Unit) {
+        check(receiver == null)
+        receiver = callback
+    }
+    fun deliver(result: Result?): Boolean {
+        val callback = receiver ?: return false
+        receiver = null
+        callback(result)
+        return true
+    }
+}
+
 /** Keep the same memory budget even when reserving one slot for going back. */
 internal fun episodeWindow(ids: List<String>, current: Int, quality: Int, limit: Int): List<String> =
     buildList {
@@ -14,6 +29,37 @@ internal fun episodeWindow(ids: List<String>, current: Int, quality: Int, limit:
 
 internal fun nextEpisodeToPrepare(window: List<String>, ready: Set<String>, retries: Map<String,Long>, now: Long) =
     window.firstOrNull { it !in ready && now >= (retries[it] ?: 0L) }
+
+internal class PrefetchBackoff {
+    private var misses = 0
+    private var retryAt = 0L
+
+    fun allows(now: Long, urgent: Boolean) = urgent || now >= retryAt
+
+    /** 2026-12-18: a new feed session must not inherit a 300s cooldown. */
+    fun reset() {
+        misses = 0
+        retryAt = 0L
+    }
+
+    fun record(success: Boolean, now: Long): Long {
+        if (success) {
+            misses = 0
+            retryAt = 0L
+            return 0L
+        }
+        misses = (misses + 1).coerceAtMost(5)
+        val delay = when (misses) {
+            1 -> 0L
+            2 -> 60_000L
+            3 -> 120_000L
+            4 -> 240_000L
+            else -> 300_000L
+        }
+        retryAt = now + delay
+        return delay
+    }
+}
 
 /** Keep misses across switches, but allow only one normal playback lookup per next episode. */
 internal class EpisodeRetries {
@@ -33,7 +79,7 @@ internal class EpisodeRetries {
     fun missed(key: String, next: String?, recovery: Boolean, now: Long) {
         if (recovery) promoted.add(key)
         val delay = when {
-            key == next && key !in promoted -> 2_000L
+            key == next && key !in promoted -> 0L
             key in deadlines -> 45_000L
             else -> 15_000L
         }
