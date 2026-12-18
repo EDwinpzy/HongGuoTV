@@ -1905,3 +1905,41 @@ Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。�
 
 - APK：`app-release.apk`，3,031,196 字节，SHA-256 `57681BC03DF5679A0D41E6160B6DF17F31573592E3235DF31E8D73F3263B557B`
 - AAB：`app-release.aab`，4,501,949 字节，SHA-256 `484D5A59A27EA899CBB426BDE5C199DCAD8015146ED817B17D95DCF41ADF8A0A`
+
+## 2026-12-19 合并系列分季与推荐页即时换片（v1.1.62，10162）
+
+### 合并范围
+
+- 合并 `codex/series-group-release`（`67c4a5d`，系列剧改名分季归组与冷启动同步保护）与 `codex/instant-episode-switch`（`97e7afc`，推荐页即时换片、复用进行中分集请求、预解码下一帧、推荐窗口与播放通道刷新）。
+- `97e7afc` 是另一对话最终保留的稳定基线；该对话未提交的播放器复用/快速队列实验补丁已回退，未进入本次合并或发布包。
+- 统一默认版本为 `1.1.62`（versionCode `10162`），高于已发布的 `1.1.60`。
+- 仅 `app/build.gradle.kts` 版本号发生合并冲突；`ContentRepository.kt` 自动合并后同时保留系列归组与播放通道修改，`AccountController.kt` 保留更完整的本机库加载保护。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 相关 core 单测 | PASS：`RelatedWorksTest` 17 项、`ContentRepositoryTest` 65 项、`RecommendationFeedTest`、`MobilePlaybackStreamSourceTest`、`StreamSchedulerLadderTest` 全部通过 |
+| 客户端单测 | PASS：`:app:testDebugUnitTest` 62 项全部通过 |
+| 完整 core 测试 | 既有环境失败：358 项中 1 项 `Ep46DiagTest.probe` 失败、12 项跳过，与 v1.1.57/v1.1.59 记录一致 |
+| lint / Release APK / AAB | PASS：`:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` |
+| 版本与签名 | PASS：`versionName=1.1.62`、`versionCode=10162`；APK v2 签名通过，证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致 |
+| S621 覆盖安装 | PASS：`adb install -r` 返回 Success；设备安装包 SHA-256 `4a5fde6097420153cfda952a658b5b983d93ae98aebf845105d4d863b4f25653` 与本地 APK 一致，`firstInstallTime` 保持 `2026-11-22 15:03:54` |
+| S621 冷启动 | PASS：`Status: ok / LaunchState: COLD / TotalTime 607 ms`，首页正常，自动同步成功，无 `FATAL EXCEPTION` |
+| S621 目标剧系列列表 | PASS：详情页显示“已上线 4 季 · 1 季待上线”，列出第 1 季（全 260 集）、第 2 季（全 243 集）、第 3 季（全 227 集）、第 4 季（本剧，全 224 集）、第 5 季（待上线） |
+| S621 第 1 季 | PASS：进入第 1 季《穿成反派黄毛，冰川校花赖上我》并起播第 1 集，日志为 `series=7701272618401270809`、1080P |
+| S621 第 1 季连播 | PASS：第 1 季连续自动连播第 15→18 集均命中预加载/预热/复用，首帧 `166–207 ms` |
+| S621 第 2 季 | PASS：进入第 2 季《穿成反派黄毛，冰川校花赖上我第二季》，显示“第2季 · 本剧 · 全243集” |
+| S621 第 3 季 | PASS：进入第 3 季《穿成反派黄毛，冰川校花赖上我第三季》，显示“第3季 · 本剧 · 全227集” |
+| 推荐页即时换片 | PASS（另一对话提交的 `97e7afc` 基线及定向测试）：推荐窗口、进行中请求复用、预解码与播放通道刷新由 `RecommendationWindowTest`、`RecommendationFeedTest`、`MobilePlaybackStreamSourceTest`、`StreamSchedulerLadderTest` 覆盖；本轮合并版 Release 未重复做推荐页长时实机矩阵 |
+
+### 未验证 / 风险
+
+- S621 的输入均为 ADB 注入按键与点击，未使用物理遥控器。
+- 推荐页快速换片的长时实机矩阵来自另一对话的 Debug 验证；本轮合并版 Release 实机重点复测了冷启动、目标剧第 1–3 季与第 1 季连续连播。
+- 完整 core 测试的既有联网探针 `Ep46DiagTest.probe` 仍为环境失败，未作为本次回归门禁通过。
+
+产物：
+
+- APK：`app-release.apk`，3,045,160 字节，SHA-256 `4A5FDE6097420153CFDA952A658B5B983D93AE98AEBF845105D4D863B4F25653`
+- AAB：`app-release.aab`，4,534,496 字节，SHA-256 `48792CC6063E946040D68CE7FDFE61E34B760B7AF1ED8E9F41CFD5DC3B1CF073`
