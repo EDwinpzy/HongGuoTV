@@ -211,6 +211,13 @@ class MainActivity: Activity() {
         previewCommitFailsafe=null
         return true
     }
+    /** A new recommendation press supersedes any frame commit that is still in flight. */
+    private fun cancelPreviewCommitGate() {
+        previewCommitToken++
+        previewCommitPending=false
+        previewCommitFailsafe?.let { main.removeCallbacks(it) }
+        previewCommitFailsafe=null
+    }
     private var prefetchJob: java.util.concurrent.Future<*>?=null
     private var prefetchScope: RequestScope?=null
     private var prefetchEpoch=0
@@ -1366,6 +1373,7 @@ class MainActivity: Activity() {
     private fun playRecommendationFeedItem(index: Int,keyTime: Long=0L) {
         if(!recommendationFeedMode) return
         val item=recommendationFeedItems.getOrNull(index) ?: return
+        cancelPreviewCommitGate()
         cancelRecommendationSelection()
         val request=recommendationNavigation.select(index,keyTime)
         if(screen=="player") hidePlaybackOverlay()
@@ -1803,15 +1811,15 @@ class MainActivity: Activity() {
         if(!recommendationFeedMode || screen!="player" || !foreground || playError || sleepStopped) return
         val p=player ?: return
         val now=android.os.SystemClock.elapsedRealtime()
-        // 2026-12-18: a hot handoff has not reported isPlaying yet; blocking here left
-        // the feed with nothing prepared for the next rapid press.
-        if(!playbackReady) return
         if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
         promotePreparedRecommendation()
         val window=recommendationAhead()
         val adjacent=window.firstOrNull() ?: return
         upgradeRecommendationWarm()
         prepareRecommendationStandby()
+        // The warmed standby above may decode before the current player reports READY.
+        // Anything that reads from the network still waits for the visible row.
+        if(!playbackReady) return
         val adjacentReady=recommendationStreamKey(adjacent) in preparedEpisodes
         val requiredBase=if(adjacentReady) PREFETCH_RECOMMEND_BUFFER_MS else 1_500L
         // 2026-12-18: right after a hot handoff the player has barely buffered, so the
@@ -2077,9 +2085,9 @@ class MainActivity: Activity() {
         }
         val existing=standby
         if(existing!=null) {
-            if(existing.video===remote) return
-            if(targetIndex!=primaryIndex) return
-            releasePreview(existing)
+            if(existing.video===remote && existing.position==recommendationResumeTarget(data).position) return
+            if(existing.video!==remote) releasePreview(existing)
+            else return
         }
         val target=recommendationResumeTarget(data)
         prepareStandby(remote,data.episodes[target.index],target.position,drainRetired=false)
@@ -4282,6 +4290,7 @@ class MainActivity: Activity() {
                                 if(!released) return@Runnable
                                 main.post {
                                     drainRetiringPlayers()
+                                    if(active() && recommendationFeedMode) prefetchRecommendationFeedStream()
                                     // 2026-12-18: the display mode was held back until the
                                     // handoff frame was committed; apply it now that the
                                     // panel reconfiguration cannot delay the switch.
@@ -4299,7 +4308,6 @@ class MainActivity: Activity() {
                                         danmakuOverlay?.shutdown()
                                         if(library.danmaku && danmakuOverlay!=null) startDanmakuFetch()
                                     }
-                                    if(active() && recommendationFeedMode) prefetchRecommendationFeedStream()
                                 }
                             }
                             if(Build.VERSION.SDK_INT>=29 && root.isHardwareAccelerated) {
