@@ -1869,3 +1869,29 @@ Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。�
 
 - APK SHA-256 `91E5792755EEF0C7B2A03BA9E235BA42912EABABA7410370B40B7397B077B17A`
 - AAB SHA-256 `FD5DC51C7E925393F921F2FFD767BC93FACED703F4793BA4048E6008A3100512`
+
+## 2026-12-19 推荐页即时换片、缓存与刷新验收（v1.1.62，10162）
+
+- 稳定基线：`97e7afc` 合入主线后由并行发布任务生成 v1.1.62；本任务未覆盖已有 tag/Release，S621 上安装的正式包已核对为 v1.1.62，SHA-256 与 GitHub Release 资产一致。
+- 实测输入：ADB `input keyevent` 注入，不是物理遥控器；S621 上保留数据覆盖安装正式包。
+
+| 检查 | 结果 |
+| --- | --- |
+| 正常节奏向下切换 | PASS：连续 6 次，间隔 2.5 秒；全部 `cached=true`、`hot=true`，首帧 230/496/227/346/635/425 ms（另一轮 221/470/416/302/358/240 ms） |
+| 450ms 快速连按 | PASS：6 次按键均产生独立 `Preview frame`，目标索引连续且无重复；存在设备高负载下个别首帧延迟到 0.6–1.2 秒，未丢按键 |
+| 向上回切 | PASS：首次向上回切 1731 ms，随后回切 176 ms；目标命中缓存、无重复视频 |
+| 去重 | PASS：推荐页分页日志 `fresh/novel` 正常，预览序列无重复 series/video；`VIDEO_CACHE_LIMIT=20` 保持 |
+| 顶部菜单再按刷新 | PASS（先前 Debug 构建）：`Channel refreshed tab=10 screen=player feed=true`，推荐流重新进入且不破坏去重状态 |
+| 发布门禁 | 客户端单测、`lintVitalRelease`、`assembleRelease`、`bundleRelease` 通过；`core:test` 355 项中仅既有 `Ep46DiagTest.probe` 因外部内容接口 HTTP 444 失败，12 项跳过 |
+| 正式包校验 | PASS：`versionName=1.1.62`、`versionCode=10162`；APK v2 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`；设备 APK SHA-256 与 Release 资产 `4a5fde6097420153cfda952a658b5b983d93ae98aebf845105d4d863b4f25653` 一致 |
+| S621 覆盖安装 | PASS：`install -r` 保留数据与登录态；安装后冷启动、推荐页进入、上下切换、快速连按均无 `FATAL` / `UninitializedPropertyAccessException` / `AcquireVdec` / 播放降级回退 |
+
+### 未验证 / 风险
+
+- 450ms 快速连按受硬件解码首帧与系统负载影响，个别行不是 200–400ms；按键不丢失、目标不重复，但“0 等待”只能按实测延迟描述。
+- 首次进入推荐页仍需先解析首条视频；瞬间切换仅针对已解析缓存命中后的后续行。
+- 物理遥控器未验证；以上按键均为 ADB 注入。
+- 已有 v1.1.62 Release 由并行任务创建，本记录仅补充本任务在正式包上的验收，不修改该 Release 资产。
+
+- 正式包 APK SHA-256 `4A5FDE6097420153CFDA952A658B5B983D93AE98AEBF845105D4D863B4F25653`（3,045,160 字节）
+- 正式包 AAB SHA-256 `48792CC6063E946040D68CE7FDFE61E34B760B7AF1ED8E9F41CFD5DC3B1CF073`（4,534,496 字节）
