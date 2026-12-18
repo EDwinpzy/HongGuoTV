@@ -5,7 +5,13 @@ package com.hongguotv.core
 import java.io.IOException
 import org.json.JSONObject
 
-data class RelatedWork(val series: Series, val season: String, val upcoming: Boolean, val seasonIndex: Int = 0) {
+data class RelatedWork(
+    val series: Series,
+    val season: String,
+    val upcoming: Boolean,
+    val seasonIndex: Int = 0,
+    val officialSeason: Boolean = false,
+) {
     val label
         get() =
             listOf(season, if (upcoming) "待上线 · 预约" else "已上线")
@@ -47,8 +53,23 @@ object RelatedWorks {
         return titleBase(match.groupValues[1]) to number
     }
 
-    private fun RelatedWork.officialSeason(): Int? =
+    private fun RelatedWork.seasonNumber(): Int? =
         seasonFromTag(season) ?: seasonIndex.takeIf { it > 0 }
+
+    private fun RelatedWork.matchesTitleStem(currentStem: String): Boolean =
+        SearchSuggest.searchText(displayLabel()?.first ?: series.title) == currentStem
+
+    private fun RelatedWork.validExplicitSeason(): Int? =
+        seasonFromTag(season)?.takeIf { tagged ->
+            (seasonIndex <= 0 || seasonIndex == tagged) &&
+                (titleSeason() == null || titleSeason() == tagged)
+        }
+
+    private fun RelatedWork.titleSeason(): Int? =
+        displaySeason(series.title)?.second ?: inlineDisplaySeason(series.title)?.second
+
+    private fun RelatedWork.isSameSeries(currentStem: String): Boolean =
+        matchesTitleStem(currentStem) || (officialSeason && validExplicitSeason() != null)
 
     private fun chineseDisplaySeason(title: String): Pair<String, Int>? {
         val normalized = normalizeTitle(title)
@@ -69,9 +90,10 @@ object RelatedWorks {
     private fun RelatedWork.displayLabel(): Pair<String, Int>? {
         displaySeason(series.title)?.let { return it }
         val chinese = chineseDisplaySeason(series.title)
-        if (chinese != null && (officialSeason() == chinese.second ||
-                (officialSeason() == null && series.descriptionConfirmsSeason(chinese)))) return chinese
-        return inlineDisplaySeason(series.title)?.takeIf { it.second == officialSeason() }
+        val official = seasonNumber()
+        if (chinese != null && (official == chinese.second ||
+                (official == null && series.descriptionConfirmsSeason(chinese)))) return chinese
+        return inlineDisplaySeason(series.title)?.takeIf { it.second == official }
     }
 
     internal fun displaySeason(title: String): Pair<String, Int>? {
@@ -90,7 +112,7 @@ object RelatedWorks {
             val key = SearchSuggest.searchText(base)
             rows.any { row ->
                 val title = row.displayLabel()
-                row.series.id != current.id && title != null && row.officialSeason() == title.second &&
+                row.series.id != current.id && title != null && row.seasonNumber() == title.second &&
                     SearchSuggest.searchText(title.first) == key
             }
         }
@@ -103,16 +125,18 @@ object RelatedWorks {
         val key = SearchSuggest.searchText(currentDisplaySeason(current, rows)?.first ?: current.title)
         return rows.sortedWith(compareBy<RelatedWork> { it.displayStem() != key }
             .thenBy { it.displayStem() }
-            .thenBy { it.officialSeason() ?: displaySeason(it.series.title)?.second ?: 1 })
+            .thenBy { it.seasonNumber() ?: displaySeason(it.series.title)?.second ?: 1 })
     }
 
     /**
      * Actual seasons belonging to the current series, one row per season.
      *
      * The related-work cell mixes official seasons with same-IP spin-offs and duplicate
-     * uploads. Keep only rows whose title shares the current title's season-stripped stem,
-     * then collapse duplicates by season number. Playable rows win over unpublished rows.
-     * Within those groups, an explicit season tag wins over a generic `同IP` label.
+     * uploads. An explicit official season tag (`第N季`) is authoritative even when the
+     * series changed its title between seasons. Rows without that evidence fall back to
+     * matching the season-stripped title stem; generic `同IP` labels never qualify through
+     * their numeric season index alone. Collapse duplicates by season number, preferring
+     * playable rows, official season evidence, and explicit title season numbers.
      *
      * [includeCurrent] adds the current series as its own season so the player sidebar can
      * mark "本剧" and still offer the surrounding seasons. A series with no siblings returns
@@ -133,9 +157,10 @@ object RelatedWorks {
             grouped.getOrPut(currentSeason) { mutableListOf() } += own to true
         }
         rows.forEach { row ->
-            if (row.series.id == current.id || row.displayStem() != currentStem) return@forEach
-            val season = row.officialSeason()
-                ?: row.displayLabel()?.second ?: 1
+            if (row.series.id == current.id) return@forEach
+            val explicit = row.validExplicitSeason()
+            if (!row.isSameSeries(currentStem)) return@forEach
+            val season = explicit ?: row.displayLabel()?.second ?: row.seasonIndex.takeIf { it > 0 } ?: 1
             grouped.getOrPut(season) { mutableListOf() } += row to false
         }
         return grouped.entries
@@ -151,6 +176,7 @@ object RelatedWorks {
                             }
                         }
                             .thenBy { (row, _) -> if (seasonFromTag(row.season) == season) 0 else 1 }
+                            .thenBy { (row, _) -> if (row.officialSeason) 0 else 1 }
                             .thenBy { (row, _) -> displaySeason(row.series.title)?.let { 0 } ?: 1 }
                             .thenBy { (row, _) -> row.series.title.length }
                             .thenBy { (row, _) -> row.series.id }
@@ -160,21 +186,22 @@ object RelatedWorks {
             }
     }
 
-    /** Conservative: identical title stem, consecutive season, unique playable candidate. */
+    /** Conservative: identical title stem or explicit official tag, consecutive, unique playable. */
     fun nextSeason(current: Series, rows: List<RelatedWork>): RelatedWork? {
         val currentLabel = currentDisplaySeason(current, rows)
         val number = currentLabel?.second ?: 1
         val currentStem = SearchSuggest.searchText(currentLabel?.first ?: current.title)
         if (currentStem.isBlank()) return null
-        return rows.filter { row ->
-            val candidateTitle = row.displayLabel()
-            val fromTitle = candidateTitle?.second
-            val index = row.seasonIndex.takeIf { it > 0 } ?: row.officialSeason() ?: fromTitle
-            !row.upcoming && row.series.id != current.id && index == number + 1 &&
-                (fromTitle == null || fromTitle == index) &&
-                (row.officialSeason() == null || row.officialSeason() == index) &&
-                row.displayStem() == currentStem
-        }.singleOrNull()
+        val candidates = rows.filter { row ->
+            val explicit = row.validExplicitSeason()
+            val rawOfficial = seasonFromTag(row.season) ?: row.seasonIndex.takeIf { it > 0 }
+            val index = rawOfficial ?: row.titleSeason()
+            val indexConsistent = row.seasonIndex <= 0 || index == row.seasonIndex
+            val sameSeries = row.isSameSeries(currentStem)
+            indexConsistent && !row.upcoming && row.series.id != current.id &&
+                index == number + 1 && sameSeries
+        }
+        return candidates.filter { it.officialSeason }.ifEmpty { candidates }.singleOrNull()
     }
 
     fun parse(raw: String, currentId: String): List<RelatedWork> = parse(JSONObject(raw), currentId)
@@ -200,8 +227,9 @@ object RelatedWorks {
                 val upcoming = type == 1007
                 if (!upcoming && (row.optBoolean("disable_play") || row.optInt("episode_cnt") <= 0))
                     return@mapNotNull null
+                val tagText = row.optJSONObject("tag_info")?.str("text").orEmpty()
                 val season =
-                    row.optJSONObject("tag_info")?.str("text").orEmpty().ifBlank {
+                    tagText.ifBlank {
                         row.optInt("season_index").takeIf { it > 0 }?.let { "第${it}季" }.orEmpty()
                     }
                 RelatedWork(
@@ -215,6 +243,7 @@ object RelatedWorks {
                     season,
                     upcoming,
                     row.optInt("season_index").coerceAtLeast(0),
+                    seasonFromTag(tagText) != null,
                 )
             }
             .distinctBy { it.series.id }

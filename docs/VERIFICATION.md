@@ -1869,3 +1869,39 @@ Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。�
 
 - APK SHA-256 `91E5792755EEF0C7B2A03BA9E235BA42912EABABA7410370B40B7397B077B17A`
 - AAB SHA-256 `FD5DC51C7E925393F921F2FFD767BC93FACED703F4793BA4048E6008A3100512`
+
+## 2026-12-19 系列剧改名分季归组与冷启动同步保护（v1.1.60，10160）
+
+### 修复内容
+
+- 根因是“相关作品”里的真实系列季使用 `tag_info.text = 第N季`，同 IP 衍生剧使用 `tag_info.text = 同IP`；旧客户端只按标题去掉季号后的词干比较，导致《化身黄毛，冰川校花赖上我第四季》只显示第 4、5 季，改名的第 1–3 季被过滤。
+- `RelatedWorks` 解析并保留官方明确季标签。当前剧始终保留；官方明确季标签的条目可跨标题归入当前系列；没有官方季标签的条目仍按标题词干兜底。`同IP` 衍生剧不会仅因 `season_index > 0` 被归入当前系列。同季重复项优先可播放、官方季标签、明确标题季号。
+- `RelatedWorks.nextSeason()` 支持按官方明确季标签跨标题查找下一季，排除 `同IP`、待上线、非连续季和重复候选。
+- `ContentRepository.seriesSeasons()` 在官方接口返回多个有效季时直接采用，不再要求季号必须连续为 `1..N`。
+- `AccountController.refresh()` / `historySignature()` 增加本机库加载保护，避免已保存登录态在冷启动、本机库尚未加载完成时自动同步访问 `Library` 而崩溃。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 相关 core 单测 | PASS：`RelatedWorksTest` 17 项、`ContentRepositoryTest` 65 项全部通过 |
+| 客户端单测 | PASS：`:app:testDebugUnitTest` 57 项全部通过 |
+| lint / Release APK / AAB | PASS：`:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` |
+| 版本与签名 | PASS：`versionName=1.1.60`、`versionCode=10160`；APK v2 签名通过，证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致 |
+| 完整 core 测试（此前运行） | 既有环境失败：350 项中 1 项失败、12 跳过；`Ep46DiagTest.probe` 联网探针失败，与 v1.1.57/v1.1.59 记录一致，非本次改动回归 |
+| 实时接口验证 | PASS：第 4 季返回 5 季，第 1–3 季改名剧集分别归入第 1、2、3 季，第 5 季待上线；`同IP` 的《逆转黄毛》《晨晚之间》未混入。另验证《持械入宋》13 季、《伪人降临！我是全场唯一预言家》8 季正常 |
+| S621 覆盖安装 | PASS：`adb install -r` 返回 Success，安装后为 `versionCode=10160`、`versionName=1.1.60`，`firstInstallTime` 保持 `2026-11-22 15:03:54` |
+| S621 冷启动 | PASS：修复启动保护后 `am start -W` 为 `Status: ok / LaunchState: COLD / TotalTime 568 ms`，`topResumedActivity` 为红果短剧；`Home displayed cached=true elapsedMs=667`，自动同步成功，无 `FATAL EXCEPTION` |
+| S621 目标剧系列列表 | PASS：搜索并打开《化身黄毛，冰川校花赖上我第四季》，详情页显示“已上线 4 季 · 1 季待上线”，列出第 1 季（全 260 集）、第 2 季（全 243 集）、第 3 季（全 227 集）、第 4 季（本剧，全 224 集）、第 5 季（待上线） |
+| S621 第 1–3 季跳转 | PASS：依次进入第 1 季《穿成反派黄毛，冰川校花赖上我》（全 260 集）、第 2 季《穿成反派黄毛，冰川校花赖上我第二季》（全 243 集）、第 3 季《穿成反派黄毛，冰川校花赖上我第三季》（全 227 集），对应标签均显示“本剧” |
+
+### 未验证 / 风险
+
+- S621 的输入均为 ADB 注入按键与点击，未使用物理遥控器。
+- S621 在完成 v1.1.60 验证后被并行任务覆盖安装了其他版本，因此未在同一份 v1.1.60 包上长时间复测；上述系列季与冷启动结果均为覆盖安装后至覆盖前的实机证据。
+- 完整 core 测试的联网探针 `Ep46DiagTest.probe` 仍为既有环境失败，未作为本次回归门禁通过。
+
+产物：
+
+- APK：`app-release.apk`，3,031,196 字节，SHA-256 `57681BC03DF5679A0D41E6160B6DF17F31573592E3235DF31E8D73F3263B557B`
+- AAB：`app-release.aab`，4,501,949 字节，SHA-256 `484D5A59A27EA899CBB426BDE5C199DCAD8015146ED817B17D95DCF41ADF8A0A`

@@ -168,6 +168,70 @@ class RelatedWorksTest {
     }
 
     @Test
+    fun officialSeasonTagsGroupRenamedSeasonsAndExcludeSameIpSpinOffs() {
+        val payload =
+            """{"code":0,"data":[{"show_type":547,"cell_name":"相关作品","video_data":[
+              {"series_id":"801","title":"穿成反派黄毛，冰川校花赖上我","content_type":1004,"episode_cnt":260,"season_index":1,"tag_info":{"text":"第1季"}},
+              {"series_id":"802","title":"穿成反派黄毛，冰川校花赖上我第二季","content_type":1004,"episode_cnt":243,"season_index":2,"tag_info":{"text":"第2季"}},
+              {"series_id":"803","title":"穿成反派黄毛，冰川校花赖上我第三季","content_type":1004,"episode_cnt":227,"season_index":3,"tag_info":{"text":"第3季"}},
+              {"series_id":"804","title":"化身黄毛，冰川校花赖上我第四季","content_type":1004,"episode_cnt":224,"season_index":4,"tag_info":{"text":"第4季"}},
+              {"series_id":"805","title":"化身黄毛，冰川校花赖上我第五季","content_type":1007,"episode_cnt":0,"season_index":5,"tag_info":{"text":"第5季"}},
+              {"series_id":"901","title":"逆转黄毛，校花跨城表白我第一季","content_type":1004,"episode_cnt":191,"season_index":1,"tag_info":{"text":"同IP"}},
+              {"series_id":"902","title":"晨晚之间","content_type":1004,"episode_cnt":119,"season_index":1,"tag_info":{"text":"同IP"}}
+            ]}]}"""
+        val parsed = RelatedWorks.parse(payload, "999")
+        val current = Series("804", "化身黄毛，冰川校花赖上我第四季")
+        val seasons = RelatedWorks.seasons(current, parsed)
+        assertEquals(listOf(1, 2, 3, 4, 5), seasons.map { it.seasonIndex })
+        assertEquals(listOf("801", "802", "803", "804", "805"), seasons.map { it.series.id })
+        assertEquals("第4季", seasons.single { it.series.id == "804" }.season)
+        assertTrue(seasons.last().upcoming)
+        assertFalse(seasons.any { it.series.id == "901" || it.series.id == "902" })
+        assertTrue(parsed.single { it.series.id == "901" }.season == "同IP")
+        assertFalse(parsed.single { it.series.id == "901" }.officialSeason)
+    }
+
+    @Test
+    fun renamedSeriesCanFindNextSeasonAndSeasonOneIncludesCurrent() {
+        val payload =
+            """{"code":0,"data":[{"show_type":547,"cell_name":"相关作品","video_data":[
+              {"series_id":"801","title":"穿成反派黄毛，冰川校花赖上我","content_type":1004,"episode_cnt":260,"season_index":1,"tag_info":{"text":"第1季"}},
+              {"series_id":"802","title":"穿成反派黄毛，冰川校花赖上我第二季","content_type":1004,"episode_cnt":243,"season_index":2,"tag_info":{"text":"第2季"}},
+              {"series_id":"803","title":"穿成反派黄毛，冰川校花赖上我第三季","content_type":1004,"episode_cnt":227,"season_index":3,"tag_info":{"text":"第3季"}},
+              {"series_id":"804","title":"化身黄毛，冰川校花赖上我第四季","content_type":1004,"episode_cnt":224,"season_index":4,"tag_info":{"text":"第4季"}},
+              {"series_id":"805","title":"化身黄毛，冰川校花赖上我第五季","content_type":1007,"episode_cnt":0,"season_index":5,"tag_info":{"text":"第5季"}},
+              {"series_id":"901","title":"逆转黄毛，校花跨城表白我第一季","content_type":1004,"episode_cnt":191,"season_index":1,"tag_info":{"text":"同IP"}}
+            ]}]}"""
+        val parsed = RelatedWorks.parse(payload, "999")
+        val third = Series("803", "穿成反派黄毛，冰川校花赖上我第三季")
+        val fourth = Series("804", "化身黄毛，冰川校花赖上我第四季")
+        val first = Series("801", "穿成反派黄毛，冰川校花赖上我")
+        assertEquals("804", RelatedWorks.nextSeason(third, parsed)?.series?.id)
+        assertEquals("802", RelatedWorks.nextSeason(first, parsed)?.series?.id)
+        assertNull(RelatedWorks.nextSeason(fourth, parsed))
+        assertEquals(listOf(1, 2, 3, 4, 5), RelatedWorks.seasons(first, parsed).map { it.seasonIndex })
+        assertEquals("801", RelatedWorks.seasons(first, parsed).first().series.id)
+    }
+
+    @Test
+    fun sameIpSpinoffNeverEntersSeriesThroughTitleOrSeasonIndexAlone() {
+        val payload =
+            """{"code":0,"data":[{"show_type":547,"cell_name":"相关作品","video_data":[
+              {"series_id":"811","title":"长夜归人","content_type":1004,"episode_cnt":80,"season_index":1,"tag_info":{"text":"第1季"}},
+              {"series_id":"812","title":"长夜归人第二季","content_type":1004,"episode_cnt":90,"season_index":2,"tag_info":{"text":"第2季"}},
+              {"series_id":"813","title":"长夜归人外传","content_type":1004,"episode_cnt":100,"season_index":3,"tag_info":{"text":"同IP"}},
+              {"series_id":"814","title":"长夜归人外传第二季","content_type":1004,"episode_cnt":40,"season_index":4,"tag_info":{"text":"同IP"}},
+              {"series_id":"815","title":"长夜归人·同世界","content_type":1004,"episode_cnt":50,"season_index":0,"tag_info":{"text":"同IP"}}
+            ]}]}"""
+        val parsed = RelatedWorks.parse(payload, "999")
+        val current = Series("812", "长夜归人第二季")
+        val seasons = RelatedWorks.seasons(current, parsed)
+        assertEquals(listOf("811", "812"), seasons.map { it.series.id })
+        assertNull(RelatedWorks.nextSeason(current, parsed))
+        assertEquals("812", RelatedWorks.nextSeason(Series("811", "长夜归人"), parsed)?.series?.id)
+    }
+
+    @Test
     fun playerSeasonsKeepOnlySameTitleSeasonsAndPreferOfficialEntries() {
         val current = Series("10", "持械入宋：第二季")
         val rows = listOf(

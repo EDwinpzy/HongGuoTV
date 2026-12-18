@@ -685,8 +685,7 @@ class ContentRepository(
         val localRows = local.distinctBy { it.id }.filter { it.id !in knownIds }
             .map { RelatedWork(it, "", false) }
         val available = RelatedWorks.seasons(current, official + localRows)
-        val lastSeason = available.lastOrNull()?.seasonIndex ?: 0
-        val resolved = if (available.size > 1 && available.size == lastSeason) {
+        val resolved = if (official.size > 1 && available.size > 1) {
             available
         } else {
             val base = RelatedWorks.currentDisplaySeason(current, official)?.first ?: current.title.trim()

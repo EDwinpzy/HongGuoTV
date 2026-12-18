@@ -424,9 +424,10 @@ class AccountController(
     }
 
     private fun historySignature(): List<Pair<WatchProgress, Boolean>> =
-        library.history().map { row ->
-            row to library.watched(row.series.id)
-        }
+        if (!library.isLoaded) emptyList() else
+            library.history().map { row ->
+                row to library.watched(row.series.id)
+            }
 
     val showing
         get() =
@@ -1156,7 +1157,9 @@ class AccountController(
 
     private fun refresh() {
         val account = credentials ?: return
-        if (busy || closed) return
+        // The session can be restored while MainActivity is still loading the local
+        // library. Defer the sync until the tick retries after the load finishes.
+        if (!library.isLoaded || busy || closed) return
         lastSyncAt = android.os.SystemClock.elapsedRealtime()
         status = "正在自动同步账号记录…"
         val historyBefore = historySignature()
