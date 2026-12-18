@@ -1895,3 +1895,22 @@ Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。�
 
 - 正式包 APK SHA-256 `4A5FDE6097420153CFDA952A658B5B983D93AE98AEBF845105D4D863B4F25653`（3,045,160 字节）
 - 正式包 AAB SHA-256 `48792CC6063E946040D68CE7FDFE61E34B760B7AF1ED8E9F41CFD5DC3B1CF073`（4,534,496 字节）
+
+## 2026-12-19 推荐页连按稳定性优化（v1.1.63，10163）
+
+- 输入方式：S621 上使用 ADB `input keyevent` 注入，未使用物理遥控器。
+- 修改边界：推荐页后台解析通道顺序、首播 READY 前的预热抑制、热切换信息面板延后、复用播放器作为 standby、按 key 的前台/后台解析槽。
+- 保留边界：`VIDEO_CACHE_LIMIT=20`、推荐持久化与会话内去重、首页/历史 5 秒刷新、顶部菜单再按刷新、后台禁止 360P 降级、speculative 跳过 `mobile-v5`。
+
+| 检查 | 结果 |
+| --- | --- |
+| 450ms 快速连按 | PASS：6 次按键均产生独立 `Preview frame`，目标索引连续且无重复，全程 `cached=true`、`hot=true`；首帧 221/380/613/355/613/777 ms |
+| 缓存与去重 | PASS：翻页日志 `fresh/novel` 正常，预览 series/video 序列唯一，缓存上限保持 20 条 |
+| 后台通道 | PASS：后台 speculative 改为按优先级逐档探测，避免多条 MP4 header 请求互相拖到超时 |
+| 已知边界 | 极短时间连续翻到第 8 条后，设备带宽与解码器准备窗口可能使个别行 `cached=false` 并回退到 0.7–2.2 秒首帧；未吞键、未重复、未出现播放降级回退 |
+| 客户端单测 / lint / Release 构建 | PASS：`:app:testDebugUnitTest` 62 项、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 全部成功 |
+| core 单测 | PASS（除既有外部依赖）：`:core:test` 355 项中 354 项通过、12 项跳过；唯一失败为既有 `Ep46DiagTest.probe` 外部内容接口 HTTP 444 |
+| 正式包校验 | PASS：`versionName=1.1.63`、`versionCode=10163`；APK v2 签名证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致；APK SHA-256 `CB39D69F49C1678165ADA0349E46C51B619E0EE5F0C6DC920387E7BEA2DCEC6B`（3,045,783 字节）；AAB SHA-256 `8725A9FC2DF1FC40CC05A8D33D3C8212ECFA9D9EC3D963DE399C7C3C099BBF65`（4,535,870 字节） |
+| S621 覆盖安装 | PASS：`install -r` 成功，`versionCode=10163`、`versionName=1.1.63`，`firstInstallTime=2026-11-22 15:03:54`，应用数据与登录态保留 |
+| 正式包切换复测 | PASS：6 次向下切换全部 `cached=true`、`hot=true`，首帧 450/515/594/618/500/527 ms；2 次向上回切均命中缓存并成功显示首帧；无重复 series/video、无吞键、无 `FATAL` / `UninitializedPropertyAccessException` |
+| 投影仪 | 用户明确要求不关机；发布后保持设备开机 |
