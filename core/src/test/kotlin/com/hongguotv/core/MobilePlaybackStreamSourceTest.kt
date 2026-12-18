@@ -131,14 +131,17 @@ class MobilePlaybackStreamSourceTest {
     }
 
     @Test
-    fun productionChainStartsWithCurrentAppChannel() {
+    fun productionChainStartsWithTheServedChannel() {
         val http = OkHttpClient()
         val names = StreamSource.default(
             AppApiTransport(http), http, "UA", "https://example.test",
         ).map { it.name }
-        assertEquals("mobile-v5", names.first())
+        // 2026-12-18 (v1.1.58, S621 measured): mobile-v5's preload POST answered EMPTY on
+        // every measured log (0 served ladders) while multi-video-model served 15, so the
+        // served channel leads and mobile-v5 stays as the recovery path.
+        assertEquals("multi-video-model", names.first())
         assertEquals(
-            listOf("mobile-v5", "multi-video-model", "app-api", "web-fallback", "public-mp4"),
+            listOf("multi-video-model", "mobile-v5", "app-api", "web-fallback", "public-mp4"),
             names,
         )
     }
@@ -179,18 +182,41 @@ class MobilePlaybackStreamSourceTest {
         assertTrue(spareUsed)
     }
 
+    /**
+     * 2026-12-18 (S621 measured): the `video_tab` GET answers HTTP 200 + 0 bytes for
+     * every identity on this channel, so a background read costs exactly ONE request -
+     * the preload POST on the main identity, the same request the foreground is served
+     * by. Probing the tab route on the spare identity only burned its quota and turned
+     * every prefetch into a miss.
+     */
     @Test
-    fun speculativeMissDoesNotIssueAnUnusedSpareRequest() {
-        val calls = java.util.concurrent.atomic.AtomicInteger()
+    fun speculativeMissCostsExactlyThePreloadPost() {
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Request>())
         val http = OkHttpClient.Builder().addInterceptor { chain ->
-            calls.incrementAndGet()
-            response(chain.request(), "")
+            val request = chain.request()
+            requests += request
+            response(request, "")
         }.build()
-        session.profile(http)
-        val source = MobilePlaybackStreamSource(http, session, { now }, signer)
+        var registrations = 0
+        val identities = PlaybackDeviceSession {
+            registrations++
+            if (registrations == 1) DeviceRegister.Registered("123456", "654321")
+            else DeviceRegister.Registered("999999", "888888")
+        }
+        identities.profile(http)
+        val source = MobilePlaybackStreamSource(http, identities, { now }, signer)
+
         val failure = runCatching { source.ladder(episode, 1080, ContentType.SHORT, speculative = true) }
+
         assertTrue(failure.exceptionOrNull() is EmptyPlaybackResponseException)
-        assertEquals(2, calls.get())
+        assertEquals(1, requests.size)
+        val post = requests.first()
+        assertEquals("POST", post.method)
+        assertEquals("/novel/player/multi_video_model/preload/v1", post.url.encodedPath)
+        // The main identity serves it; the spare identity stays reserved for the
+        // foreground tab recovery.
+        assertEquals("123456", post.url.queryParameter("device_id"))
+        assertEquals(1, registrations)
     }
 
     @Test

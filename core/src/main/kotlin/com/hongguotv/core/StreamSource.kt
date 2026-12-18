@@ -80,12 +80,19 @@ interface StreamSource {
             session: PlaybackDeviceSession = PlaybackDeviceSession.shared,
         ): List<StreamSource> =
             listOf(
-                // Current App protocol (0.16.14): preload/v1 with the v5 Medusa
-                // field-21 fix, then the same-identity video_tab GET. Keep this
-                // channel first: it is the server's current gate and its requests
-                // are bounded by PlaybackRouteTransport.
+            // 2026-12-18 (v1.1.58, S621 measured): the v5 preload POST answered EMPTY on
+            // every one of the 20 measured logs - 0 served ladders in total - while
+            // multi-video-model served 15. Keeping mobile-v5 first made every COLD press
+            // wait 3-5 s for an empty answer ("channel mobile-v5 ladder failed ...
+            // stage=mobile-preload") before the channel that actually serves a stream got
+            // its turn: "Playback ladder(6676ms)" for a row that resolves in ~600 ms on
+            // multi-video-model alone. The served channel goes first; mobile-v5 stays in
+            // the chain as the recovery path when the batch channel is rejected.
+            MultiVideoModelStreamSource(transport, http, session),
+            // Current App protocol (0.16.14): preload/v1 with the v5 Medusa
+            // field-21 fix, then the same-identity video_tab GET. Its requests
+            // are bounded by PlaybackRouteTransport.
                 MobilePlaybackStreamSource(http, session),
-                MultiVideoModelStreamSource(transport, http, session),
                 AppApiStreamSource(transport),
                 webFallback,
                 PublicMp4StreamSource(http, webUa, site),
@@ -140,9 +147,14 @@ internal class StreamScheduler(private val sources: List<StreamSource>) {
             try {
                 return@run source.stream(id, maxQuality, type, metadataAhead, speculative, seriesId)
             } catch (e: IOException) {
+                // 2026-12-18: a cancelled read is NOT a channel failure. Re-throw it at
+                // once so the caller sees the cancellation instead of a channel chain
+                // that keeps walking every remaining source on an already-dead scope.
+                if (PlaybackCancellation.isCancelled(e)) throw e
                 if (e is PlaybackSourceUnavailableException) deterministic = e else last = e
                 log.warning("channel ${source.name} failed for $id: $e")
             } catch (e: RuntimeException) {
+                if (PlaybackCancellation.isCancelled(e)) throw e
                 last = IOException("播放通道 ${source.name} 返回了无法解析的内容", e)
                 log.warning("channel ${source.name} parse failure for $id: $e")
             }
@@ -199,7 +211,21 @@ internal class StreamScheduler(private val sources: List<StreamSource>) {
                 // its empty answers stay on the signed path and get retried. Keep the
                 // The verified full public stream becomes the last resort only
                 // after the signed identity refresh has been exhausted.
+                // 2026-12-18: a BACKGROUND (speculative) read must never land on the
+                // website's 360p channels. Prefetching a 360p tier short-circuits the
+                // foreground HD attempt on the signed App API path and silently plays
+                // the recommendation feed at 360P. Background reads stay on the signed
+                // channels and fail instead of downgrading.
                 if (source.name == "public-mp4" && refreshes == 0) continue
+                if (speculative && source.name == "web-fallback") continue
+                // 2026-12-18 (S621 measured, both v1.1.57 and v1.1.58): the mobile-v5
+                // preload POST answers EMPTY for every background read
+                // ("speculative miss ... post=EmptyPlaybackResponseException"), so the
+                // channel only burns the background budget and the identity quota
+                // before multi-video-model's tab GET - the one path that actually
+                // serves a prefetch - gets its turn. Skip it for background reads and
+                // give the whole speculative budget to the served channel.
+                if (speculative && source.name == "mobile-v5") continue
                 try {
                     val preferred = preferBatch && index == 0
                     val tiers = if (preferred) {
@@ -219,6 +245,12 @@ internal class StreamScheduler(private val sources: List<StreamSource>) {
                         return tiers
                     }
                 } catch (e: IOException) {
+                    // 2026-12-18 (S621 measured): OkHttp reports scope.cancel() as a
+                    // plain IOException("Canceled"). Counting it as a channel failure
+                    // marked the round identity-recoverable, refreshed EVERY channel
+                    // identity and slept 350ms - one cancelled background read became
+                    // an identity storm that starved the next press. Re-throw it.
+                    if (PlaybackCancellation.isCancelled(e)) throw e
                     if (source.name == "public-mp4") {
                         // The public URL is an opportunistic last resort, not proof
                         // that the signed channels have a deterministic failure.
@@ -232,6 +264,7 @@ internal class StreamScheduler(private val sources: List<StreamSource>) {
                     if (identityRecoverable(e)) recoverable = true
                     log.warning("channel ${source.name} ladder failed for $id: $e (identity refresh=$refreshes)")
                 } catch (e: RuntimeException) {
+                if (PlaybackCancellation.isCancelled(e)) throw e
                     last = IOException("播放通道 ${source.name} 返回了无法解析的内容", e)
                     lastRecoverable = false
                     log.warning("channel ${source.name} ladder parse failure for $id: $e")

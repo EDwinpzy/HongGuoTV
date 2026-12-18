@@ -68,6 +68,48 @@ internal class PlaybackRoutes(
     }
 
     /**
+     * 2026-12-18 (S621 measured, v1.1.58 regression): the routes a background
+     * (speculative) read may try. It MUST keep the "most recent success first,
+     * skip cooling" ordering of [plan] - that ordering is what made the v1.1.57
+     * background prefetch succeed ("Prepared recommendation index=5 cached=5"),
+     * while a hard-coded first host turned EVERY background read into a miss
+     * ("speculative miss ... post=EmptyPlaybackResponseException" -> "Recommendation
+     * preload skipped").
+     *
+     * Two differences from [plan]:
+     *  - it always yields at least one GET, even when every route is cooling. [plan]
+     *    drops the GET entirely then, which left a background read issuing NO
+     *    request at all - the next press had to wait on a cold resolve;
+     *  - it never returns a POST route: a background read must not walk the slow
+     *    signed POST ladder (that budget belongs to the foreground).
+     *
+     * A background miss does not record route health (see
+     * MultiVideoModelStreamSource.tabModel), so these probes cannot poison the
+     * foreground's plan.
+     */
+    @Synchronized
+    fun speculativeGets(limit: Int = 2): List<Route> {
+        val now = clock()
+        val gets = routes.filter { it.get }
+        val ordered = gets.filter { health.getValue(it).blockedUntil <= now }
+            .sortedByDescending { health.getValue(it).success }
+            .toMutableList()
+        // A second host is the documented recovery for a risk-controlled empty answer
+        // ("retries on the same connection/host never escape ... each attempt rotates
+        // the host"), so fill up to [limit] with the remaining GET hosts in upstream
+        // order and always spend at least one request.
+        for (route in gets) {
+            if (ordered.size >= limit) break
+            if (route !in ordered) ordered += route
+        }
+        return ordered.ifEmpty { listOf(gets.first()) }
+    }
+
+    /** The single best background GET route (compatibility helper). */
+    @Synchronized
+    fun speculativeGet(): Route = speculativeGets(1).first()
+
+    /**
      * True when EVERY route last answered EMPTY and is still cooling (upstream 0.1.26
      * exhausted): the identity's quota picture is fully spent. The foreground rotates
      * the identity instead of re-walking known-dead routes - the fast-recovery path

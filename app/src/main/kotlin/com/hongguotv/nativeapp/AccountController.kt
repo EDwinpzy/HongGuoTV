@@ -1477,7 +1477,7 @@ class AccountController(
      * the default cadence.
      */
     fun syncIfStale(minIntervalMs: Long = DEFAULT_SYNC_INTERVAL_MS) {
-        if (!signedIn || busy || closed) return
+        if (!library.isLoaded || !signedIn || busy || closed) return
         val interval = minIntervalMs.coerceAtLeast(MIN_SYNC_INTERVAL_MS)
         val now = android.os.SystemClock.elapsedRealtime()
         if (lastSyncAt != 0L && now - lastSyncAt < interval) return

@@ -32,6 +32,12 @@ internal class WebFallbackStreamSource(
         speculative: Boolean,
         seriesId: String,
     ): StreamInfo {
+        // Background reads never touch the website channel (same rule as
+        // public-mp4 / app-api): a speculative hit here would hand the player a
+        // 360p URL and short-circuit the foreground's HD attempt on the signed
+        // App API path, which is exactly the silent 360P downgrade seen on the
+        // recommendation feed.
+        if (speculative) throw IOException("speculative read not served by web-fallback")
         // The protected endpoint accepts the public `v1_` preview tokens as well
         // as numeric episode IDs (numeric IDs currently answer HTTP 400, tokens
         // return the complete plain MP4).
@@ -62,6 +68,7 @@ internal class WebFallbackStreamSource(
                 codec = "h264",
                 qualityValue = 360,
                 isFallback = true,
+                channel = name,
             )
         }
     }

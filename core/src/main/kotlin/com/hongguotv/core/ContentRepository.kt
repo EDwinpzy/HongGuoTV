@@ -78,7 +78,9 @@ data class CatalogPage(val items: List<Series>, val hasMore: Boolean, val rankin
 data class StreamInfo(val url: String, val key: ByteArray?, val quality: String,
                       val codec: String = "", val width: Int = 0, val height: Int = 0,
                       val qualityValue: Int = 0, val isFallback: Boolean = false,
-                      val bitrate: Long = 0, val fps: Float = 0f)
+                      val bitrate: Long = 0, val fps: Float = 0f,
+                      /** The channel that served this tier; "" for synthetic/test tiers. */
+                      val channel: String = "")
 
 internal fun playbackQualityValue(width: Int, height: Int, definition: Int = 0): Int =
     when {
@@ -998,11 +1000,15 @@ class ContentRepository(
         require(metadataAhead.size <= 2 && metadataAhead.all(EpisodeDirectory::isEpisodeId))
         return PlaybackRequestBudget.run(if (speculative) 6_000 else 10_000) {
             if (!EpisodeDirectory.isNumeric(id)) {
+                // 2026-12-18: background reads never serve the 360p website fallback.
+                // Prefetching it made the recommendation feed silently play 360P
+                // instead of failing over to the foreground HD signed path.
+                if (speculative) throw IOException("speculative read not served by web-fallback")
                 return@run PlaybackPlan(listOf(webFallback.stream(id, maxQuality, type, emptyList(), speculative, seriesId)))
             }
             val tiers = streams.ladder(id, maxQuality, type, metadataAhead, speculative, seriesId)
             logger.info("ladder $id: " + tiers.joinToString {
-                "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps"
+                "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps/${it.channel}"
             })
             if (tiers.isEmpty() || tiers.any { it.isAvc() || it.isFallback } || speculative)
                 return@run PlaybackPlan(tiers)

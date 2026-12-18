@@ -30,6 +30,12 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
     @Volatile private var prefix=byteArrayOf()
     /** True only after [warmForPlayback] finished; the plain [warm] does not set it. */
     @Volatile var warmed: Boolean=false; private set
+    /**
+     * 2026-12-19 (S621 measured): a distant row is warmed to 512 KB and that used to set
+     * [warmed], so the later near-row warm-up returned early and the row never grew to
+     * the 2 MB prefix its standby needs. The bytes actually cached are the truth.
+     */
+    val cachedBytes: Int get() = prefix.size
     private class RetryableRangeException(message: String,cause: Throwable?=null): IOException(message,cause)
     private fun rangeOnce(start: Long,end: Long,deadline: Long): Range {
         if(closed) throw InterruptedIOException("播放请求已取消")
