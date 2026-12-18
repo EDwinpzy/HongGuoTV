@@ -15,17 +15,72 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecommendationFeedTest {
-    @Test fun publicRecommendationsOnlyExcludeItemsThatFailedPlaybackInThisVisit() {
+    @Test fun publicRecommendationsExcludeRepeatedIdsAndFamiliesAcrossChannelsAndPages() {
         val first=Series("100","星落人间",tags="武侠",landscape=false,contentType=ContentType.SHORT)
         val second=Series("200","星落人间第2季",tags="都市",contentType=ContentType.COMIC)
         val otherSource=first.copy(contentType=ContentType.AI)
         val items=listOf(first,second,first,otherSource)
         val queue=RecommendationQueue()
-        assertEquals(items,queue.offer(items))
-        assertEquals(items,queue.offer(items))
-        queue.markUnavailable(first)
-        assertEquals(listOf(second,otherSource),queue.offer(items))
-        assertEquals(items,RecommendationQueue().offer(items))
+        assertEquals(listOf(first),queue.offer(items))
+        assertTrue(queue.offer(items).isEmpty())
+        val next=Series("300","别的剧",contentType=ContentType.AI)
+        assertEquals(listOf(next),queue.offer(listOf(first,next,second)))
+        // A restored queue keeps the row out of the same visit, not out of the catalog:
+        // a later visit only sinks it behind the rows the user has not seen yet.
+        val restored=RecommendationQueue(queue.recordShown(first))
+        assertEquals(listOf(next,second),restored.offer(listOf(second,next,first)))
+    }
+
+    @Test fun watchHistoryDemotesRowsInsteadOfDroppingThem() {
+        val history=RecommendationSeen(setOf("100"),setOf("星落人间"))
+        val queue=RecommendationQueue()
+        val candidates=listOf(Series("100","换了名字"),Series("200","星落人间第六季"),Series("300","另一部"))
+        // Watched rows stay playable but sink behind the unseen row of the same batch.
+        assertEquals(listOf(candidates[2],candidates[0],candidates[1]),queue.offer(candidates,history))
+        assertEquals(1,queue.lastNovelCount)
+        assertEquals(listOf(candidates[2],candidates[0],candidates[1]),RecommendationQueue().offer(candidates,history))
+    }
+
+    @Test fun unavailableRowsNeverComeBackOnALaterPage() {
+        val broken=Series("100","星落人间",tags="武侠",contentType=ContentType.SHORT)
+        val other=Series("300","别的剧",contentType=ContentType.AI)
+        val queue=RecommendationQueue()
+        val snapshot=queue.markUnavailable(broken)
+        assertEquals(listOf(other),queue.offer(listOf(broken,other)))
+        val sequel=Series("400","星落人间第二季",contentType=ContentType.SHORT)
+        assertTrue(queue.offer(listOf(sequel)).isEmpty())
+        // A fresh visit starts a new session, so the dropped row is eligible again and
+        // only sinks behind the rows the user has not seen yet.
+        val restored=RecommendationQueue(snapshot)
+        assertEquals(listOf(other,broken),restored.offer(listOf(broken,other,sequel)))
+    }
+
+    @Test fun oneBatchOnlyEverYieldsTheFirstRowOfAFamily() {
+        val first=Series("100","星落人间",contentType=ContentType.SHORT)
+        val second=Series("200","星落人间第2季",contentType=ContentType.SHORT)
+        val other=Series("300","别的剧",contentType=ContentType.AI)
+        val queue=RecommendationQueue()
+        assertEquals(listOf(first,other),queue.offer(listOf(first,second,other)))
+        assertTrue(queue.offer(listOf(second)).isEmpty())
+    }
+
+    @Test fun aLongShownHistoryNeverEmptiesAFiniteCatalogPage() {
+        // 2026-12-18 regression: 259 persisted entries hard-dropped every row of the
+        // finite website catalog, so each page came back fresh=0 and the 20-row prefetch
+        // window never filled. A long history may reorder a page, never empty it.
+        val queue=RecommendationQueue()
+        val page=(1..24).map { Series("$it","剧目${it}号",contentType=ContentType.AI) }
+        var snapshot=""
+        page.forEach { snapshot=queue.recordShown(it) }
+        val restored=RecommendationQueue(snapshot)
+        assertEquals(24,restored.offer(page).size)
+        assertEquals(0,restored.lastNovelCount)
+        val next=Series("99","新剧",contentType=ContentType.AI)
+        val revisiting=RecommendationQueue(snapshot)
+        val ordered=revisiting.offer(listOf(page[0],next))
+        assertEquals(2,ordered.size)
+        assertEquals(next,ordered.first())
+        assertEquals(1,revisiting.lastNovelCount)
     }
 
     private fun feedBody(
@@ -351,6 +406,10 @@ class RecommendationFeedTest {
         assertEquals(
             recommendationFamilyKey("大明，李景隆的别样人生第二季"),
             recommendationFamilyKey(" 大明李景隆的别样人生 第2部 "),
+        )
+        assertEquals(
+            recommendationFamilyKey("悍妇边关:第一期"),
+            recommendationFamilyKey("悍妇边关：第二期"),
         )
     }
 

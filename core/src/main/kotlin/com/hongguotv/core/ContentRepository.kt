@@ -78,7 +78,9 @@ data class CatalogPage(val items: List<Series>, val hasMore: Boolean, val rankin
 data class StreamInfo(val url: String, val key: ByteArray?, val quality: String,
                       val codec: String = "", val width: Int = 0, val height: Int = 0,
                       val qualityValue: Int = 0, val isFallback: Boolean = false,
-                      val bitrate: Long = 0, val fps: Float = 0f)
+                      val bitrate: Long = 0, val fps: Float = 0f,
+                      /** The channel that served this tier; "" for synthetic/test tiers. */
+                      val channel: String = "")
 
 internal fun playbackQualityValue(width: Int, height: Int, definition: Int = 0): Int =
     when {
@@ -685,8 +687,7 @@ class ContentRepository(
         val localRows = local.distinctBy { it.id }.filter { it.id !in knownIds }
             .map { RelatedWork(it, "", false) }
         val available = RelatedWorks.seasons(current, official + localRows)
-        val lastSeason = available.lastOrNull()?.seasonIndex ?: 0
-        val resolved = if (available.size > 1 && available.size == lastSeason) {
+        val resolved = if (official.size > 1 && available.size > 1) {
             available
         } else {
             val base = RelatedWorks.currentDisplaySeason(current, official)?.first ?: current.title.trim()
@@ -703,7 +704,13 @@ class ContentRepository(
 
     // ---------- detail (website page) ----------
 
-    fun detail(id: String, type: ContentType = ContentType.SHORT): Detail {
+    fun detail(id: String, type: ContentType = ContentType.SHORT): Detail =
+        resolveDetail(id, type, null)
+
+    fun detail(series: Series, type: ContentType = series.contentType ?: ContentType.SHORT): Detail =
+        resolveDetail(series.id, type, series)
+
+    private fun resolveDetail(id: String, type: ContentType, card: Series?): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
         // The website page + App directory is the primary source: it does not
         // touch the playback identity and returns the complete ordered
@@ -713,7 +720,7 @@ class ContentRepository(
         // registration churn was itself a risk-control signal for playback).
         var webFailure: Exception? = null
         try {
-            return webDetail(id, type)
+            return webDetail(id, type, card)
         } catch (problem: Exception) {
             if (Thread.currentThread().isInterrupted) throw problem
             webFailure = problem
@@ -726,13 +733,15 @@ class ContentRepository(
         }
     }
 
-    private fun webDetail(id: String, type: ContentType): Detail {
-        val data = extractRouter(webTextBounded("$site/detail?series_id=$id"))
-        val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
-        val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
-            .firstOrNull { it.length() > 0 && it.optJSONObject("seriesDetail") != null })
-            ?: throw IOException("剧集详情暂不可用")
-        val o = page.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
+    private fun webDetail(id: String, type: ContentType, card: Series?): Detail {
+        // A script-only page has no metadata. The independent all-items directory
+        // can still supply the ordered IDs for a card we already have.
+        val o = try {
+            webSeries(id)
+        } catch (problem: Exception) {
+            if (card == null || Thread.currentThread().isInterrupted) throw problem
+            return Detail(card, directoryEpisodes(id, 0), type)
+        }
         // The website now exposes only the first few episodes (and only as
         // opaque v1_ tokens). Fetch the complete ordered directory from the App
         // API; if that also fails, keep the playable website tokens so the page
@@ -752,6 +761,15 @@ class ContentRepository(
             o.str("episode_right_text").ifEmpty { if(count>0) "全 $count 集" else "" },
             (0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) })
         return Detail(series, episodes, type)
+    }
+
+    private fun webSeries(id: String): JSONObject {
+        val data = extractRouter(webTextBounded("$site/detail?series_id=$id"))
+        val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
+        val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
+            .firstOrNull { it.length() > 0 && it.optJSONObject("seriesDetail") != null })
+            ?: throw IOException("剧集详情暂不可用")
+        return page.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
     }
 
     /**
@@ -959,37 +977,55 @@ class ContentRepository(
         metadataAhead: List<String> = emptyList(),
         speculative: Boolean = false,
         seriesId: String = "",
-    ): List<StreamInfo> {
+    ): List<StreamInfo> =
+        playbackPlan(id, maxQuality, type, metadataAhead, speculative, seriesId).allTiers
+
+    class PlaybackPlan internal constructor(
+        val primary: List<StreamInfo>,
+        loadAll: () -> List<StreamInfo> = { primary },
+    ) {
+        val allTiers by lazy(loadAll)
+    }
+
+    /** Probe the returned ladder before spending any time on optional web AVC. */
+    fun playbackPlan(
+        id: String,
+        maxQuality: Int = 1080,
+        type: ContentType = ContentType.SHORT,
+        metadataAhead: List<String> = emptyList(),
+        speculative: Boolean = false,
+        seriesId: String = "",
+    ): PlaybackPlan {
         require(EpisodeDirectory.isEpisodeId(id))
         require(metadataAhead.size <= 2 && metadataAhead.all(EpisodeDirectory::isEpisodeId))
-        if (!EpisodeDirectory.isNumeric(id)) {
-            return PlaybackRequestBudget.run(if (speculative) 6_000 else 10_000) {
-                listOf(webFallback.stream(id, maxQuality, type, emptyList(), speculative, seriesId))
-            }
-        }
         return PlaybackRequestBudget.run(if (speculative) 6_000 else 10_000) {
+            if (!EpisodeDirectory.isNumeric(id)) {
+                // 2026-12-18: background reads never serve the 360p website fallback.
+                // Prefetching it made the recommendation feed silently play 360P
+                // instead of failing over to the foreground HD signed path.
+                if (speculative) throw IOException("speculative read not served by web-fallback")
+                return@run PlaybackPlan(listOf(webFallback.stream(id, maxQuality, type, emptyList(), speculative, seriesId)))
+            }
             val tiers = streams.ladder(id, maxQuality, type, metadataAhead, speculative, seriesId)
             logger.info("ladder $id: " + tiers.joinToString {
-                "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps"
+                "${it.quality}/${it.codec}/${it.width}x${it.height}/${it.bitrate}bps/${it.channel}"
             })
-            if (tiers.isEmpty() || tiers.any { it.isAvc() } || speculative) return@run tiers
-            // v5 can still return a HEVC-only ladder. Keep one verified full-episode
-            // H264 rendition as the last resort, but stay inside the same request
-            // deadline so a failing website edge cannot add another 45s of waiting.
-            runCatching {
-                val fallback = webFallback.stream(
-                    id,
-                    maxQuality,
-                    type,
-                    metadataAhead,
-                    speculative,
-                    seriesId,
-                )
-                logger.info("web fallback $id: ${fallback.quality}/${fallback.codec}")
-                tiers + fallback
-            }.onFailure {
-                logger.warning("web fallback failed for $id: $it")
-            }.getOrDefault(tiers)
+            if (tiers.isEmpty() || tiers.any { it.isAvc() || it.isFallback } || speculative)
+                return@run PlaybackPlan(tiers)
+
+            // Keep the original deadline even when probes consume part of the budget.
+            val deadline = checkNotNull(PlaybackRequestBudget.deadlineNanos())
+            PlaybackPlan(tiers) {
+                val left = (deadline - System.nanoTime()) / 1_000_000L
+                if (left <= 0 || Thread.currentThread().isInterrupted) tiers
+                else PlaybackRequestBudget.run(left) {
+                    runCatching {
+                        tiers + webFallback.stream(id, maxQuality, type, metadataAhead, speculative, seriesId)
+                    }.onFailure {
+                        logger.warning("web fallback failed for $id: $it")
+                    }.getOrDefault(tiers)
+                }
+            }
         }
     }
 

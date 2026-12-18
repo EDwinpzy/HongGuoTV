@@ -1733,3 +1733,213 @@ DBG rebuild removed tab=0 focus=nav:0#366
 - 物理遥控器操作未验证；本轮设备输入均为 ADB 注入。
 - 长按跨季（本季末集 → 下一季第 1 集）未在实机触发。
 - 收藏夹清空时的焦点落点未验证。
+
+## 2026-12-16 快进提示改为顶部居中纯文字（v1.1.53）
+
+| 项目 | 值 |
+| --- | --- |
+| 基线 | v1.1.52（versionCode 10152，tag `v1.1.52` / `748f32d`） |
+| 发布版本 | v1.1.53（versionCode 10153） |
+| 设备 | JMGO S621，Android 13，1920×1080，density 320 |
+| 输入方式 | ADB 注入 `/dev/input/event6`（KEY_RIGHT 106）；未使用物理遥控器 |
+
+样式迭代：
+
+- v1.1.51 的半透明胶囊位于画面 68% 高度，用户认为太显眼。
+- v1.1.52 改为底部居中的纯文字「▶▶ 2× 快进」，无底色无描边，白色 96% 加柔和阴影。
+- S621 实测底部提示会压住偏低字幕（ep780 字幕白字约 y≈957–1025，提示文字约 y≈997–1027），
+  因此按用户要求移到顶部居中。
+
+最终样式保持 15sp 常规字重、无底色无描边、顶部 16dp 边距；松开右键后顶部显示
+「已恢复 N× 倍速」，1.4 秒后淡出；底部 HUD 显示时不再强制清除提示。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 / lint / Release 构建 | PASS | `:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL；`aapt2` 读取 `versionCode=10153`、`versionName=1.1.53` |
+| core 单测 | 既有失败（非本次改动） | `:core:test` 341 项中仅 `Ep46DiagTest.probe` 因外部内容接口返回 HTTP 444 失败，另 12 项跳过；`core/` 相对 v1.1.52 无改动 |
+| Release 签名 | PASS | `apksigner` 验证 v2 签名通过，证书 `CN=HongGuo DuanJu TV`，SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与 v1.1.51/52 一致 |
+| S621 覆盖安装 | PASS | `adb install -r` 成功；`dumpsys package` 显示 `versionCode=10153`、`versionName=1.1.53` |
+| S621 按住右键提示位置 | PASS | 18:07:59.942 日志 `Right long-press: playback speed 2x`；按住期间截图显示顶部居中纯文字「▶▶ 2× 快进」，无底色，底部字幕完整可见；提示保持在顶部并跨集继续（18:08:08.894 `Right hold carried over episode switch: 2.0x`，18:08:08.917 `Right hold active on episode 784`） |
+| S621 松开右键恢复 | PASS | 18:08:14.039 日志 `Right long-press released: playback speed 1.0`；松开后截图顶部居中显示「已恢复 1× 倍速」，随后淡出 |
+
+### 未验证 / 风险
+
+- 物理遥控器操作未验证。
+- 顶部提示与顶部第一行弹幕处于同一水平带；本轮播放的剧集弹幕为空，未实测两者叠加观感，但不遮挡底部字幕。
+
+## 2026-12-16 连播预加载恢复（v1.1.54，10154）
+
+- 基于 v1.1.53。优先准备下一集、上一集和后续两集。下一集轻量请求失败时，在缓冲充足时提前尝试一次正常取源。主片源可用时推迟可选网页请求。
+- 运行 `:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease :core:test --continue`。app 52 项通过，lint 和两种签名产物构建通过。core 328 项通过、12 项跳过、1 项失败，整体命令返回 1。既有 Ep46DiagTest 在搜索时收到 HTTP 444。TvRhythmProbeTest 第 46 至 48 集均获得 1080P。
+- APK v2 证书 SHA-256 与 v1.1.53 一致，AAB 通过 jarsigner 验签。
+- S621 用 ADB 覆盖安装、注入按键，冷启动 775 ms。历史恢复第 837 集，首帧 2420 ms。暂停后发生一次 720P HEVC 硬解码错误，自动重启播放后续播出帧，日志确认解除失败记录。
+- 19:26:35.148 第 838 集预加载失败，19:26:37.889 开始提前恢复，19:26:41.854 已准备好 1080P。随后 839、840 集也已就绪。保留第 837 集暂停状态，未测实际切入第 838 集的首帧耗时、长时间连播和物理遥控器。
+
+## 2026-12-16 详情页缺失时加载分集目录（v1.1.55，10155）
+
+- 基于 v1.1.54。详情页未提供剧集信息时，使用已有剧集卡片和独立分集目录，保留顺序，拒绝重复或无效的分集 ID。测试版实测目标剧返回 939 集，首集可读取视频。
+- 运行 `:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease :core:test --continue`。客户端 52 项通过，lint、APK 和 AAB 构建通过。核心 330 项通过、12 项跳过、1 项失败，整体命令返回 1。与 v1.1.54 相同，Ep46DiagTest.probe 在搜索阶段收到 HTTP 444。
+- APK v2 和 AAB 验签通过，证书与 v1.1.54 一致。jarsigner 提示自签名和无时间戳。
+- S621 通过 ADB 注入暂停键，保留数据覆盖安装正式版，冷启动 815 ms。实测《帝归渔・惊澜第二季》从第 10 集 43.8 秒续播，首帧 3208 ms，第 11 集复用预加载，首帧 482 ms。正式包续播已有缓存，未清数据测试。未单独验收物理遥控器。
+
+## 2026-12-17 下一集预解码与在途请求交接（v1.1.56，10156）
+
+- 基于 v1.1.55。下一集预取命中时，除复用已预热片源外，还在缓冲充足且剩余网络带宽允许时，用独立 TextureView/ExoPlayer 预解码下一集首帧并暂停等待；切集直接接管该播放器，旧画面保持到新播放器上屏。
+- 切集若命中仍在进行的下一集预取，直接接管请求结果；失败或取消时只回退一次正常打开。快速连切、返回后台或播放失败会通过请求序号/播放代次丢弃迟到结果，避免重复交接。
+- 预解码播放器错误时自动关闭该优化并回退原路径；主片源进入缓冲时释放预解码播放器；热切时同步新视频帧率并保留右键长按倍速。
+
+### 验证
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| app 单测 / lint / Release 构建 | PASS | `:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease :app:bundleRelease` BUILD SUCCESSFUL；54 项客户端单测全部通过 |
+| core 单测 | 1 项既有环境失败 | 343 项中仅联网探针 `Ep46DiagTest` 因外部内容接口返回 HTTP 444 失败，12 项跳过；`core/` 相对 v1.1.55 无改动 |
+| 版本与签名 | PASS | `aapt2` 读取 `versionName=1.1.56`、`versionCode=10156`；APK v2 签名通过，证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致；AAB 已签名 |
+| S621 覆盖安装 | PASS | `adb install -r` 返回 Success，`firstInstallTime` 仍为 `2026-11-22 15:03:54`，应用数据与登录态保留 |
+| S621 冷启动 | PASS | 最终产物 `am start -W` TotalTime 532 ms；日志 `Home displayed cached=true elapsedMs=607` |
+| S621 预解码就绪 | PASS | 最终产物第 422 集首帧 3898 ms；`Standby first frame episode=423` 后继续准备 424、425 |
+| S621 手动下一集 | PASS | 最终产物 ADB 注入 `KEYCODE_MEDIA_NEXT`：422→423 `44 ms`（下一帧同步 `50 ms`），423→424 `52 ms`（`59 ms`）；均为 1080P、预解码命中 |
+| S621 自动连播 / 快速回退 | PASS（同实现预发布构建） | 412→413 自动连播 `83 ms`（`89 ms`）；连续注入下一集时 419→420 在下一集尚未预解码，回退预加载片源首帧 `275 ms`，无卡死或重复交接 |
+| S621 稳定性 | PASS | 全程无 `FATAL EXCEPTION`、无 ANR，`topResumedActivity` 保持为红果短剧 |
+
+预发布迭代期间设备上还出现非本轮脚本注入的物理遥控器输入：417→418、421→422 等切集同样命中预解码（54–93 ms），右键长按 2× 自动跨集到 422 为 62 ms；期间出现一次 HEVC 解码失败，由既有静默恢复在约 1 秒内重启，无崩溃。最终产物只调整了预解码冷却时机，并重新验证了两次连续热切。
+
+### 未验证 / 风险
+
+- “0 等待”是体感效果，实际预解码交接仍需 44–93 ms（约 3–6 帧）完成换屏；若用户在下一集预解码完成前再次连点切集，会回退到预加载片源路径，本轮实测约 275–412 ms。
+- 后台/取消交接回退已由代码审查与客户端单测覆盖，但本轮未单独在 S621 上构造“等待交接时 Home 后返回”的受控场景。
+- 预解码需要同时占用两个硬件解码器；设备若在预解码阶段报错会永久回退本 Activity 的原播放路径。低端设备、弱网长时间连播和跨季预解码未验证。
+- AAB 的 `jarsigner` 验签提示自签名、无时间戳及部分 Bundle 元数据条目差异；发布下载以已通过 v2 验签的 APK 为主。
+
+产物：`app-release.apk` `7F9E84BA418D8E6E251CB8B4B45808C0A85C952480CF334A1ABB88E57F05DC8D`（3,027,815 字节）；`app-release.aab` `98B77329F54057B879DEE6B6B3681ECCCB7C58EA0D3DBB8E77AE3114B7314D95`（4,492,440 字节）。
+
+## 2026-12-17 推荐双向缓存与连续换片（Debug，未发布）
+
+Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。客户端 56 项单测和 core 的 38 项相关测试通过。普通播放与推荐预览分别按当前模式最多保留 20 条待播视频，推荐窗口双向合计 20 条。解析模型缓存最多 20 条，单次接口仍最多附带 2 集。
+
+| 场景 | 结果 |
+| --- | --- |
+| 缓存填充 | 首轮模拟器日志记录 `Prepared recommendation index=21 cached=20`。远端条目限速填充，未同时创建 20 个播放器。 |
+| 快速往返 | 修正中间视频未出首帧即被淘汰后，连按 ↓↓↓↑↓，索引依次为 1、2、3、2、3，全部命中，最终首帧 189 ms。 |
+| 跨页 | 从索引 3 连按 72 次 ↓、2 次 ↑，第 2 页加载后定位到 73，片名为《林玉娘传：携公婆出族致富》。从首批按键到冷加载出画约 5 秒。 |
+| 双向命中 | 73 → 72 → 73，播放器报告首帧分别为 138 ms 和 183 ms，界面片名一致。 |
+| 模式切换 | OK 后在正常播放中切至第 2 集，返回推荐后快速 ↑↓ 撤销未完成的切换，仍显示原剧。 |
+
+模拟器使用 SurfaceView。S621 的 TextureView 预解码交接、物理遥控器和弱网下的连续换片仍需实机验证。
+
+## 2026-12-17 v1.1.57（10157）播放优先与后台退避
+
+本版包含推荐双向窗口和连续换片。优先读取批量解析结果，短时优先使用近期成功的播放通道。播放开始前不扩展推荐详情窗口，远端条目预热 512 KiB，相邻条目仍预热 2 MiB。起播缓冲阈值从 1 秒降至 0.5 秒，再缓冲仍为 4 秒。
+
+| 检查 | 结果 |
+| --- | --- |
+| 构建与单测 | 客户端 57 项通过。最终代码的播放调度、移动片源、批量片源定向测试 21 项通过。lintVitalRelease、assembleRelease、bundleRelease 通过。 |
+| 完整 core 测试 | 共 348 项，335 通过、12 跳过、1 失败。Ep46DiagTest.probe 在第 22 行搜索时收到 HTTP 444，尚未进入解析。搜索实现和该探针与 v1.1.56 一致，该版本也记录同一失败。TvRhythmProbeTest 第 46–48 集均返回 1080P。 |
+| 安装验签 | APK v2 验签通过。AAB 通过 jarsigner 验签，有既有自签名、无时间戳和 Bundle 元数据读取差异警告。两份证书与 v1.1.56 相同。S621 使用 ADB 覆盖安装，已安装 APK 的 SHA-256 与本地一致。 |
+| S621 续播 | ADB 注入暂停及确认键，冷启动 850 ms，缓存首页 774 ms。原剧第 1 集从 103540 ms 恢复，未命中缓存，解析 1520 ms、选流累计 1773 ms，首帧累计 4185 ms。与旧版不同剧集，不能直接推算整体提速比例。 |
+| 自动连播 | 第 1 → 2 集预解码交接 77 ms，下一帧同步 81 ms。第 2 → 3 集交接 61 ms，下一帧同步 67 ms。 |
+| 后台失败 | 22:57:46 和 22:57:55 远端第 10、11 集预取失败，暂停 60 秒。22:58:32 正常连续播放，22:58:59 再次预取失败后暂停 120 秒。观察期间无应用崩溃。 |
+
+推荐快速换片的验证来自前一节模拟器测试。本轮未打断连续播放复测推荐页，未覆盖物理遥控器、所有片源及长时间弱网播放。
+
+- APK SHA-256 `BE7CA04A70FEECCB7822E02ABB93A353078EE64C658143995D0E546DDD59DA08`
+- AAB SHA-256 `AB301101CCDE17ABC7D3F7D0D710649E6F6BFE956CF31F246E203F9462306405`
+
+## 2026-12-19 首页与历史观看记录 5 秒刷新（v1.1.59，10159）
+
+- 首页“接着看”、历史页和“接着看”合集在前台显示时每 5 秒检查一次云端观看记录；其他页面保持原 90 秒同步间隔。
+- 只有本机观看记录（剧集、分集、进度、完成状态、观看时间、整剧已看状态）实际变化时才重建首页卡片或历史网格；云端无变化时保留焦点与滚动位置，不重复加载封面。
+- 本轮只处理观看记录刷新，没有修改推荐页的过滤、预加载或自动跳过逻辑。
+
+| 检查 | 结果 |
+| --- | --- |
+| 客户端测试 / lint / Release APK | PASS：`:app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease` |
+| Release AAB | PASS：`:app:bundleRelease` |
+| 版本与签名 | PASS：`versionName=1.1.59`、`versionCode=10159`；APK v2 签名证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致；AAB 已签名 |
+| Android API 30 模拟器 | PASS：保留数据覆盖安装成功，冷启动 `528 ms`；首页正常显示，历史页可切换；首次验证发现冷启动时本机库尚未加载导致崩溃，已加加载保护并复测无 `FATAL EXCEPTION` |
+| 完整 core 测试 | 既有环境失败：348 项中 335 通过、12 跳过、1 失败；`Ep46DiagTest.probe` 在联网搜索阶段收到 HTTP 444，与 v1.1.57 记录的既有失败一致 |
+
+### 未验证 / 风险
+
+- S621 正由另一对话用于 v1.1.58 验证，本轮未覆盖安装到 S621，也未用真实登录账号观测 5 秒云端同步间隔；Android 模拟器未登录红果账号，只验证了启动、首页和历史页切换及无回归。
+- 物理遥控器未验证；模拟器输入均为 ADB 注入。
+- 5 秒一次的同步需要登录红果账号且网络可用；未登录时只读取本机记录。
+
+- APK SHA-256 `91E5792755EEF0C7B2A03BA9E235BA42912EABABA7410370B40B7397B077B17A`
+- AAB SHA-256 `FD5DC51C7E925393F921F2FFD767BC93FACED703F4793BA4048E6008A3100512`
+
+## 2026-12-19 系列剧改名分季归组与冷启动同步保护（v1.1.60，10160）
+
+### 修复内容
+
+- 根因是“相关作品”里的真实系列季使用 `tag_info.text = 第N季`，同 IP 衍生剧使用 `tag_info.text = 同IP`；旧客户端只按标题去掉季号后的词干比较，导致《化身黄毛，冰川校花赖上我第四季》只显示第 4、5 季，改名的第 1–3 季被过滤。
+- `RelatedWorks` 解析并保留官方明确季标签。当前剧始终保留；官方明确季标签的条目可跨标题归入当前系列；没有官方季标签的条目仍按标题词干兜底。`同IP` 衍生剧不会仅因 `season_index > 0` 被归入当前系列。同季重复项优先可播放、官方季标签、明确标题季号。
+- `RelatedWorks.nextSeason()` 支持按官方明确季标签跨标题查找下一季，排除 `同IP`、待上线、非连续季和重复候选。
+- `ContentRepository.seriesSeasons()` 在官方接口返回多个有效季时直接采用，不再要求季号必须连续为 `1..N`。
+- `AccountController.refresh()` / `historySignature()` 增加本机库加载保护，避免已保存登录态在冷启动、本机库尚未加载完成时自动同步访问 `Library` 而崩溃。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 相关 core 单测 | PASS：`RelatedWorksTest` 17 项、`ContentRepositoryTest` 65 项全部通过 |
+| 客户端单测 | PASS：`:app:testDebugUnitTest` 57 项全部通过 |
+| lint / Release APK / AAB | PASS：`:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` |
+| 版本与签名 | PASS：`versionName=1.1.60`、`versionCode=10160`；APK v2 签名通过，证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致 |
+| 完整 core 测试（此前运行） | 既有环境失败：350 项中 1 项失败、12 跳过；`Ep46DiagTest.probe` 联网探针失败，与 v1.1.57/v1.1.59 记录一致，非本次改动回归 |
+| 实时接口验证 | PASS：第 4 季返回 5 季，第 1–3 季改名剧集分别归入第 1、2、3 季，第 5 季待上线；`同IP` 的《逆转黄毛》《晨晚之间》未混入。另验证《持械入宋》13 季、《伪人降临！我是全场唯一预言家》8 季正常 |
+| S621 覆盖安装 | PASS：`adb install -r` 返回 Success，安装后为 `versionCode=10160`、`versionName=1.1.60`，`firstInstallTime` 保持 `2026-11-22 15:03:54` |
+| S621 冷启动 | PASS：修复启动保护后 `am start -W` 为 `Status: ok / LaunchState: COLD / TotalTime 568 ms`，`topResumedActivity` 为红果短剧；`Home displayed cached=true elapsedMs=667`，自动同步成功，无 `FATAL EXCEPTION` |
+| S621 目标剧系列列表 | PASS：搜索并打开《化身黄毛，冰川校花赖上我第四季》，详情页显示“已上线 4 季 · 1 季待上线”，列出第 1 季（全 260 集）、第 2 季（全 243 集）、第 3 季（全 227 集）、第 4 季（本剧，全 224 集）、第 5 季（待上线） |
+| S621 第 1–3 季跳转 | PASS：依次进入第 1 季《穿成反派黄毛，冰川校花赖上我》（全 260 集）、第 2 季《穿成反派黄毛，冰川校花赖上我第二季》（全 243 集）、第 3 季《穿成反派黄毛，冰川校花赖上我第三季》（全 227 集），对应标签均显示“本剧” |
+
+### 未验证 / 风险
+
+- S621 的输入均为 ADB 注入按键与点击，未使用物理遥控器。
+- S621 在完成 v1.1.60 验证后被并行任务覆盖安装了其他版本，因此未在同一份 v1.1.60 包上长时间复测；上述系列季与冷启动结果均为覆盖安装后至覆盖前的实机证据。
+- 完整 core 测试的联网探针 `Ep46DiagTest.probe` 仍为既有环境失败，未作为本次回归门禁通过。
+
+产物：
+
+- APK：`app-release.apk`，3,031,196 字节，SHA-256 `57681BC03DF5679A0D41E6160B6DF17F31573592E3235DF31E8D73F3263B557B`
+- AAB：`app-release.aab`，4,501,949 字节，SHA-256 `484D5A59A27EA899CBB426BDE5C199DCAD8015146ED817B17D95DCF41ADF8A0A`
+
+## 2026-12-19 合并系列分季与推荐页即时换片（v1.1.62，10162）
+
+### 合并范围
+
+- 合并 `codex/series-group-release`（`67c4a5d`，系列剧改名分季归组与冷启动同步保护）与 `codex/instant-episode-switch`（`97e7afc`，推荐页即时换片、复用进行中分集请求、预解码下一帧、推荐窗口与播放通道刷新）。
+- `97e7afc` 是另一对话最终保留的稳定基线；该对话未提交的播放器复用/快速队列实验补丁已回退，未进入本次合并或发布包。
+- 统一默认版本为 `1.1.62`（versionCode `10162`），高于已发布的 `1.1.60`。
+- 仅 `app/build.gradle.kts` 版本号发生合并冲突；`ContentRepository.kt` 自动合并后同时保留系列归组与播放通道修改，`AccountController.kt` 保留更完整的本机库加载保护。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 相关 core 单测 | PASS：`RelatedWorksTest` 17 项、`ContentRepositoryTest` 65 项、`RecommendationFeedTest`、`MobilePlaybackStreamSourceTest`、`StreamSchedulerLadderTest` 全部通过 |
+| 客户端单测 | PASS：`:app:testDebugUnitTest` 62 项全部通过 |
+| 完整 core 测试 | 既有环境失败：358 项中 1 项 `Ep46DiagTest.probe` 失败、12 项跳过，与 v1.1.57/v1.1.59 记录一致 |
+| lint / Release APK / AAB | PASS：`:app:lintVitalRelease :app:assembleRelease :app:bundleRelease` |
+| 版本与签名 | PASS：`versionName=1.1.62`、`versionCode=10162`；APK v2 签名通过，证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致 |
+| S621 覆盖安装 | PASS：`adb install -r` 返回 Success；设备安装包 SHA-256 `4a5fde6097420153cfda952a658b5b983d93ae98aebf845105d4d863b4f25653` 与本地 APK 一致，`firstInstallTime` 保持 `2026-11-22 15:03:54` |
+| S621 冷启动 | PASS：`Status: ok / LaunchState: COLD / TotalTime 607 ms`，首页正常，自动同步成功，无 `FATAL EXCEPTION` |
+| S621 目标剧系列列表 | PASS：详情页显示“已上线 4 季 · 1 季待上线”，列出第 1 季（全 260 集）、第 2 季（全 243 集）、第 3 季（全 227 集）、第 4 季（本剧，全 224 集）、第 5 季（待上线） |
+| S621 第 1 季 | PASS：进入第 1 季《穿成反派黄毛，冰川校花赖上我》并起播第 1 集，日志为 `series=7701272618401270809`、1080P |
+| S621 第 1 季连播 | PASS：第 1 季连续自动连播第 15→18 集均命中预加载/预热/复用，首帧 `166–207 ms` |
+| S621 第 2 季 | PASS：进入第 2 季《穿成反派黄毛，冰川校花赖上我第二季》，显示“第2季 · 本剧 · 全243集” |
+| S621 第 3 季 | PASS：进入第 3 季《穿成反派黄毛，冰川校花赖上我第三季》，显示“第3季 · 本剧 · 全227集” |
+| 推荐页即时换片 | PASS（另一对话提交的 `97e7afc` 基线及定向测试）：推荐窗口、进行中请求复用、预解码与播放通道刷新由 `RecommendationWindowTest`、`RecommendationFeedTest`、`MobilePlaybackStreamSourceTest`、`StreamSchedulerLadderTest` 覆盖；本轮合并版 Release 未重复做推荐页长时实机矩阵 |
+
+### 未验证 / 风险
+
+- S621 的输入均为 ADB 注入按键与点击，未使用物理遥控器。
+- 推荐页快速换片的长时实机矩阵来自另一对话的 Debug 验证；本轮合并版 Release 实机重点复测了冷启动、目标剧第 1–3 季与第 1 季连续连播。
+- 完整 core 测试的既有联网探针 `Ep46DiagTest.probe` 仍为环境失败，未作为本次回归门禁通过。
+
+产物：
+
+- APK：`app-release.apk`，3,045,160 字节，SHA-256 `4A5FDE6097420153CFDA952A658B5B983D93AE98AEBF845105D4D863B4F25653`
+- AAB：`app-release.aab`，4,534,496 字节，SHA-256 `48792CC6063E946040D68CE7FDFE61E34B760B7AF1ED8E9F41CFD5DC3B1CF073`

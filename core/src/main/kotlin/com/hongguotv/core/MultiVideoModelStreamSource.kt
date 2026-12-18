@@ -169,14 +169,14 @@ internal class MultiVideoModelStreamSource(
         // The cache also serves the recovery retries of the SAME episode (a failed
         // playback retries with a cached model instead of burning another request
         // against the quota).
-        upcoming.claim(id)?.let { cached ->
-            try {
-                val model = cached.optJSONObject("video_model") ?: JSONObject(cached.str("video_model"))
-                if (hasVideoList(model)) return Resolved(model)
-            } catch (_: Exception) {
-                // A stale/invalid cached row falls through to a fresh request.
-            }
-        }
+        claimModel(id)?.let { return Resolved(it) }
+        // 2026-12-18 (S621 measured, v1.1.58): a BACKGROUND read stays on the MAIN
+        // identity. The spare identity was tried first in this build and EVERY
+        // background read missed with it ("speculative miss ... spare-tab=200/0B
+        // spare-tab=200/0B") while the same episode resolved on the main identity
+        // seconds later ("ladder <id>: 1080P/bytevc1/..."). The spare identity is
+        // only ever served for the FOREGROUND tab read (see spareTab), so a
+        // background read must not spend it.
         // Identity rotation moved BEFORE the preferred endpoint (upstream 94187f7):
         // the tab GET is the first request of the round - a blocked identity wastes
         // it. Rotating first lets the fresh identity serve the tab call directly.
@@ -243,6 +243,10 @@ internal class MultiVideoModelStreamSource(
         val data = try {
             requestPlayback(payload.toString(), identity, trace)
         } catch (error: IOException) {
+            // 2026-12-18: a cancelled POST must end the call immediately. Falling
+            // through to the exhausted-route recovery rotated the identity and fired
+            // another tab GET for a read the app itself had cancelled.
+            if (PlaybackCancellation.isCancelled(error)) throw error
             // MID-CALL rotation, second checkpoint (upstream 0.1.26 refreshIdentity
             // lives INSIDE the attempt loop): the POST path just drained the last
             // untried routes; when the whole map is now exhausted (every route
@@ -362,8 +366,15 @@ internal class MultiVideoModelStreamSource(
         // a route that just answered empty is skipped for 30s, and the route the
         // main playback last succeeded on comes first - the prefetch then lands
         // its single request on a known-good path instead of re-walking hosts.
-        // Speculative reads take ONE route only (upstream: plan.take(1)).
-        val plan = routes.plan().filter { it.get }.let { if (speculative) it.take(1) else it }
+        // 2026-12-18 (S621 measured): a background read keeps the plan's
+        // "most recent success first" ordering - that is what made the v1.1.57
+        // prefetch land on a served host - and may rotate ONE extra host when the
+        // first answers empty (the documented cross-host recovery). It always has at
+        // least one route: when every route is cooling the plan carries no GET at
+        // all, which left the background read issuing NO request at all. The extra
+        // probes are safe because a speculative miss does not record route health.
+        val plan = if (speculative) routes.speculativeGets(2)
+        else routes.plan().filter { it.get }
         for ((attempt, route) in plan.withIndex()) {
             val host = route.host
             var emptyBody = false
@@ -397,15 +408,28 @@ internal class MultiVideoModelStreamSource(
                     emptyBody = true
                     null
                 } else parseTabModel(text, id)
+            } catch (e: java.io.InterruptedIOException) {
+                throw e
             } catch (e: IOException) {
-                if (Thread.currentThread().isInterrupted) return null
+                // 2026-12-18 (S621 measured): a cancelled tab read must stop the whole
+                // call. Returning null made the caller fall through to the POST path
+                // (or report an empty round), cooling routes and rotating the identity
+                // for a read the app itself had cancelled.
+                if (PlaybackCancellation.isCancelled(e)) throw e
                 trace?.failed(PlaybackRequestTrace.Stage.GET, host, e)
-                routes.failed(route, emptyAnswer = e is AppApiEmptyResponseException || e is EmptyPlaybackResponseException)
+                // 2026-12-18: a background miss must NOT cool the shared route map. One
+                // empty speculative GET used to block the GET for 30s for the FOREGROUND
+                // too, so the next press could not use the cheap tab path and fell back
+                // to the slow signed POST ladder (the measured switch latency).
+                if (!speculative) {
+                    routes.failed(route, emptyAnswer = e is AppApiEmptyResponseException || e is EmptyPlaybackResponseException)
+                }
                 if (attempt < plan.size - 1) sleep(700L * (attempt + 1))
                 null
             } catch (e: RuntimeException) {
+                if (PlaybackCancellation.isCancelled(e)) throw e
                 trace?.failed(PlaybackRequestTrace.Stage.GET, host, IOException("parse"))
-                routes.failed(route, emptyAnswer = false)
+                if (!speculative) routes.failed(route, emptyAnswer = false)
                 if (attempt < plan.size - 1) sleep(700L * (attempt + 1))
                 null
             }
@@ -413,7 +437,7 @@ internal class MultiVideoModelStreamSource(
                 routes.success(route)
                 return result
             }
-            if (emptyBody) routes.failed(route, emptyAnswer = true)
+            if (emptyBody && !speculative) routes.failed(route, emptyAnswer = true)
         }
         return null
     }
@@ -598,16 +622,20 @@ internal class MultiVideoModelStreamSource(
                 routes.success(route)
                 return data
             } catch (e: EmptyPlaybackResponseException) {
+                if (PlaybackCancellation.isCancelled(e)) throw e
                 trace?.failed(PlaybackRequestTrace.Stage.POST, route.host, e)
                 routes.failed(route, emptyAnswer = true)
                 lastError = e
                 if (attempt < plan.size - 1) sleep(700L * (attempt + 1))
             } catch (e: AppApiEmptyResponseException) {
+                if (PlaybackCancellation.isCancelled(e)) throw e
                 trace?.failed(PlaybackRequestTrace.Stage.POST, route.host, e)
                 routes.failed(route, emptyAnswer = true)
                 lastError = EmptyPlaybackResponseException()
                 if (attempt < plan.size - 1) sleep(700L * (attempt + 1))
             } catch (e: IOException) {
+                // 2026-12-18: a cancelled POST must not cool the route map.
+                if (PlaybackCancellation.isCancelled(e)) throw e
                 trace?.failed(PlaybackRequestTrace.Stage.POST, route.host, e)
                 routes.failed(route, emptyAnswer = false)
                 // Transient network blips get one retry; everything else surfaces now.
@@ -655,6 +683,25 @@ internal class MultiVideoModelStreamSource(
         is JSONObject -> value
         is String -> JSONObject(value)
         else -> throw IOException("播放信息格式异常")
+    }
+
+    private fun claimModel(id: String): JSONObject? {
+        val cached = upcoming.claim(id) ?: return null
+        return try {
+            val model = cached.optJSONObject("video_model") ?: JSONObject(cached.str("video_model"))
+            model.takeIf(::hasVideoList)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun cachedLadder(id: String): List<StreamInfo>? {
+        val model = claimModel(id) ?: return null
+        return try {
+            ladderTiers(model, null).takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun hasVideoList(model: JSONObject): Boolean {
@@ -757,6 +804,7 @@ internal class MultiVideoModelStreamSource(
             qualityValue = row.first,
             bitrate = tierBitrate(item),
             fps = tierFps(item),
+            channel = name,
         )
     }
 

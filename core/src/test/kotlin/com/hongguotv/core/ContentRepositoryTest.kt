@@ -219,9 +219,14 @@ class ContentRepositoryTest {
             System::currentTimeMillis,
             PlaybackDeviceSession { DeviceRegister.Registered("333", "444") },
         )
-        val tiers=repo.playbackTiers("123", 1080, ContentType.SHORT)
-        assertEquals(listOf("https://example.com/hevc"), tiers.map { it.url })
-        assertTrue(requests.any { it.url.encodedPath=="/api/video/protected/fallback-play-info" })
+        val plan=repo.playbackPlan("123", 1080, ContentType.SHORT)
+        fun fallbackCalls() = requests.count { it.url.encodedPath=="/api/video/protected/fallback-play-info" }
+        assertEquals(listOf("https://example.com/hevc"), plan.primary.map { it.url })
+        assertEquals(0, fallbackCalls())
+        assertEquals(plan.primary, plan.allTiers)
+        assertEquals(1, fallbackCalls())
+        assertEquals(plan.primary, plan.allTiers)
+        assertEquals(1, fallbackCalls())
     }
 
     @Test fun legacyMissingCodecLabelKeepsQualityLimit() {
@@ -438,6 +443,29 @@ class ContentRepositoryTest {
         val result=repo.detail("123")
         assertEquals("测试剧集",result.series.title)
         assertEquals(listOf("111","222"),result.episodes)
+    }
+
+    @Test fun scriptOnlyDetailUsesCardAndIndependentDirectory() {
+        val card=Series("123","第二季","cover",contentType=ContentType.COMIC)
+        val repo=repository { request ->
+            when(request.url.encodedPath) {
+                "/detail" -> "<html><script>var glb</script></html>"
+                "/reading/bookapi/directory/all_items/v/" -> {
+                    assertEquals(card.id,request.url.queryParameter("book_id"))
+                    """{"code":0,"data":{"item_data_list":[{"item_id":"222"},{"item_id":"111"}]}}"""
+                }
+                else -> error("unexpected request")
+            }
+        }
+        assertEquals(Detail(card,listOf("222","111"),ContentType.COMIC),repo.detail(card))
+    }
+
+    @Test fun missingMetadataDoesNotAcceptDuplicateDirectoryIds() {
+        val repo=repository { request ->
+            if(request.url.encodedPath=="/detail") "<script>_ROUTER_DATA={};</script>"
+            else """{"code":0,"data":{"item_data_list":[{"item_id":"111"},{"item_id":"111"}]}}"""
+        }
+        assertThrows(IOException::class.java) { repo.detail(Series("123","第二季")) }
     }
 
     @Test fun detailRejectsDuplicateEpisodes() {
