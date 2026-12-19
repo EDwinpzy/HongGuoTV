@@ -211,20 +211,7 @@ class CloudAccountClient(private val http: OkHttpClient) {
         val result = linkedMapOf<String, CloudProgress>()
         var offset = 0L
         for (page in 0 until 20) {
-            val payload =
-                json(
-                    credentials,
-                    "/reading/bookapi/read_history/list/v",
-                    mapOf(
-                        "limit" to "0",
-                        "offset" to offset.toString(),
-                        "book_type" to "2",
-                        "full_field" to "false",
-                        "query_soft_deleted" to "false",
-                        "last_min_read_timestamp_ms" to "0",
-                        "is_first_load" to (offset == 0L).toString(),
-                    ),
-                )
+            val payload = json(credentials, "/reading/bookapi/read_history/list/v", historyListParams(offset))
             val data = payload.optJSONObject("data") ?: payload
             val rows = data.optJSONArray("data_list") ?: throw IOException("云端观看历史数据格式已变化")
             parseHistory(rows).forEach { row ->
@@ -238,6 +225,111 @@ class CloudAccountClient(private val http: OkHttpClient) {
             offset = if (next > offset) next else offset + 500
         }
         return result.values.sortedByDescending { it.updatedAt }
+    }
+
+    private fun historyListParams(offset: Long): Map<String, String> =
+        mapOf(
+            "limit" to "0",
+            "offset" to offset.toString(),
+            "book_type" to "2",
+            "full_field" to "false",
+            "query_soft_deleted" to "false",
+            "last_min_read_timestamp_ms" to "0",
+            "is_first_load" to (offset == 0L).toString(),
+        )
+
+    /**
+     * Remove one drama from the ACCOUNT's watch history, so the phone's 历史 stops
+     * showing what the TV deleted.
+     *
+     * There is no dedicated delete endpoint: the official client removes a row through
+     * the same `read_history/update/v` call with `is_delete=true`. Two independent public
+     * clients agree on `use_soft_delete=false` (a soft-deleted row would stay reachable
+     * through `query_soft_deleted` and read back as still present).
+     *
+     * `code=0` only acknowledges the request, so this verifies twice over:
+     *  - `data.update_fail_datas` must be empty (the server rejected the row);
+     *  - the row must be gone from the history list. The list is eventually consistent
+     *    right after a write, so the read-back is retried before giving up.
+     */
+    fun deleteHistory(credentials: AccountCredentials, seriesId: String) {
+        require(seriesId.matches(Regex("[0-9]{1,30}"))) { "剧集编号无效" }
+        val entry =
+            JSONObject()
+                .put("book_id", numericId(seriesId))
+                .put("book_type", 2)
+                .put("vid", 0)
+                .put("vid_index", 1)
+                .put("chapter_index", 0)
+                .put("current_play_position", 0)
+                .put("player_accumulate_total_time", 0)
+                .put("read_timestamp_ms", 0)
+                .put("update_timestamp_ms", System.currentTimeMillis())
+                .put("is_delete", true)
+                .put("is_interactive_game", false)
+                .put("is_listen_mode", false)
+                .put("is_multi_season", 0)
+                .put("season_index", 0)
+                .put("duration", 0)
+                .put("episode_cnt", 0)
+                .put("digged_count", 0)
+                .put("user_digg", false)
+                .put("origin_novel_book_id", 0)
+                .put("recent_reads", 0)
+                .put("retain_video_play_time", 0)
+                .put("series_play_cnt", 0)
+                .put("tone_id", 0)
+                .put("use_soft_delete", false)
+                .put("meet_guide_comment_tag", false)
+                .put("user_playlet_comment_flag", false)
+        val response =
+            try {
+                json(
+                    credentials,
+                    "/reading/bookapi/read_history/update/v",
+                    body = JSONObject().put("update_datas", JSONArray().put(entry)).toString().toByteArray(),
+                )
+            } catch (error: IOException) {
+                throw IOException("云端观看历史删除失败：${error.message}", error)
+            }
+        val rejected = response.optJSONObject("data")?.optJSONArray("update_fail_datas")
+        if (rejected != null && rejected.length() > 0)
+            throw IOException("云端观看历史删除被拒绝（${rejected.length()} 条）")
+        for (attempt in 0 until 3) {
+            if (!historyHasRow(credentials, seriesId)) return
+            if (attempt == 2) break
+            try {
+                Thread.sleep(1_500L)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("云端观看历史删除核验被中断", interrupted)
+            }
+        }
+        throw IOException("云端观看历史删除未生效，请稍后重试")
+    }
+
+    /**
+     * Whether the account's history list still carries [seriesId]. Reads the RAW rows:
+     * the parsed shape drops soft-deleted and incomplete entries, so a verification that
+     * went through [parseHistory] could mistake an unparseable row for "already gone".
+     */
+    private fun historyHasRow(credentials: AccountCredentials, seriesId: String): Boolean {
+        var offset = 0L
+        for (page in 0 until 20) {
+            val payload = json(credentials, "/reading/bookapi/read_history/list/v", historyListParams(offset))
+            val data = payload.optJSONObject("data") ?: payload
+            val rows = data.optJSONArray("data_list") ?: throw IOException("云端观看历史数据格式已变化")
+            for (index in 0 until rows.length()) {
+                val row = rows.optJSONObject(index) ?: continue
+                if (row.str("book_id_str").ifBlank { row.str("book_id") } == seriesId) return true
+            }
+            if (!data.optBoolean("has_more", false)) return false
+            if (rows.length() == 0) throw IOException("云端观看历史分页未完整读取")
+            if (page == 19) throw IOException("云端观看历史分页过多，请稍后重试")
+            val next = data.optLong("next_offset", offset + 500)
+            offset = if (next > offset) next else offset + 500
+        }
+        return false
     }
 
     private fun readProgressList(credentials: AccountCredentials): List<CloudProgress> {

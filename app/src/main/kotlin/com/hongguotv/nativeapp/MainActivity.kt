@@ -35,6 +35,13 @@ class MainActivity: Activity() {
     private companion object {
         const val TAB_RECOMMEND=10
         const val RECOMMENDATION_PAGE_LOOKAHEAD=3
+        /**
+         * 2026-12-19: how many consecutive server pages may come back with NOTHING new
+         * before the feed is treated as exhausted and the dramas the history gate held
+         * back are handed back ("除非没视频了"). The catalog is finite, so without a bound
+         * the tab would page to page 100 looking for a row it will never find.
+         */
+        const val RECOMMENDATION_DRY_PAGE_LIMIT=12
         const val PREFETCH_NEAR=4
         const val PREFETCH_COOLDOWN_MS=8_000L
         const val PREFETCH_BUFFER_NEAR_MS=10_000L
@@ -292,8 +299,13 @@ class MainActivity: Activity() {
     private var recommendationFeedDetailToken=0
     /** The disk snapshot is a cold-start shortcut; later entries use the live feed. */
     private var recommendationQueue=RecommendationQueue()
-    /** Watch history only demotes rows inside a batch; it never hard-drops them. */
-    private var recommendationHistory=RecommendationSeen()
+    /**
+     * Excludes every drama the history menu shows and hands those rows back only when
+     * the catalog has nothing else left. Reset per visit by [enterRecommendationFeed].
+     */
+    private var recommendationHistoryGate=RecommendationHistoryGate()
+    /** Consecutive server pages that produced no row outside the watch history. */
+    private var recommendationPagesWithoutUnseen=0
     private var recommendationPagesWithoutFresh=0
     private val recommendationFeedDetails=linkedMapOf<String,Detail>()
     // 2026-12-18: one in-flight stream read used to block every other background
@@ -1233,15 +1245,15 @@ class MainActivity: Activity() {
         recommendationFeedPage=0; recommendationFeedHasMore=true
         recommendationFrontier=-1; recommendationKeyTime=0L
         recommendationPagesWithoutFresh=0
+        recommendationPagesWithoutUnseen=0
+        recommendationHistoryGate=RecommendationHistoryGate()
         recommendationFeedDetails.clear()
         recommendationQuality=1080
         sleepTimer.cancel(); sleepStopped=false
         saveProgress(); invalidatePage(); releasePlayer(); releaseCatalogViews()
-        // 2026-12-18: history only demotes rows inside the batch. Hard-dropping them
-        // starved the finite website catalog (every page came back fresh=0), which
-        // also kept the 20-row prefetch window empty and made every switch wait.
+        // 2026-12-19: the history exclusion is per visit and falls back to the watched
+        // rows once the catalog is exhausted, so the tab can never be starved empty.
         recommendationQueue=RecommendationQueue(library.shownRecommendations)
-        recommendationHistory=RecommendationRanking.fromHistory(library.history())
         recommendationFeedMode=true
         // 2026-12-18: a new feed session must not inherit the long prefetch cooldown
         // a previous session earned (up to 300s), which left the first switches cold.
@@ -1271,26 +1283,43 @@ class MainActivity: Activity() {
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
                     recommendationFeedHasMore=page.hasMore && nextPage<100
+                    // 2026-12-19: the exclusion set is read live from the SAME rows the
+                    // 历史 menu renders (library.history()), never snapshotted. A row the
+                    // cloud sync folds in mid-visit must take effect on the very next page,
+                    // otherwise a drama the history menu already shows would still play.
+                    // A row the user deleted from that menu is deliberately NOT excluded:
+                    // the requirement is the menu's rows, not the phone's copy.
                     // 2026-12-18 (v1.1.58): a drama with watch history never enters the feed
-                    // at all. It used to load first and only then auto-advance, which cost a
-                    // full resolve per row and left every switch cold: a watched row resumes
-                    // at a non-zero position, the 2 MB warm prefix never covers that byte
-                    // range, so the standby missed and the press paid a network read
-                    // (S621 keyMs 1779-2858). Unseen rows resume at 0, stay inside the warm
-                    // prefix and hand off hot (keyMs 350-416).
+                    // while the catalog has anything else left. It used to load first and
+                    // only then auto-advance, which cost a full resolve per row and left
+                    // every switch cold: a watched row resumes at a non-zero position, the
+                    // 2 MB warm prefix never covers that byte range, so the standby missed
+                    // and the press paid a network read (S621 keyMs 1779-2858). Unseen rows
+                    // resume at 0, stay inside the warm prefix and hand off hot (keyMs 350-416).
+                    val historySeen=RecommendationRanking.fromHistory(library.history())
                     val watchedSeen=RecommendationSeen(
-                        recommendationHistory.ids + library.watchedIds(),
-                        recommendationHistory.families,
+                        historySeen.ids + library.watchedIds(),
+                        historySeen.families,
                     )
                     val candidates=page.items.filterNot {
                         it.id in library.hidden() ||
                             (library.filterPortrait && (it.landscape==false || it.id in library.portraitIds()))
                     }
-                    val unseen=candidates.filterNot { RecommendationRanking.isWatchedSeries(it,watchedSeen) }
+                    val unseen=recommendationHistoryGate.unseen(candidates,watchedSeen)
                     val watchedDropped=candidates.size-unseen.size
+                    recommendationPagesWithoutUnseen=if(unseen.isEmpty()) recommendationPagesWithoutUnseen+1 else 0
+                    // "除非没视频了": the held-back dramas come back ONLY when this page has
+                    // nothing outside the watch history AND the catalog is exhausted (the
+                    // server ran out of pages, or a long run of pages kept returning only
+                    // watched rows). A page that still carries an unseen row never releases,
+                    // so the exclusion holds for as long as there is anything left to play.
+                    val catalogExhausted=!recommendationFeedHasMore ||
+                        recommendationPagesWithoutUnseen>=RECOMMENDATION_DRY_PAGE_LIMIT
+                    val fallback=if(unseen.isEmpty() && catalogExhausted)
+                        recommendationHistoryGate.release() else emptyList()
                     // A watched row must not consume a session key either, or the same drama
                     // would stay invisible to every later page of this visit for no reason.
-                    val fresh=recommendationQueue.offer(unseen,watchedSeen)
+                    val fresh=recommendationQueue.offer(unseen + fallback,watchedSeen)
                     recommendationPagesWithoutFresh=if(fresh.isEmpty()) recommendationPagesWithoutFresh+1 else 0
                     val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
                     val direction=recommendationFeedPendingDirection
@@ -1299,10 +1328,12 @@ class MainActivity: Activity() {
                     recommendationFeedItems+=fresh
                     android.util.Log.i(
                         "HongguoTV",
-                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} novel=${recommendationQueue.lastNovelCount} watchedDropped=$watchedDropped",
+                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} " +
+                            "novel=${recommendationQueue.lastNovelCount} watchedDropped=$watchedDropped " +
+                            "historyFallback=${fallback.size} dryPages=$recommendationPagesWithoutUnseen",
                     )
                     if(fresh.isEmpty() && (waiting || recommendationFeedItems.lastIndex-recommendationFeedIndex<VIDEO_CACHE_LIMIT/2) &&
-                        recommendationFeedHasMore && !reachedLimit && recommendationPagesWithoutFresh<12) {
+                        recommendationFeedHasMore && !reachedLimit && recommendationPagesWithoutFresh<RECOMMENDATION_DRY_PAGE_LIMIT) {
                         loadNextRecommendationFeedPage()
                         return@post
                     }
@@ -3439,7 +3470,10 @@ class MainActivity: Activity() {
             when(index) {
                 0 -> openDetail(series,true)
                 1 -> { library.setWatched(series.id,!library.watched(series.id)); catalogFocus=series.id; showCatalog() }
-                2 -> tvTools.confirm("删除观看记录","删除《${series.title}》的本机观看进度？收藏会保留。",anchor) { library.removeHistory(series.id); cloudAccount.onLocalHistoryRemoved(setOf(series.id)); showCatalog() }
+                2 -> tvTools.confirm("删除观看记录","删除《${series.title}》的观看进度？收藏会保留。" +
+                    (if(cloudAccount.signedIn) "已登录账号时，手机端的历史也会同步删除。" else ""),anchor) {
+                    library.removeHistory(series.id); cloudAccount.onLocalHistoryRemoved(setOf(series.id)); showCatalog()
+                }
             }
         })
     }
