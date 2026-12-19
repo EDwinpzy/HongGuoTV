@@ -642,6 +642,19 @@ class ContentRepository(
         throw IOException("相关剧集暂时无法加载，请重试", lastFailure)
     }
 
+    /**
+     * Automatic "next season" lookup with the same official-group authority the
+     * season list uses, so the two can never disagree. The current series' own page
+     * is read only when some row is genuinely ambiguous; a missing group anywhere
+     * keeps the legacy tag/title answer.
+     */
+    fun nextSeason(current: Series): RelatedWork? {
+        val rows = related(current.id)
+        val currentGroup = resolveSeriesGroup(current, rows)
+        return RelatedWorks.nextSeason(current, withSeriesGroups(current, rows), currentGroup)
+    }
+
+
     // ---------- related series (season siblings, search-backed) ----------
 
     /**
@@ -683,24 +696,115 @@ class ContentRepository(
             if (Thread.currentThread().isInterrupted || problem.message == "请求已取消") throw problem
             emptyList()
         }
+        val currentGroup = resolveSeriesGroup(current, official)
+        val grouped = withSeriesGroups(current, official)
         val knownIds = official.mapTo(hashSetOf()) { it.series.id }
         val localRows = local.distinctBy { it.id }.filter { it.id !in knownIds }
             .map { RelatedWork(it, "", false) }
-        val available = RelatedWorks.seasons(current, official + localRows)
+        val available = RelatedWorks.seasons(current, grouped + localRows, currentGroup = currentGroup)
         val resolved = if (official.size > 1 && available.size > 1) {
             available
         } else {
-            val base = RelatedWorks.currentDisplaySeason(current, official)?.first ?: current.title.trim()
+            val base = RelatedWorks.currentDisplaySeason(current, grouped)?.first ?: current.title.trim()
             val visited = knownIds + localRows.map { it.series.id }
             val searchRows = searchSeasonSiblings(current.id, base).filter { it.id !in visited }
                 .map { RelatedWork(it, "", false) }
-            RelatedWorks.seasons(current, official + localRows + searchRows)
+            RelatedWorks.seasons(current, grouped + localRows + searchRows, currentGroup = currentGroup)
         }
         return resolved.map { row ->
             if (row.series.contentType != null || current.contentType == null) row
             else row.copy(series = row.series.copy(contentType = current.contentType))
         }
     }
+
+    // ---------- official series group (season_info.series_group_id) ----------
+
+    /**
+     * The only official series-level id the platform still serves is
+     * `seriesDetail.season_info.series_group_id` on the website /detail page: the
+     * App detail POST answers 200 + empty body for every identity (2026-12-19 probe)
+     * and the 相关作品 cell carries no group field at all. That page is ~64 KB gzipped
+     * and the CDN ignores Range, so it is read only for rows whose tag/title verdict
+     * disagrees (see [RelatedWorks.ambiguousIds]) and never more than
+     * [GROUP_PROBE_LIMIT] pages per call, all in parallel inside one bounded budget.
+     *
+     * Resolution is best-effort by design: upcoming seasons 404 on that page and any
+     * timeout leaves the group empty, which keeps the pre-existing tag/title rules.
+     */
+    private val groupCache = linkedMapOf<String, String>()
+
+    /**
+     * The current series' own group, or "" when the website page cannot supply it.
+     * A series with no ambiguous rows needs no sibling probe at all, and its own
+     * page is then not worth a request either: with no sibling group to compare
+     * against, the group could not change a single verdict. The 选季 row therefore
+     * costs zero extra requests for every unambiguous series.
+     */
+    private fun resolveSeriesGroup(current: Series, rows: List<RelatedWork>): String =
+        if (!current.id.matches(Regex("[0-9]{1,30}")) || RelatedWorks.ambiguousIds(current, rows).size <= 1) ""
+        else seriesGroup(current.id)
+
+    fun seriesGroup(id: String): String {
+        require(id.matches(Regex("[0-9]{1,30}")))
+        synchronized(groupCache) { groupCache[id]?.let { return it } }
+        val group = try {
+            webSeriesGroup(id)
+        } catch (problem: Exception) {
+            if (Thread.currentThread().isInterrupted) throw problem
+            ""
+        }
+        synchronized(groupCache) {
+            if (groupCache.size >= 64) groupCache.remove(groupCache.keys.first())
+            groupCache[id] = group
+        }
+        return group
+    }
+
+    private fun withSeriesGroups(current: Series, rows: List<RelatedWork>): List<RelatedWork> {
+        val pending = RelatedWorks.ambiguousIds(current, rows)
+            .filter { it != current.id && synchronized(groupCache) { !groupCache.containsKey(it) } }
+            .take(GROUP_PROBE_LIMIT)
+        if (pending.isEmpty()) return rows.map { row -> row.copy(group = cachedGroup(row.series.id)) }
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(GROUP_PROBE_BUDGET_MS)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(pending.size, 4))
+        try {
+            pending.map { id -> pool.submit { runCatching { seriesGroup(id) } } }
+                .forEach { future ->
+                    try {
+                        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                        if (remaining <= 0) throw java.util.concurrent.TimeoutException("group budget")
+                        future.get(remaining, TimeUnit.MILLISECONDS)
+                    } catch (problem: Exception) {
+                        if (Thread.currentThread().isInterrupted) throw problem
+                        future.cancel(true)
+                    }
+                }
+        } finally {
+            pool.shutdownNow()
+        }
+        return rows.map { row -> row.copy(group = cachedGroup(row.series.id)) }
+    }
+
+    private fun cachedGroup(id: String): String = synchronized(groupCache) { groupCache[id].orEmpty() }
+
+    /**
+     * One bounded /detail read, without the shared reader's 5x retry: an upcoming
+     * season answers 404 there for good, and a probe must never spend five backoff
+     * sleeps on a page whose group is simply not published yet.
+     */
+    private fun webSeriesGroup(id: String): String =
+        extractRouter(textOnce("$site/detail?series_id=$id", mapOf(
+            "User-Agent" to webUa, "Referer" to "$site/", "Accept-Language" to "zh-CN,zh;q=0.9"),
+            CONTENT_CALL_TIMEOUT_MS))
+            .optJSONObject("loaderData")
+            ?.let { loader ->
+                loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
+                    .firstOrNull { it.optJSONObject("seriesDetail") != null }
+            }
+            ?.optJSONObject("seriesDetail")
+            ?.optJSONObject("season_info")
+            ?.str("series_group_id")
+            .orEmpty()
 
     // ---------- detail (website page) ----------
 
@@ -1043,6 +1147,10 @@ class ContentRepository(
          * (0.2-2s), so the success path is unchanged.
          */
         private const val CONTENT_CALL_TIMEOUT_MS = 10_000L
+        /** One /detail page per ambiguous row, at most this many per season lookup. */
+        private const val GROUP_PROBE_LIMIT = 4
+        /** Whole group-resolution budget: a slow page must never hold the 选季 row. */
+        private const val GROUP_PROBE_BUDGET_MS = 8_000L
         private val RELATED_HOSTS = listOf(
             "api5-normal-sinfonlinec.fqnovel.com",
             "api5-normal-hl.fqnovel.com",
