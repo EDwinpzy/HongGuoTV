@@ -107,6 +107,32 @@ private class AccountStore(context: Context) {
         prefs.edit().putStringSet("deletedHistory", ids.take(500).toSet()).commit()
     }
 
+    /** When each tombstoned series was deleted here. A cloud row newer than its stamp is
+     *  a phone-side watch that happened AFTER the deletion and must sync back. */
+    fun deletedHistoryAt(): Map<String, Long> =
+        runCatching {
+                val raw = prefs.getString("deletedHistoryAt", null) ?: return emptyMap()
+                val json = org.json.JSONObject(raw)
+                json.keys().asSequence()
+                    .associateWith { json.optLong(it) }
+                    .filterValues { it > 0L }
+            }
+            .getOrDefault(emptyMap())
+
+    fun saveDeletedHistoryAt(stamps: Map<String, Long>) {
+        val json = org.json.JSONObject()
+        stamps.entries.take(500).forEach { (id, at) -> json.put(id, at) }
+        prefs.edit().putString("deletedHistoryAt", json.toString()).commit()
+    }
+
+    /** Tombstones whose cloud delete has not been confirmed yet. */
+    fun pendingHistoryDeletes(): Set<String> =
+        prefs.getStringSet("pendingHistoryDeletes", emptySet()) ?: emptySet()
+
+    fun savePendingHistoryDeletes(ids: Set<String>) {
+        prefs.edit().putStringSet("pendingHistoryDeletes", ids.take(500).toSet()).commit()
+    }
+
     /** Series un-favorited on the TV (cloud removal confirmed). The next sync must not
      *  re-add them from the phone's shelf copy — the removal is local intent, kept
      *  until the series is favorited here again. */
@@ -1185,15 +1211,43 @@ class AccountController(
                 var historyChanged = false
                 if (rows != null) {
                     historyLoaded = true
+                    // A tombstone whose cloud row is NEWER than the deletion is a phone-side
+                    // watch made after the TV deleted it: the account's separate progress
+                    // list can keep such a row alive after the history row is gone. Retire
+                    // the tombstone so that watch syncs back instead of being hidden forever.
+                    // A row still waiting for its delete to be confirmed is never retired:
+                    // our own delete call stamps update_timestamp_ms with the wall clock, so
+                    // a row echoed back mid-flight would otherwise look like a newer watch.
+                    val stamps = store.deletedHistoryAt()
+                    val awaitingDelete = store.pendingHistoryDeletes()
+                    val superseded =
+                        store.deletedHistory().filter { id ->
+                            val at = stamps[id] ?: return@filter false
+                            if (id in awaitingDelete) return@filter false
+                            rows.any { it.series.id == id && it.updatedAt > at }
+                        }.toSet()
+                    if (superseded.isNotEmpty()) {
+                        store.saveDeletedHistory(store.deletedHistory() - superseded)
+                        store.saveDeletedHistoryAt(stamps.filterKeys { it !in superseded })
+                        store.savePendingHistoryDeletes(store.pendingHistoryDeletes() - superseded)
+                    }
+                    val deleted = store.deletedHistory()
                     val cloudRows =
-                        rows.distinctBy { it.series.id }.sortedByDescending { it.updatedAt }.take(200)
+                        rows.filterNot { it.series.id in deleted }
+                            .distinctBy { it.series.id }
+                            .sortedByDescending { it.updatedAt }
+                            .take(200)
                     history = cloudRows.take(50)
                     status = "云端记录已自动同步 · ${history.size} 部观看记录"
+                    // A delete that failed earlier (offline, expired session) must not be
+                    // lost: the tombstone keeps the row out of the local shelf and this
+                    // retry makes the account match.
+                    val pending = store.pendingHistoryDeletes()
+                    if (pending.isNotEmpty()) deleteHistoryInCloud(pending, notify = false)
                     // Two-way history sync: fold every cloud checkpoint into the local shelf.
                     // Newest timestamp wins; local-only entries (never in the cloud) survive.
                     // Rows the user deleted here are tombstoned and stay out (the phone's
                     // copy must not resurrect them).
-                    val deleted = store.deletedHistory()
                     val plan = CloudHistorySync.plan(cloudRows, library.history(), deleted)
                     plan.apply.forEach { progress ->
                         library.save(progress)
@@ -1397,10 +1451,52 @@ class AccountController(
      * A history row was deleted locally (single row or 清空记录). Record the id(s) as
      * deletion tombstones: the next sync's cloud merge must skip them (the phone still
      * has the checkpoint) or the row would resurrect on every sync.
+     *
+     * 2026-12-19: the deletion now also reaches the account, so the phone's 历史 stops
+     * showing what the TV removed. A tombstone only lives until the account confirms the
+     * row is gone; keeping it forever would hide a later phone-side watch of that drama
+     * from the TV for good.
      */
     fun onLocalHistoryRemoved(ids: Set<String>) {
         if (!signedIn || ids.isEmpty()) return
+        val now = System.currentTimeMillis()
         store.saveDeletedHistory(store.deletedHistory() + ids)
+        store.saveDeletedHistoryAt(store.deletedHistoryAt() + ids.associateWith { now })
+        store.savePendingHistoryDeletes(store.pendingHistoryDeletes() + ids)
+        deleteHistoryInCloud(ids, notify = true)
+    }
+
+    /**
+     * Push the pending deletions to the account and retire the ones it confirms.
+     *
+     * The tombstone outlives the confirmed delete on purpose: the account's separate
+     * progress list can still hold a checkpoint for the same drama, and the history merge
+     * must not resurrect it. Only a cloud row NEWER than the deletion revokes it.
+     */
+    private fun deleteHistoryInCloud(ids: Set<String>, notify: Boolean) {
+        val account = credentials ?: return
+        val token = generation
+        worker.execute {
+            val failed =
+                ids.filter { id ->
+                    if (closed || token != generation) return@filter true
+                    runCatching { client.deleteHistory(account, id) }.isFailure
+                }
+            main.post {
+                if (closed || token != generation) return@post
+                // Confirmed rows leave the retry queue only; the tombstone stays until a
+                // newer cloud row supersedes it. Failed ones retry on the next sync, so a
+                // failed delete is never silently dropped.
+                val confirmed = ids - failed.toSet()
+                if (confirmed.isNotEmpty())
+                    store.savePendingHistoryDeletes(store.pendingHistoryDeletes() - confirmed)
+                if (failed.isNotEmpty()) {
+                    android.util.Log.w("HongguoAccount", "history delete failures=${failed.size}")
+                    if (notify)
+                        toast("已从本机删除，但有 ${failed.size} 部同步到云端失败，稍后进入历史页会自动重试")
+                }
+            }
+        }
     }
 
     private fun showHistory() {
@@ -1446,6 +1542,8 @@ class AccountController(
         // store.clear() below wipes the prefs file anyway; reset in-memory state too.
         store.saveSyncedFavorites(emptySet())
         store.saveDeletedHistory(emptySet())
+        store.saveDeletedHistoryAt(emptyMap())
+        store.savePendingHistoryDeletes(emptySet())
         store.saveRemovedFavorites(emptySet())
         http.dispatcher.cancelAll()
         status = "已退出账号，自动同步已停止"
@@ -1490,8 +1588,11 @@ class AccountController(
         val account = credentials ?: return
         // Watching the series again revokes any deletion tombstone (the user changed
         // their mind; future cloud merges may resume).
-        if (progress.series.id in store.deletedHistory())
+        if (progress.series.id in store.deletedHistory()) {
             store.saveDeletedHistory(store.deletedHistory() - progress.series.id)
+            store.saveDeletedHistoryAt(store.deletedHistoryAt() - progress.series.id)
+            store.savePendingHistoryDeletes(store.pendingHistoryDeletes() - progress.series.id)
+        }
         android.util.Log.i(
             "HongguoAccount",
             "upload series=${progress.series.id} episode=${progress.episodeId} " +

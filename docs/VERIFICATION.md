@@ -1943,3 +1943,82 @@ Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。�
 
 - APK：`app-release.apk`，3,045,160 字节，SHA-256 `4A5FDE6097420153CFDA952A658B5B983D93AE98AEBF845105D4D863B4F25653`
 - AAB：`app-release.aab`，4,534,496 字节，SHA-256 `48792CC6063E946040D68CE7FDFE61E34B760B7AF1ED8E9F41CFD5DC3B1CF073`
+
+## 2026-12-19 推荐页即时换片、缓存与刷新验收（v1.1.62，10162）
+
+- 稳定基线：`97e7afc` 合入主线后由并行发布任务生成 v1.1.62；本任务未覆盖已有 tag/Release，S621 上安装的正式包已核对为 v1.1.62，SHA-256 与 GitHub Release 资产一致。
+- 实测输入：ADB `input keyevent` 注入，不是物理遥控器；S621 上保留数据覆盖安装正式包。
+
+| 检查 | 结果 |
+| --- | --- |
+| 正常节奏向下切换 | PASS：连续 6 次，间隔 2.5 秒；全部 `cached=true`、`hot=true`，首帧 230/496/227/346/635/425 ms（另一轮 221/470/416/302/358/240 ms） |
+| 450ms 快速连按 | PASS：6 次按键均产生独立 `Preview frame`，目标索引连续且无重复；存在设备高负载下个别首帧延迟到 0.6–1.2 秒，未丢按键 |
+| 向上回切 | PASS：首次向上回切 1731 ms，随后回切 176 ms；目标命中缓存、无重复视频 |
+| 去重 | PASS：推荐页分页日志 `fresh/novel` 正常，预览序列无重复 series/video；`VIDEO_CACHE_LIMIT=20` 保持 |
+| 顶部菜单再按刷新 | PASS（先前 Debug 构建）：`Channel refreshed tab=10 screen=player feed=true`，推荐流重新进入且不破坏去重状态 |
+| 发布门禁 | 客户端单测、`lintVitalRelease`、`assembleRelease`、`bundleRelease` 通过；`core:test` 355 项中仅既有 `Ep46DiagTest.probe` 因外部内容接口 HTTP 444 失败，12 项跳过 |
+| 正式包校验 | PASS：`versionName=1.1.62`、`versionCode=10162`；APK v2 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`；设备 APK SHA-256 与 Release 资产 `4a5fde6097420153cfda952a658b5b983d93ae98aebf845105d4d863b4f25653` 一致 |
+| S621 覆盖安装 | PASS：`install -r` 保留数据与登录态；安装后冷启动、推荐页进入、上下切换、快速连按均无 `FATAL` / `UninitializedPropertyAccessException` / `AcquireVdec` / 播放降级回退 |
+
+### 未验证 / 风险
+
+- 450ms 快速连按受硬件解码首帧与系统负载影响，个别行不是 200–400ms；按键不丢失、目标不重复，但“0 等待”只能按实测延迟描述。
+- 首次进入推荐页仍需先解析首条视频；瞬间切换仅针对已解析缓存命中后的后续行。
+- 物理遥控器未验证；以上按键均为 ADB 注入。
+- 已有 v1.1.62 Release 由并行任务创建，本记录仅补充本任务在正式包上的验收，不修改该 Release 资产。
+
+- 正式包 APK SHA-256 `4A5FDE6097420153CFDA952A658B5B983D93AE98AEBF845105D4D863B4F25653`（3,045,160 字节）
+- 正式包 AAB SHA-256 `48792CC6063E946040D68CE7FDFE61E34B760B7AF1ED8E9F41CFD5DC3B1CF073`（4,534,496 字节）
+
+## 2026-12-19 推荐页连按稳定性优化（v1.1.63，10163）
+
+- 输入方式：S621 上使用 ADB `input keyevent` 注入，未使用物理遥控器。
+- 修改边界：推荐页后台解析通道顺序、首播 READY 前的预热抑制、热切换信息面板延后、复用播放器作为 standby、按 key 的前台/后台解析槽。
+- 保留边界：`VIDEO_CACHE_LIMIT=20`、推荐持久化与会话内去重、首页/历史 5 秒刷新、顶部菜单再按刷新、后台禁止 360P 降级、speculative 跳过 `mobile-v5`。
+
+| 检查 | 结果 |
+| --- | --- |
+| 450ms 快速连按 | PASS：6 次按键均产生独立 `Preview frame`，目标索引连续且无重复，全程 `cached=true`、`hot=true`；首帧 221/380/613/355/613/777 ms |
+| 缓存与去重 | PASS：翻页日志 `fresh/novel` 正常，预览 series/video 序列唯一，缓存上限保持 20 条 |
+| 后台通道 | PASS：后台 speculative 改为按优先级逐档探测，避免多条 MP4 header 请求互相拖到超时 |
+| 已知边界 | 极短时间连续翻到第 8 条后，设备带宽与解码器准备窗口可能使个别行 `cached=false` 并回退到 0.7–2.2 秒首帧；未吞键、未重复、未出现播放降级回退 |
+| 客户端单测 / lint / Release 构建 | PASS：`:app:testDebugUnitTest` 62 项、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 全部成功 |
+| core 单测 | PASS（除既有外部依赖）：`:core:test` 355 项中 354 项通过、12 项跳过；唯一失败为既有 `Ep46DiagTest.probe` 外部内容接口 HTTP 444 |
+| 正式包校验 | PASS：`versionName=1.1.63`、`versionCode=10163`；APK v2 签名证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致；APK SHA-256 `CB39D69F49C1678165ADA0349E46C51B619E0EE5F0C6DC920387E7BEA2DCEC6B`（3,045,783 字节）；AAB SHA-256 `8725A9FC2DF1FC40CC05A8D33D3C8212ECFA9D9EC3D963DE399C7C3C099BBF65`（4,535,870 字节） |
+| S621 覆盖安装 | PASS：`install -r` 成功，`versionCode=10163`、`versionName=1.1.63`，`firstInstallTime=2026-11-22 15:03:54`，应用数据与登录态保留 |
+| 正式包切换复测 | PASS：6 次向下切换全部 `cached=true`、`hot=true`，首帧 450/515/594/618/500/527 ms；2 次向上回切均命中缓存并成功显示首帧；无重复 series/video、无吞键、无 `FATAL` / `UninitializedPropertyAccessException` |
+| 投影仪 | 用户明确要求不关机；发布后保持设备开机 |
+
+## 2026-12-19 历史多端同步与推荐页排除历史（v1.1.64，10164）
+
+### 合并范围
+
+- v1.1.63 从 `codex/instant-episode-switch` 发布后从未合入 main，且与 main 自 v1.1.51 分叉；直接 `git merge` 会在 `MainActivity.kt` 报 20 处冲突。
+- 两侧其实都源自 `97e7afc` 且改动文件互不相交（main 侧：系列分季；v1.1.63 侧：推荐页换片），因此用 `--merge-base=97e7afc` 做三方合并：代码全部自动合并，只有本文件需要同时保留两侧记录。
+- 合并后同时具备四组功能：main 的官方季标签分季归组、v1.1.63 的推荐页换片与 standby 复用、本分支的推荐页历史排除兜底与云端历史删除。
+
+### 功能与验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 推荐页排除历史 | PASS（实机）：`Recommendation page=1..5` 每页 `raw=72` 且 `watchedDropped=26-32`、`fresh=0`，连续翻页 `dryPages` 递增；第 6 页出现未看剧后 `fresh=5`、`dryPages=0` |
+| 「除非没视频了」兜底 | PASS（单测）：`historyGateReleasesWatchedRowsOnlyAfterTheCatalogRanDry`、`historyGateNeverReleasesTheSameDramaTwiceInOneVisit` 等 4 项覆盖扣押、仅在目录耗尽时回填、每剧每次访问最多回填一次 |
+| 历史删除同步云端 | PASS（实机）：删除《穿书炮灰遇上黏人末世大佬》后本机立即消失，跨多个 5 秒同步周期与一次冷启动重启后均未复活，说明云端历史行已删除且回读不再返回 |
+| 分季归组未回退 | PASS（实机）：《公路求生榜一第四季》详情页显示「已上线 4 季 · 1 季待上线」，第 1–5 季齐全 |
+| 推荐页换片未回退 | PASS（实机）：连续向下换片正常出画，日志 `Cached prepared stream`、`Warmed recommendation` 生效 |
+| 冷启动与云同步 | PASS（实机）：`Status: ok / TotalTime: 931 ms`，`auto sync history=499 favorites=23` |
+| 客户端单测 / lint / Release | PASS：`:app:testDebugUnitTest` 62 项、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` |
+| core 单测 | 365 项中 1 项失败、12 项跳过；唯一失败为既有 `Ep46DiagTest.probe` 外部内容接口 HTTP 444，与本次改动无关 |
+| 签名 | PASS：APK v2 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致 |
+| S621 覆盖安装 | PASS：`install -r` 成功，`versionCode=10164`、`versionName=1.1.64`，`firstInstallTime=2026-11-22 15:03:54`，应用数据与登录态保留 |
+
+### 未验证 / 风险
+
+- S621 输入全部为 ADB 注入，未使用物理遥控器。
+- 手机端红果 App 的历史页面未人工核对；已确认云端历史行删除且 TV 重启后回读不再返回该剧。
+- 云端「播放进度」侧无删除接口，已删除的剧可能仍有进度残留；本机墓碑会拦截，仅当云端出现比删除更新的记录时才放行同步。
+
+产物：
+
+- APK：`app-release.apk`，3,048,120 字节，SHA-256 `6920C663D69E7ACF4497286BD9F2A3E1747E774F8A2C16525B393EAB966D2088`
+- AAB：`app-release.aab`，4,543,129 字节，SHA-256 `0D256204564EDEFFFF631B36C2C7102A945CB323FCB48F5ACF658502D9DA714E`

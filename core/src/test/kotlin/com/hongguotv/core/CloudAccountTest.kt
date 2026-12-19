@@ -244,6 +244,75 @@ class CloudAccountTest {
     }
 
     @Test
+    fun deletingHistoryMarksTheRowDeletedAndReadsItBack() {
+        val paths = mutableListOf<String>()
+        val client =
+            CloudAccountClient(
+                http { request ->
+                    paths += request.url.encodedPath
+                    when {
+                        request.url.encodedPath == "/reading/bookapi/read_history/update/v" -> {
+                            val buffer = okio.Buffer()
+                            request.body!!.writeTo(buffer)
+                            val entry =
+                                JSONObject(buffer.readUtf8())
+                                    .getJSONArray("update_datas")
+                                    .getJSONObject(0)
+                            assertEquals(123L, entry.getLong("book_id"))
+                            assertEquals(2, entry.getInt("book_type"))
+                            assertTrue(entry.getBoolean("is_delete"))
+                            // A soft-deleted row would still read back as present.
+                            assertFalse(entry.getBoolean("use_soft_delete"))
+                            """{"code":0,"data":{}}"""
+                        }
+                        request.url.encodedPath == "/reading/bookapi/read_history/list/v" ->
+                            """{"code":0,"data":{"data_list":[],"has_more":false}}"""
+                        else -> throw AssertionError("unexpected path ${request.url.encodedPath}")
+                    }
+                }
+            )
+
+        client.deleteHistory(credentials, "123")
+
+        assertEquals(
+            listOf(
+                "/reading/bookapi/read_history/update/v",
+                "/reading/bookapi/read_history/list/v",
+            ),
+            paths,
+        )
+    }
+
+    @Test
+    fun deletingHistoryFailsWhenTheServerRejectsTheRow() {
+        val client =
+            CloudAccountClient(
+                http { """{"code":0,"data":{"update_fail_datas":[{"book_id":123}]}}""" }
+            )
+        val failure = assertThrows(IOException::class.java) { client.deleteHistory(credentials, "123") }
+        assertTrue(failure.message.orEmpty().contains("被拒绝"))
+    }
+
+    @Test
+    fun deletingHistoryFailsWhileTheRowIsStillListed() {
+        // The row carries no vid, so the parsed shape would drop it and a verification
+        // built on parseHistory would wrongly conclude the delete landed.
+        val client =
+            CloudAccountClient(
+                http { request ->
+                    when {
+                        request.url.encodedPath == "/reading/bookapi/read_history/update/v" ->
+                            """{"code":0,"data":{}}"""
+                        else ->
+                            """{"code":0,"data":{"data_list":[{"book_id_str":"123"}],"has_more":false}}"""
+                    }
+                }
+            )
+        val failure = assertThrows(IOException::class.java) { client.deleteHistory(credentials, "123") }
+        assertTrue(failure.message.orEmpty().contains("未生效"))
+    }
+
+    @Test
     fun phoneLoginStopsOnIncorrectVerificationCodeWithoutRetryingOtherEndpoints() {
         var calls = 0
         val login =

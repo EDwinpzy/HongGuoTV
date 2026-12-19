@@ -542,4 +542,72 @@ class RecommendationFeedTest {
         assertEquals(listOf("751"), decoded?.items?.map { it.id })
         assertEquals(true, decoded?.hasMore)
     }
+
+    @Test fun historyGateExcludesEveryRowTheHistoryMenuShows() {
+        val gate = RecommendationHistoryGate()
+        val candidates = listOf(
+            Series("801", "历史里有的剧", landscape = true),
+            Series("802", "历史里有的剧第二季", landscape = true),
+            Series("803", "没看过的新剧", landscape = true),
+        )
+        val watched = RecommendationRanking.fromHistory(
+            listOf(
+                BackupProgress(
+                    Series("801", "历史里有的剧"),
+                    "9001",
+                    0,
+                    10_000,
+                    60_000,
+                    false,
+                    1_760_000_000_000L,
+                ),
+            ),
+        )
+
+        val unseen = gate.unseen(candidates, watched)
+
+        // The id AND the season-insensitive family are both excluded.
+        assertEquals(listOf("803"), unseen.map { it.id })
+        assertEquals(2, gate.deferredCount)
+    }
+
+    @Test fun historyGateReleasesWatchedRowsOnlyAfterTheCatalogRanDry() {
+        val gate = RecommendationHistoryGate()
+        val watched = RecommendationSeen(ids = setOf("811"), families = emptySet())
+        val seen = Series("811", "看过的剧", landscape = true)
+        val unseen = Series("812", "新剧", landscape = true)
+
+        assertEquals(listOf("812"), gate.unseen(listOf(seen, unseen), watched).map { it.id })
+        // The watched row is held back, never lost: the caller releases it only once the
+        // catalog has no unseen row left.
+        assertEquals(1, gate.deferredCount)
+
+        val released = gate.release()
+        assertEquals(listOf("811"), released.map { it.id })
+        assertEquals(0, gate.deferredCount)
+    }
+
+    @Test fun historyGateNeverReleasesTheSameDramaTwiceInOneVisit() {
+        val gate = RecommendationHistoryGate()
+        val watched = RecommendationSeen(ids = setOf("821"), families = emptySet())
+        val seen = Series("821", "看过的剧", landscape = true)
+
+        assertTrue(gate.unseen(listOf(seen), watched).isEmpty())
+        assertEquals(listOf("821"), gate.release().map { it.id })
+
+        // A later page of the same visit must not queue the released row again.
+        assertTrue(gate.unseen(listOf(seen), watched).isEmpty())
+        assertTrue(gate.release().isEmpty())
+    }
+
+    @Test fun historyGateLeavesAnUnwatchedCatalogUntouched() {
+        val gate = RecommendationHistoryGate()
+        val candidates = listOf(
+            Series("831", "甲", landscape = true),
+            Series("832", "乙", landscape = true),
+        )
+
+        assertEquals(candidates, gate.unseen(candidates, RecommendationSeen()))
+        assertEquals(0, gate.deferredCount)
+    }
 }

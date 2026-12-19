@@ -35,6 +35,13 @@ class MainActivity: Activity() {
     private companion object {
         const val TAB_RECOMMEND=10
         const val RECOMMENDATION_PAGE_LOOKAHEAD=3
+        /**
+         * 2026-12-19: how many consecutive server pages may come back with NOTHING new
+         * before the feed is treated as exhausted and the dramas the history gate held
+         * back are handed back ("除非没视频了"). The catalog is finite, so without a bound
+         * the tab would page to page 100 looking for a row it will never find.
+         */
+        const val RECOMMENDATION_DRY_PAGE_LIMIT=12
         const val PREFETCH_NEAR=4
         const val PREFETCH_COOLDOWN_MS=8_000L
         const val PREFETCH_BUFFER_NEAR_MS=10_000L
@@ -155,6 +162,13 @@ class MainActivity: Activity() {
     private var playbackRequest=0
     private var standby: EpisodeStandby?=null
     private var previousPreview: EpisodeStandby?=null
+    /**
+     * A parked TextureView player retained for the next standby. The MediaTek decoder
+     * pool is small enough that teardown + reacquire on every rapid press dominates the
+     * switch. This slot is explicit (not retiringPlayers) so unrelated drains cannot
+     * release it before the next row is prepared.
+     */
+    private var recyclableStandby: EpisodeStandby?=null
     private var previewReuseEnabled=true
     private val retiringPlayers=mutableListOf<Pair<PlayerView?,ExoPlayer?>>()
     private var standbyDisabled=false
@@ -197,7 +211,11 @@ class MainActivity: Activity() {
             if(token!=previewCommitToken || !previewCommitPending) return@Runnable
             previewCommitPending=false
             previewHandoffActive=false
-            if(recommendationFeedMode && screen=="player") prefetchRecommendationFeedStream()
+            if(recommendationFeedMode && screen=="player") {
+                val pending=recommendationNavigation.pending
+                if(pending!=null) playRecommendationFeedItem(pending.index,pending.keyTime)
+                else prefetchRecommendationFeedStream()
+            }
         }
         previewCommitFailsafe=failsafe
         main.postDelayed(failsafe, 1_500L)
@@ -292,8 +310,13 @@ class MainActivity: Activity() {
     private var recommendationFeedDetailToken=0
     /** The disk snapshot is a cold-start shortcut; later entries use the live feed. */
     private var recommendationQueue=RecommendationQueue()
-    /** Watch history only demotes rows inside a batch; it never hard-drops them. */
-    private var recommendationHistory=RecommendationSeen()
+    /**
+     * Excludes every drama the history menu shows and hands those rows back only when
+     * the catalog has nothing else left. Reset per visit by [enterRecommendationFeed].
+     */
+    private var recommendationHistoryGate=RecommendationHistoryGate()
+    /** Consecutive server pages that produced no row outside the watch history. */
+    private var recommendationPagesWithoutUnseen=0
     private var recommendationPagesWithoutFresh=0
     private val recommendationFeedDetails=linkedMapOf<String,Detail>()
     // 2026-12-18: one in-flight stream read used to block every other background
@@ -1233,15 +1256,15 @@ class MainActivity: Activity() {
         recommendationFeedPage=0; recommendationFeedHasMore=true
         recommendationFrontier=-1; recommendationKeyTime=0L
         recommendationPagesWithoutFresh=0
+        recommendationPagesWithoutUnseen=0
+        recommendationHistoryGate=RecommendationHistoryGate()
         recommendationFeedDetails.clear()
         recommendationQuality=1080
         sleepTimer.cancel(); sleepStopped=false
         saveProgress(); invalidatePage(); releasePlayer(); releaseCatalogViews()
-        // 2026-12-18: history only demotes rows inside the batch. Hard-dropping them
-        // starved the finite website catalog (every page came back fresh=0), which
-        // also kept the 20-row prefetch window empty and made every switch wait.
+        // 2026-12-19: the history exclusion is per visit and falls back to the watched
+        // rows once the catalog is exhausted, so the tab can never be starved empty.
         recommendationQueue=RecommendationQueue(library.shownRecommendations)
-        recommendationHistory=RecommendationRanking.fromHistory(library.history())
         recommendationFeedMode=true
         // 2026-12-18: a new feed session must not inherit the long prefetch cooldown
         // a previous session earned (up to 300s), which left the first switches cold.
@@ -1271,26 +1294,43 @@ class MainActivity: Activity() {
                     recommendationFeedPageJob=null
                     recommendationFeedPage=nextPage
                     recommendationFeedHasMore=page.hasMore && nextPage<100
+                    // 2026-12-19: the exclusion set is read live from the SAME rows the
+                    // 历史 menu renders (library.history()), never snapshotted. A row the
+                    // cloud sync folds in mid-visit must take effect on the very next page,
+                    // otherwise a drama the history menu already shows would still play.
+                    // A row the user deleted from that menu is deliberately NOT excluded:
+                    // the requirement is the menu's rows, not the phone's copy.
                     // 2026-12-18 (v1.1.58): a drama with watch history never enters the feed
-                    // at all. It used to load first and only then auto-advance, which cost a
-                    // full resolve per row and left every switch cold: a watched row resumes
-                    // at a non-zero position, the 2 MB warm prefix never covers that byte
-                    // range, so the standby missed and the press paid a network read
-                    // (S621 keyMs 1779-2858). Unseen rows resume at 0, stay inside the warm
-                    // prefix and hand off hot (keyMs 350-416).
+                    // while the catalog has anything else left. It used to load first and
+                    // only then auto-advance, which cost a full resolve per row and left
+                    // every switch cold: a watched row resumes at a non-zero position, the
+                    // 2 MB warm prefix never covers that byte range, so the standby missed
+                    // and the press paid a network read (S621 keyMs 1779-2858). Unseen rows
+                    // resume at 0, stay inside the warm prefix and hand off hot (keyMs 350-416).
+                    val historySeen=RecommendationRanking.fromHistory(library.history())
                     val watchedSeen=RecommendationSeen(
-                        recommendationHistory.ids + library.watchedIds(),
-                        recommendationHistory.families,
+                        historySeen.ids + library.watchedIds(),
+                        historySeen.families,
                     )
                     val candidates=page.items.filterNot {
                         it.id in library.hidden() ||
                             (library.filterPortrait && (it.landscape==false || it.id in library.portraitIds()))
                     }
-                    val unseen=candidates.filterNot { RecommendationRanking.isWatchedSeries(it,watchedSeen) }
+                    val unseen=recommendationHistoryGate.unseen(candidates,watchedSeen)
                     val watchedDropped=candidates.size-unseen.size
+                    recommendationPagesWithoutUnseen=if(unseen.isEmpty()) recommendationPagesWithoutUnseen+1 else 0
+                    // "除非没视频了": the held-back dramas come back ONLY when this page has
+                    // nothing outside the watch history AND the catalog is exhausted (the
+                    // server ran out of pages, or a long run of pages kept returning only
+                    // watched rows). A page that still carries an unseen row never releases,
+                    // so the exclusion holds for as long as there is anything left to play.
+                    val catalogExhausted=!recommendationFeedHasMore ||
+                        recommendationPagesWithoutUnseen>=RECOMMENDATION_DRY_PAGE_LIMIT
+                    val fallback=if(unseen.isEmpty() && catalogExhausted)
+                        recommendationHistoryGate.release() else emptyList()
                     // A watched row must not consume a session key either, or the same drama
                     // would stay invisible to every later page of this visit for no reason.
-                    val fresh=recommendationQueue.offer(unseen,watchedSeen)
+                    val fresh=recommendationQueue.offer(unseen + fallback,watchedSeen)
                     recommendationPagesWithoutFresh=if(fresh.isEmpty()) recommendationPagesWithoutFresh+1 else 0
                     val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
                     val direction=recommendationFeedPendingDirection
@@ -1299,10 +1339,12 @@ class MainActivity: Activity() {
                     recommendationFeedItems+=fresh
                     android.util.Log.i(
                         "HongguoTV",
-                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} novel=${recommendationQueue.lastNovelCount} watchedDropped=$watchedDropped",
+                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} " +
+                            "novel=${recommendationQueue.lastNovelCount} watchedDropped=$watchedDropped " +
+                            "historyFallback=${fallback.size} dryPages=$recommendationPagesWithoutUnseen",
                     )
                     if(fresh.isEmpty() && (waiting || recommendationFeedItems.lastIndex-recommendationFeedIndex<VIDEO_CACHE_LIMIT/2) &&
-                        recommendationFeedHasMore && !reachedLimit && recommendationPagesWithoutFresh<12) {
+                        recommendationFeedHasMore && !reachedLimit && recommendationPagesWithoutFresh<RECOMMENDATION_DRY_PAGE_LIMIT) {
                         loadNextRecommendationFeedPage()
                         return@post
                     }
@@ -1523,6 +1565,7 @@ class MainActivity: Activity() {
     }
     private fun skipRecommendation(index: Int,reason: String,background: Boolean) {
         val row=recommendationFeedItems.getOrNull(index) ?: return
+        val pendingAtRemoved=recommendationNavigation.pending?.takeIf { it.index==index }
         android.util.Log.i("HongguoTV","Recommendation skipped item=${row.id} reason=$reason background=$background")
         // 2026-12-18: a row the feed had to drop must never come back on a later page.
         // The blacklist was lost in the list rewrite and the same drama reappeared.
@@ -1538,7 +1581,25 @@ class MainActivity: Activity() {
         recommendationNavigation.removeAt(index)
         recommendationFeedItems=recommendationFeedItems.toMutableList().apply { removeAt(index) }
         if(background) {
-            prefetchRecommendationFeedWindow()
+            // The background preload can reject the exact row the viewer just requested.
+            // removeAt(index) keeps a pending request at `index`, which now points at the
+            // following row; without re-driving it that row is silently skipped until the
+            // next key press. Reuse the original key time so latency stays measurable.
+            if(pendingAtRemoved!=null && recommendationFeedMode && screen=="player") {
+                val next=index.coerceAtMost(recommendationFeedItems.lastIndex)
+                if(next>=0) {
+                    android.util.Log.i(
+                        "HongguoTV",
+                        "Recommendation pending row replaced index=$next removed=${row.id}",
+                    )
+                    playRecommendationFeedItem(next,pendingAtRemoved.keyTime)
+                } else {
+                    cancelRecommendationSelection()
+                    prefetchRecommendationFeedWindow()
+                }
+            } else {
+                prefetchRecommendationFeedWindow()
+            }
             return
         }
         recommendationNavigation.clear()
@@ -1979,6 +2040,11 @@ class MainActivity: Activity() {
         filterPortrait: Boolean,
     ) {
         if(ready.blockedByRecommendationOrientation(filterPortrait)) return
+        // A 2 MB background warm-up takes ~8.5 s on the measured ~240 KB/s link.
+        // Starting it while the visible episode is still waiting for READY makes the
+        // first start and every subsequent switch slower. Keep the resolved stream,
+        // and let the READY callback arm the warm-up once playback owns the link.
+        if(!playbackReady) return
         // 2026-12-19 (S621 measured): a distant row was warmed to 512 KB and that set
         // warmed=true, so the near-row pass returned early and the prefix never grew to
         // the 2 MB a standby needs. The bytes actually cached decide whether work is left.
@@ -3439,7 +3505,10 @@ class MainActivity: Activity() {
             when(index) {
                 0 -> openDetail(series,true)
                 1 -> { library.setWatched(series.id,!library.watched(series.id)); catalogFocus=series.id; showCatalog() }
-                2 -> tvTools.confirm("删除观看记录","删除《${series.title}》的本机观看进度？收藏会保留。",anchor) { library.removeHistory(series.id); cloudAccount.onLocalHistoryRemoved(setOf(series.id)); showCatalog() }
+                2 -> tvTools.confirm("删除观看记录","删除《${series.title}》的观看进度？收藏会保留。" +
+                    (if(cloudAccount.signedIn) "已登录账号时，手机端的历史也会同步删除。" else ""),anchor) {
+                    library.removeHistory(series.id); cloudAccount.onLocalHistoryRemoved(setOf(series.id)); showCatalog()
+                }
             }
         })
     }
@@ -3973,13 +4042,15 @@ class MainActivity: Activity() {
         // callback rebuilds it afterwards, so the lateinit fields are still bound
         // before the next non-feed episode uses them.
         if(!reuse || !hotPreview || !::progressBar.isInitialized) buildPlaybackControls()
+        val fastHotPreview=(hot!=null || adopt!=null) && hotPreview
         if(reuse) {
             hidePlaybackOverlay()
             playbackSpinner?.visibility=if(prefetched==null) View.VISIBLE else View.GONE
         }
         else { hidePlaybackOverlay(); playbackSpinner?.visibility=View.VISIBLE }
-        if(recommendationFeedMode) showRecommendationInfo(data) else hideRecommendationInfo()
-        val fastHotPreview=(hot!=null || adopt!=null) && hotPreview
+        if(fastHotPreview) {
+            main.post { if(playbackRequest==request && screen=="player") showRecommendationInfo(data) }
+        } else if(recommendationFeedMode) showRecommendationInfo(data) else hideRecommendationInfo()
         if(!fastHotPreview) {
             syncMediaSession()
             // 弹幕：切集重置，清空 overlay 待发射队列（旧集残余），重新拉取本集弹幕
@@ -4048,25 +4119,46 @@ class MainActivity: Activity() {
             if(hot!=null || adopt!=null) {
                 val oldPlayer=player
                 val oldView=playerView
+                val oldPrevious=previousPreview
+                val oldStandby=standby
                 analyticsListener?.let { oldPlayer?.removeAnalyticsListener(it) }
                 analyticsListener=null
-                if(adopt!=null) standby=null
-                else if(hot===previousPreview) previousPreview=null else standby=null
-                discardStandby()
                 val target=adopt ?: hot!!
-                target.activate(frameResizeMode())
-                player=target.player
-                playerView=target.view
+                standby=null
+                previousPreview=null
+                when {
+                    oldPrevious===target -> oldStandby?.let(::parkRecyclableStandby)
+                    oldStandby===target -> oldPrevious?.let(::parkRecyclableStandby)
+                    else -> {
+                        oldPrevious?.let(::releasePreview)
+                        oldStandby?.let(::releasePreview)
+                    }
+                }
                 if(recommendationFeedMode && previewReuseEnabled && previousStream!=null &&
-                    oldPlayer!=null && oldView!=null && oldPlayer.playbackState==Player.STATE_READY &&
+                    oldPlayer!=null && oldView!=null &&
+                    oldPlayer.playbackState!=Player.STATE_IDLE &&
                     oldView.tag==PlaybackSurfaceKind.TEXTURE_VIEW) {
-                    oldView.visibility=View.GONE
-                    val parked=EpisodeStandby(previousStream.opened.video,oldView,oldPlayer,oldPlayer.currentPosition,true)
-                    previousPreview=parked
-                    oldPlayer.addListener(parked)
+                    val ready=oldPlayer.playbackState==Player.STATE_READY
+                    val parked=EpisodeStandby(
+                        previousStream.opened.video,
+                        oldView,
+                        oldPlayer,
+                        oldPlayer.currentPosition,
+                        ready,
+                    )
+                    if(ready) {
+                        oldView.visibility=View.GONE
+                        previousPreview=parked
+                        oldPlayer.addListener(parked)
+                    } else {
+                        parkRecyclableStandby(parked)
+                    }
                 } else {
                     retirePlayer(oldView,oldPlayer)
                 }
+                target.activate(frameResizeMode())
+                player=target.player
+                playerView=target.view
             } else replacePlaybackView(surfaceKind)
             val p=player ?: run {
                 buildEpisodePlayer(false).also {
@@ -4190,7 +4282,12 @@ class MainActivity: Activity() {
                         }
                         if(firstReady) { firstReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prepared!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
                         if(episodeIndex==data.episodes.lastIndex) prefetchNextSeason(data)
-                        main.post { if(recommendationFeedMode) prefetchRecommendationFeedStream() else prefetchAhead() }
+                        main.post {
+                            if(recommendationFeedMode) {
+                                upgradeRecommendationWarm()
+                                prefetchRecommendationFeedStream()
+                            } else prefetchAhead()
+                        }
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
                     if(state==Player.STATE_BUFFERING) {
@@ -4283,14 +4380,21 @@ class MainActivity: Activity() {
                                 if(released) previewHandoffActive=false
                                 if(active() && recommendationFeedMode) {
                                     val elapsed=if(previewKeyTime>0L) android.os.SystemClock.uptimeMillis()-previewKeyTime else -1L
-                                    android.util.Log.i("HongguoTV","Preview frame index=$index series=${data.series.id} video=$requestedId hot=${hot!=null||adopt!=null} keyMs=$elapsed")
+                                    android.util.Log.i(
+                                        "HongguoTV",
+                                        "Preview frame index=$index series=${data.series.id} video=$requestedId " +
+                                            "hot=${hot!=null||adopt!=null} predecoded=${hot!=null} " +
+                                            "adopted=${adopt!=null} keyMs=$elapsed",
+                                    )
                                 }
                                 // A stale callback (the user already pressed again) must
                                 // not touch the newer switch's state.
                                 if(!released) return@Runnable
                                 main.post {
-                                    drainRetiringPlayers()
-                                    if(active() && recommendationFeedMode) prefetchRecommendationFeedStream()
+                                    if(active() && recommendationFeedMode) {
+                                        prefetchRecommendationFeedStream()
+                                        if(standby!=null || recyclableStandby!=null) drainRetiringPlayers()
+                                    } else drainRetiringPlayers()
                                     // 2026-12-18: the display mode was held back until the
                                     // handoff frame was committed; apply it now that the
                                     // panel reconfiguration cannot delay the switch.
@@ -4498,7 +4602,7 @@ class MainActivity: Activity() {
     }
     private fun prefetchTargets(data: Detail,index: Int,quality: Int): List<String> =
         episodeWindow(data.episodes,index,quality,VIDEO_CACHE_LIMIT)
-    private inner class EpisodeStandby(val video: RemoteVideo,val view: PlayerView,val player: ExoPlayer,val position: Long,
+    private inner class EpisodeStandby(var video: RemoteVideo,val view: PlayerView,val player: ExoPlayer,var position: Long,
                                        private var rendered: Boolean=false): Player.Listener {
         override fun onRenderedFirstFrame() {
             if(standby!==this) return
@@ -4510,6 +4614,13 @@ class MainActivity: Activity() {
             if(previousPreview===this) {
                 previewReuseEnabled=false
                 android.util.Log.w("HongguoTV","Previous preview disabled: ${error.errorCodeName}")
+                releasePreview(this)
+                return
+            }
+            if(recyclableStandby===this) {
+                recyclableStandby=null
+                previewReuseEnabled=false
+                android.util.Log.w("HongguoTV","Recycled standby failed: ${error.errorCodeName}")
                 releasePreview(this)
                 return
             }
@@ -4538,6 +4649,11 @@ class MainActivity: Activity() {
         fun readyDetail()="rendered=$rendered state=${player.playbackState} "+
             "videoTrack=${player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)} "+
             "buffered=${player.bufferedPosition} pos=${player.currentPosition}"
+        fun reset(video: RemoteVideo,position: Long) {
+            this.video=video
+            this.position=position
+            rendered=false
+        }
         fun activate(mode: Int) {
             player.removeListener(this)
             view.visibility=View.VISIBLE
@@ -4562,13 +4678,54 @@ class MainActivity: Activity() {
             old?.release()
         }
     }
+    private fun releaseRecyclableStandby() {
+        val old=recyclableStandby ?: return
+        recyclableStandby=null
+        old.player.removeListener(old)
+        old.view.player=null
+        root.removeView(old.view)
+        old.player.release()
+    }
+    private fun parkRecyclableStandby(old: EpisodeStandby) {
+        if(!recommendationFeedMode || !foreground || isDestroyed ||
+            old.view.tag!=PlaybackSurfaceKind.TEXTURE_VIEW) {
+            if(previousPreview===old) previousPreview=null
+            if(standby===old) standby=null
+            old.player.removeListener(old)
+            old.view.player=null
+            root.removeView(old.view)
+            old.player.release()
+            return
+        }
+        if(old===previousPreview) previousPreview=null
+        if(old===standby) standby=null
+        releaseRecyclableStandby()
+        old.player.removeListener(old)
+        old.player.playWhenReady=false
+        old.view.visibility=View.GONE
+        old.view.player=old.player
+        recyclableStandby=old
+        android.util.Log.i(
+            "HongguoTV",
+            "Standby parked id=${old.video} position=${old.position}",
+        )
+    }
+    private fun takeRecyclableStandby(): EpisodeStandby? {
+        val slot=recyclableStandby ?: return null
+        recyclableStandby=null
+        slot.view.visibility=View.GONE
+        slot.player.playWhenReady=false
+        return slot
+    }
     private fun discardStandby() {
         standby?.let(::releasePreview)
         previousPreview?.let(::releasePreview)
+        releaseRecyclableStandby()
     }
     private fun releasePreview(old: EpisodeStandby) {
         if(standby===old) standby=null
         if(previousPreview===old) previousPreview=null
+        if(recyclableStandby===old) recyclableStandby=null
         old.player.removeListener(old)
         if(recommendationFeedMode && foreground && !isDestroyed) {
             retirePlayer(old.view,old.player)
@@ -4598,6 +4755,38 @@ class MainActivity: Activity() {
     }
     private fun prepareStandby(remote: RemoteVideo,id: String,position: Long=0L,drainRetired: Boolean=true) {
         try {
+            val recyclable=if(recommendationFeedMode) {
+                takeRecyclableStandby() ?: previousPreview?.also {
+                    previousPreview=null
+                }
+            } else null
+            if(recyclable!=null) {
+                val view=recyclable.view
+                val next=recyclable.player
+                val slot=recyclable
+                try {
+                    next.removeListener(slot)
+                    slot.reset(remote,position)
+                    standby=slot
+                    view.player=next
+                    next.addListener(slot)
+                    next.setMediaSource(playbackSource(remote,id),position)
+                    next.prepare()
+                    android.util.Log.i(
+                        "HongguoTV",
+                        "Standby recycled id=$id position=$position warmed=${remote.warmed} "+
+                            "retired=${retiringPlayers.size} rendered=${slot.ready()}",
+                    )
+                    drainRetiringPlayers()
+                    return
+                } catch(error: RuntimeException) {
+                    next.removeListener(slot)
+                    if(standby===slot) standby=null
+                    retirePlayer(view,next)
+                    android.util.Log.w("HongguoTV","Standby recycle failed; rebuilding",error)
+                    drainRetiringPlayers()
+                }
+            }
             // 2026-12-19 (S621 measured): the MediaTek GRM exposes only 3 hardware video
             // decoder instances. Keeping the current player, the parked previous preview
             // AND a pre-decoded standby alive made the next standby's allocation fail
@@ -4607,10 +4796,8 @@ class MainActivity: Activity() {
             // row it serves is already in preparedEpisodes, so UP still plays from the
             // warmed cache. Release it and any retiring player before claiming a decoder.
             previousPreview?.let(::releasePreview)
+            releaseRecyclableStandby()
             drainRetiringPlayers()
-            // 2026-12-18: releasing a retired ExoPlayer blocks the main thread for
-            // tens of ms. On the recommendation switch path the first frame must win,
-            // so the first-frame callback drains instead.
             if(drainRetired) drainRetiringPlayers()
             val view=newPlaybackView(PlaybackSurfaceKind.TEXTURE_VIEW)
             val next=buildEpisodePlayer(true)
@@ -4691,7 +4878,8 @@ class MainActivity: Activity() {
         // its stream, which is what turned a hot handoff into a cold pre-decode
         // ("Hot handoff missed ... standby=false previous=false" in hg_b1).
         val pinned=preparedEpisodes.entries.filter { entry ->
-            standby?.video===entry.value.opened.video || previousPreview?.video===entry.value.opened.video
+            standby?.video===entry.value.opened.video || previousPreview?.video===entry.value.opened.video ||
+                recyclableStandby?.video===entry.value.opened.video
         }.mapTo(mutableSetOf()) { it.key }
         val iterator=preparedEpisodes.entries.iterator()
         var released=0

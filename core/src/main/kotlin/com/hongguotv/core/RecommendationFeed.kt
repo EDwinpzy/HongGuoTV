@@ -77,9 +77,8 @@ data class RecommendationSeen(
  */
 object RecommendationRanking {
     /**
-     * 2026-12-18 (v1.1.58): the feed must never queue a drama the user already has watch
-     * history for. The caller filters before the rows ever reach the queue, so a watched
-     * row costs no resolve, no prefetch slot and no auto-advance. Matched by series id and
+     * 2026-12-19: the feed must never queue a drama the user already has watch history
+     * for, and [RecommendationHistoryGate] is what enforces it. Matched by series id and
      * by the season-insensitive family key, because the catalog may expose another season
      * of the same drama under a different id.
      */
@@ -113,6 +112,57 @@ object RecommendationRanking {
 }
 
 /**
+ * Excludes every drama the history menu shows, and only falls back to those dramas when
+ * the catalog has nothing else left ("除非没视频了").
+ *
+ * Hard-dropping watched rows used to let the feed run dry: once every row of the finite
+ * catalog had been watched, the tab only showed "暂时没有可播放的推荐". The gate keeps
+ * the dropped rows of the current visit and hands them back through [release] when the
+ * caller has proven the catalog is exhausted, so the exclusion can never starve the tab.
+ *
+ * Rules:
+ *  - [unseen] drops a watched row before it ever reaches the queue, so it costs no
+ *    resolve, no prefetch slot and no auto-advance.
+ *  - [release] is the only way a watched row comes back, and the caller may only call it
+ *    after the server ran out of pages or a long run of pages produced nothing unseen.
+ *  - a released row stays released for the rest of the visit, so the fallback cannot
+ *    loop: a drama is offered at most once per session.
+ */
+class RecommendationHistoryGate {
+    private val deferred = linkedMapOf<String, Series>()
+    private val released = linkedSetOf<String>()
+
+    /** Rows the history menu already shows, split from the ones the feed may play. */
+    fun unseen(candidates: List<Series>, watched: RecommendationSeen): List<Series> {
+        if (candidates.isEmpty()) return candidates
+        return candidates.filter { series ->
+            when {
+                // Already handed back this visit: dropping it here (instead of deferring
+                // it again) is what stops the fallback from looping on one drama.
+                released.contains(series.id) -> false
+                RecommendationRanking.isWatchedSeries(series, watched) -> {
+                    deferred.putIfAbsent(series.id, series)
+                    false
+                }
+                else -> true
+            }
+        }
+    }
+
+    /** How many watched rows are being held back right now. */
+    val deferredCount: Int get() = deferred.size
+
+    /** Hand the held-back rows back once, in the order the catalog offered them. */
+    fun release(): List<Series> {
+        if (deferred.isEmpty()) return emptyList()
+        val rows = deferred.values.toList()
+        released.addAll(rows.map { it.id })
+        deferred.clear()
+        return rows
+    }
+}
+
+/**
  * Feed de-duplication for the recommendation tab.
  *
  * The tab reads a finite website catalog (24 rows per channel page, three channels
@@ -126,9 +176,10 @@ object RecommendationRanking {
  *  - hard drop: a row already offered in this feed session (id or family) and a row the
  *    feed had to skip this session (orientation, unplayable). That is what removes the
  *    visible duplicates - the three channels carry the same drama under one id.
- *  - soft demote: rows shown recently (persisted window) and rows with watch history sink
- *    behind the unseen rows of the same batch but are never dropped, so a page cannot
- *    come back empty just because the user has already been through the catalog.
+ *  - soft demote: rows shown recently (persisted window) sink behind the unseen rows of
+ *    the same batch but are never dropped, so a page cannot come back empty just because
+ *    the user has already been through the catalog. Watch history is NOT demoted here:
+ *    [RecommendationHistoryGate] owns that decision.
  */
 class RecommendationQueue(recent: String = "") {
     private val shown = recent.lineSequence().filter { ':' in it }.take(RECENT_LIMIT).toMutableList()

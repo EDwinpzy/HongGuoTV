@@ -212,14 +212,19 @@ private fun openStreamWithinBudget(
     var primaryDeterministic: PlaybackSourceUnavailableException? = null
     // Start probes together, but hand back the highest-priority usable result
     // as soon as it is known. Slower lower-priority tiers cannot gate first frame.
-    val probed = probeTiers(primaryOrder, accept = { attempt, outcome ->
+    // A BACKGROUND read probes one tier at a time: three speculative streams used
+    // to launch up to 15 simultaneous MP4 header ranges on a ~240 KB/s link and
+    // starve each other into six-second timeouts. Foreground keeps the parallel
+    // race because a lower tier must never delay the visible first frame.
+    val accept: (PlaybackAttempt, TierProbe.Opened) -> Boolean = { attempt, outcome ->
         val track = outcome.track
         val supported = supportsTrack(track)
         Log.i("HongguoTV", "Playback track: ${track?.fourcc}/${track?.width}x${track?.height} supported=$supported")
         // Preserve the forced runtime attempt for the requested tier. Learned
         // decoder failures are excluded when building primaryOrder.
         attempt.forced || supported
-    }) { tier ->
+    }
+    val probe: (StreamInfo) -> TierProbe = { tier ->
         val video = RemoteVideo(http, tier)
         try {
             TierProbe.Opened(video, video.prepare().trackInfo())
@@ -228,6 +233,15 @@ private fun openStreamWithinBudget(
             TierProbe.Failed(error)
         }
     }
+    val probed = if (speculative) {
+        val outcomes = linkedMapOf<StreamInfo, TierProbe>()
+        for (attempt in primaryOrder) {
+            val one = probeTiers(listOf(attempt), accept = accept, probe = probe)
+            outcomes.putAll(one)
+            if (one.values.any { it is TierProbe.Opened }) break
+        }
+        outcomes
+    } else probeTiers(primaryOrder, accept = accept, probe = probe)
     for ((tier, outcome) in probed) {
         when (outcome) {
             is TierProbe.Opened -> {
