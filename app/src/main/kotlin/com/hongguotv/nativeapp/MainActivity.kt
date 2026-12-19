@@ -3734,6 +3734,7 @@ class MainActivity: Activity() {
         relatedJob=io.submit {
             try {
                 val seasons=scope.run { repository.seriesSeasons(series,local) }
+                android.util.Log.i("HongguoTV","Detail seasons for ${series.id}: "+seasons.joinToString { "${it.season}/${it.series.id}/${it.group.ifBlank { "-" }}" })
                 main.post {
                     if(isDestroyed || detail?.series?.id!=series.id) return@post
                     relatedSeasons=seasons
@@ -5485,7 +5486,7 @@ class MainActivity: Activity() {
         nextSeasonJob=null
         nextSeasonJob=relatedWorker.submit {
             val outcome=runCatching {
-                val work=RelatedWorks.nextSeason(data.series,repository.related(seriesId))
+                val work=repository.nextSeason(data.series)
                 work?.let { repository.detail(it.series,contentType) }
             }
             if(Thread.currentThread().isInterrupted) return@submit
@@ -6135,6 +6136,7 @@ class MainActivity: Activity() {
                 android.util.Log.w("HongguoTV","Player series fetch failed for ${data.series.id}",problem)
                 emptyList()
             }
+            android.util.Log.i("HongguoTV","Player seasons for ${data.series.id}: "+seasons.joinToString { "${it.season}/${it.series.id}/${it.group.ifBlank { "-" }}" })
             main.post {
                 if(isDestroyed || playerSidebar!==next || screen!="player" || detail?.series?.id!=data.series.id) return@post
                 next.updateSeries(seasons)

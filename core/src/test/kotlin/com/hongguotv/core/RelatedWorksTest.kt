@@ -334,4 +334,78 @@ class RelatedWorksTest {
             client.reserve(AccountCredentials("test-only"), RelatedWorks.parse(data, "111")[1])
         }
     }
+
+    // ---------- official series_group_id ----------
+
+    @Test
+    fun officialGroupOverridesTitleAndTagVerdictsWhenBothSidesKnowIt() {
+        // Renamed season: no shared title stem, but the platform groups it with the
+        // current series (website season_info.series_group_id, 2026-12-19 probe).
+        val current = Series("804", "化身黄毛，冰川校花赖上我第四季")
+        val renamed = RelatedWork(Series("803", "穿成反派黄毛，冰川校花赖上我第三季"), "第3季", false, 3, true, group = "G1")
+        // Same-IP spin-off whose title stem matches, yet the platform puts it in another group.
+        val spinOff = RelatedWork(Series("901", "化身黄毛，冰川校花赖上我"), "同IP", false, 0, false, group = "G2")
+        val seasons = RelatedWorks.seasons(current, listOf(renamed, spinOff), currentGroup = "G1")
+        assertEquals(listOf("803", "804"), seasons.map { it.series.id })
+        assertEquals(listOf(3, 4), seasons.map { it.seasonIndex })
+        assertEquals("G1", seasons.last().group)
+    }
+
+    @Test
+    fun missingGroupKeepsTheTagAndTitleRulesUnchanged() {
+        val current = Series("804", "化身黄毛，冰川校花赖上我第四季")
+        val renamed = RelatedWork(Series("803", "穿成反派黄毛，冰川校花赖上我第三季"), "第3季", false, 3, true, group = "G1")
+        val spinOff = RelatedWork(Series("901", "化身黄毛，冰川校花赖上我"), "同IP", false, 0, false, group = "G2")
+        // An upcoming season 404s on /detail, so its group is unknown: it must still
+        // be admitted by its official tag rather than dropped for lack of evidence.
+        val upcoming = RelatedWork(Series("805", "化身黄毛，冰川校花赖上我第五季"), "第5季", true, 5, true)
+        // No group anywhere: the legacy verdict, unchanged (the unmarked same-title row
+        // is season 1).
+        assertEquals(
+            listOf("901", "803", "804", "805"),
+            RelatedWorks.seasons(current, listOf(renamed, spinOff, upcoming)).map { it.series.id },
+        )
+        // Spin-off group unknown (upcoming/404 style): the tag/title rules decide that
+        // row, so it is still admitted, and so is the renamed season.
+        assertEquals(
+            listOf("901", "803", "804", "805"),
+            RelatedWorks.seasons(current, listOf(renamed, spinOff.copy(group = ""), upcoming), currentGroup = "G1")
+                .map { it.series.id },
+        )
+        // Both sides known: the group alone decides and the spin-off is dropped, while
+        // the upcoming season (no group) keeps its official-tag admission.
+        assertEquals(
+            listOf("803", "804", "805"),
+            RelatedWorks.seasons(current, listOf(renamed, spinOff, upcoming), currentGroup = "G1")
+                .map { it.series.id },
+        )
+    }
+
+    @Test
+    fun nextSeasonUsesTheGroupAsTheAuthorityAndFallsBackWithoutIt() {
+        val third = Series("803", "穿成反派黄毛，冰川校花赖上我第三季")
+        val fourth = RelatedWork(Series("804", "化身黄毛，冰川校花赖上我第四季"), "第4季", false, 4, true)
+        // Tagged as the next season but grouped elsewhere: the group wins, no next season.
+        assertNull(RelatedWorks.nextSeason(third, listOf(fourth.copy(group = "G2")), currentGroup = "G1"))
+        // Same group, or no group at all: the legacy answer stands.
+        assertEquals("804", RelatedWorks.nextSeason(third, listOf(fourth.copy(group = "G1")), currentGroup = "G1")?.series?.id)
+        assertEquals("804", RelatedWorks.nextSeason(third, listOf(fourth))?.series?.id)
+    }
+
+    @Test
+    fun ambiguousIdsOnlyCoverRowsWhoseTagAndTitleVerdictsDisagree() {
+        val current = Series("804", "化身黄毛，冰川校花赖上我第四季")
+        val rows = listOf(
+            // tag admits, title stem differs -> probe
+            RelatedWork(Series("803", "穿成反派黄毛，冰川校花赖上我第三季"), "第3季", false, 3, true),
+            // title stem admits, generic 同IP tag -> probe
+            RelatedWork(Series("901", "化身黄毛，冰川校花赖上我"), "同IP", false, 0, false),
+            // tag and title agree -> no request
+            RelatedWork(Series("805", "化身黄毛，冰川校花赖上我第五季"), "第5季", true, 5, true),
+            // neither admits -> no request
+            RelatedWork(Series("902", "逆转黄毛，校花跨城表白我第一季"), "同IP", false, 1, false),
+        )
+        assertEquals(listOf("804", "803", "901"), RelatedWorks.ambiguousIds(current, rows))
+        assertEquals(listOf("1"), RelatedWorks.ambiguousIds(Series("1", "狩妖传：天道之子"), emptyList()))
+    }
 }

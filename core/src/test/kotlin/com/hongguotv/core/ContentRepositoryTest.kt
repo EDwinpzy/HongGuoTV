@@ -1097,6 +1097,115 @@ class ContentRepositoryTest {
         assertTrue(timeouts.all { it in 1..10_000 })
     }
 
+    // ---------- official series_group_id (website /detail season_info) ----------
+
+    private fun detailPage(group: String) =
+        """<html><script>window._ROUTER_DATA = {"loaderData":{"detail_page":{"seriesDetail":{
+           "series_id":"1","series_name":"测试","season_info":$group}}}}</script></html>"""
+
+    private fun relatedPayload(rows: String) =
+        """{"code":0,"data":[{"show_type":547,"cell_name":"相关作品","video_data":[$rows]}]}"""
+
+    @Test fun seriesSeasonsResolvesGroupsOnlyForAmbiguousRowsAndCachesThem() {
+        val pages=mutableListOf<String>()
+        val repo=repository { request ->
+            if(request.url.encodedPath=="/detail") {
+                pages+=request.url.queryParameter("series_id").orEmpty()
+                val group=if(pages.last()=="901") """{"series_group_id":"OTHER"}""" else """{"series_group_id":"G1"}"""
+                detailPage(group)
+            } else relatedPayload(
+                """{"series_id":"803","title":"穿成反派黄毛，冰川校花赖上我第三季","content_type":1004,"episode_cnt":10,"season_index":3,"tag_info":{"text":"第3季"}},
+                   {"series_id":"901","title":"化身黄毛，冰川校花赖上我","content_type":1004,"episode_cnt":10,"tag_info":{"text":"同IP"}},
+                   {"series_id":"902","title":"逆转黄毛，校花跨城表白我第一季","content_type":1004,"episode_cnt":10,"tag_info":{"text":"同IP"}}"""
+            )
+        }
+        val current=Series("804","化身黄毛，冰川校花赖上我第四季")
+        val seasons=repo.seriesSeasons(current)
+        // Renamed season in the same group is kept; the same-title spin-off in another
+        // group is dropped; the unrelated 同IP row was never probed.
+        assertEquals(listOf("803","804"),seasons.map { it.series.id })
+        assertEquals(setOf("804","803","901"),pages.toSet())
+        // Second lookup for the same series answers from the group cache: no new pages.
+        val before=pages.size
+        assertEquals(listOf("803","804"),repo.seriesSeasons(current).map { it.series.id })
+        assertEquals(before,pages.size)
+    }
+
+    @Test fun anUnambiguousSeriesNeverReadsADetailPageForItsGroup() {
+        val pages=mutableListOf<String>()
+        val repo=repository { request ->
+            if(request.url.encodedPath=="/detail") {
+                pages+=request.url.queryParameter("series_id").orEmpty()
+                detailPage("""{"series_group_id":"G1"}""")
+            } else relatedPayload(
+                """{"series_id":"805","title":"化身黄毛，冰川校花赖上我第五季","content_type":1004,"episode_cnt":10,"season_index":5,"tag_info":{"text":"第5季"}}"""
+            )
+        }
+        // Tag and title agree on every row, so no group could change a verdict: the
+        // 选季 row must cost zero extra requests.
+        assertEquals(listOf("804","805"),repo.seriesSeasons(Series("804","化身黄毛，冰川校花赖上我第四季")).map { it.series.id })
+        assertTrue("no /detail probe expected, got $pages",pages.isEmpty())
+    }
+
+    @Test fun nextSeasonSharesTheGroupAuthorityWithTheSeasonList() {
+        val pages=mutableListOf<String>()
+        val repo=repository { request ->
+            if(request.url.encodedPath=="/detail") {
+                pages+=request.url.queryParameter("series_id").orEmpty()
+                val group=if(pages.last()=="901") """{"series_group_id":"OTHER"}""" else """{"series_group_id":"G1"}"""
+                detailPage(group)
+            } else relatedPayload(
+                """{"series_id":"803","title":"穿成反派黄毛，冰川校花赖上我第三季","content_type":1004,"episode_cnt":10,"season_index":3,"tag_info":{"text":"第3季"}},
+                   {"series_id":"901","title":"化身黄毛，冰川校花赖上我","content_type":1004,"episode_cnt":10,"season_index":4,"tag_info":{"text":"第4季"}}"""
+            )
+        }
+        val current=Series("804","化身黄毛，冰川校花赖上我第四季")
+        // The tagged "next season" lives in another group, so there is none; the
+        // season list must agree.
+        assertNull(repo.nextSeason(current))
+        assertEquals(listOf("803","804"),repo.seriesSeasons(current).map { it.series.id })
+    }
+
+    @Test fun seriesSeasonsKeepsLegacyVerdictWhenTheDetailPageHasNoGroup() {
+        val repo=repository { request ->
+            when {
+                request.url.encodedPath=="/detail" -> detailPage("null")
+                else -> relatedPayload(
+                    """{"series_id":"803","title":"穿成反派黄毛，冰川校花赖上我第三季","content_type":1004,"episode_cnt":10,"season_index":3,"tag_info":{"text":"第3季"}},
+                       {"series_id":"805","title":"化身黄毛，冰川校花赖上我第五季","content_type":1007,"season_index":5,"tag_info":{"text":"第5季"}}"""
+                )
+            }
+        }
+        val seasons=repo.seriesSeasons(Series("804","化身黄毛，冰川校花赖上我第四季"))
+        // No group anywhere: the official tags still group the renamed and the upcoming season.
+        assertEquals(listOf("803","804","805"),seasons.map { it.series.id })
+    }
+
+    @Test fun seriesSeasonsSurvivesAStalledDetailPageWithinTheProbeBudget() {
+        val timeouts=mutableListOf<Long>()
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            val path=chain.request().url.encodedPath
+            if(path=="/detail") {
+                timeouts+=chain.call().timeout().timeoutNanos()/1_000_000
+                throw java.net.SocketTimeoutException("stalled detail page")
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(relatedPayload(
+                    """{"series_id":"803","title":"穿成反派黄毛，冰川校花赖上我第三季","content_type":1004,"episode_cnt":10,"season_index":3,"tag_info":{"text":"第3季"}}"""
+                ).toResponseBody()).build()
+        }.build()
+        val repo=ContentRepository(http,playbackSession=PlaybackDeviceSession {
+            DeviceRegister.Registered("333","444")
+        })
+        val started=System.currentTimeMillis()
+        val seasons=repo.seriesSeasons(Series("804","化身黄毛，冰川校花赖上我第四季"))
+        val elapsed=System.currentTimeMillis()-started
+        // A dead probe must not cost the 选季 row: the official tag still groups season 3.
+        assertEquals(listOf("803","804"),seasons.map { it.series.id })
+        assertTrue("probe must be capped, got $timeouts",timeouts.all { it in 1..10_000 })
+        assertTrue("probe budget exceeded: ${elapsed}ms",elapsed < 20_000)
+    }
+
     @Test fun detailCapsTheWebsitePageReadAndStillFallsBackToTheAppEndpoint() {
         val timeouts=mutableListOf<Long>()
         val http=OkHttpClient.Builder().addInterceptor { chain ->

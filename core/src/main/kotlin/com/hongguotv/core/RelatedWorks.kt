@@ -11,6 +11,12 @@ data class RelatedWork(
     val upcoming: Boolean,
     val seasonIndex: Int = 0,
     val officialSeason: Boolean = false,
+    /**
+     * Official series-level id (`seriesDetail.season_info.series_group_id` from the
+     * website /detail page). Empty when it has not been resolved; every rule below
+     * then behaves exactly as it did before the field existed.
+     */
+    val group: String = "",
 ) {
     val label
         get() =
@@ -71,6 +77,16 @@ object RelatedWorks {
     private fun RelatedWork.isSameSeries(currentStem: String): Boolean =
         matchesTitleStem(currentStem) || (officialSeason && validExplicitSeason() != null)
 
+    /**
+     * Same-series verdict, with the official `series_group_id` as the authority when
+     * both sides carry it. The tag/title rules stay exactly as before whenever the
+     * group is unknown on either side (website 404 for upcoming seasons, timeouts,
+     * rows the resolver never probed), so nothing is ever dropped for lack of it.
+     */
+    private fun RelatedWork.isSameSeries(currentStem: String, currentGroup: String): Boolean =
+        if (currentGroup.isNotBlank() && group.isNotBlank()) group == currentGroup
+        else isSameSeries(currentStem)
+
     private fun chineseDisplaySeason(title: String): Pair<String, Int>? {
         val normalized = normalizeTitle(title)
         val match = chineseSuffix.find(normalized) ?: return null
@@ -118,6 +134,31 @@ object RelatedWorks {
         }
     }
 
+    /**
+     * Row ids whose "same series?" verdict is genuinely ambiguous and therefore
+     * worth one website /detail lookup:
+     *  - the current series itself (never ambiguous, always the anchor);
+     *  - rows an official `第N季` tag would admit although the title stem differs
+     *    (renamed seasons);
+     *  - rows the title stem would admit although the tag is a generic `同IP`
+     *    (possible spin-offs, or a real season the platform did not tag).
+     *
+     * Everything else is already decided by the tag, so it never costs a request.
+     */
+    fun ambiguousIds(current: Series, rows: List<RelatedWork>): List<String> {
+        val currentLabel = currentDisplaySeason(current, rows)
+        val currentStem = SearchSuggest.searchText(currentLabel?.first ?: current.title)
+        if (currentStem.isBlank()) return emptyList()
+        val ids = linkedSetOf(current.id)
+        rows.forEach { row ->
+            if (row.series.id == current.id) return@forEach
+            val byStem = row.matchesTitleStem(currentStem)
+            val byTag = row.officialSeason && row.validExplicitSeason() != null
+            if (byStem != byTag) ids += row.series.id
+        }
+        return ids.toList()
+    }
+
     private fun RelatedWork.displayStem() =
         SearchSuggest.searchText(displayLabel()?.first ?: series.title)
 
@@ -141,11 +182,16 @@ object RelatedWorks {
      * [includeCurrent] adds the current series as its own season so the player sidebar can
      * mark "本剧" and still offer the surrounding seasons. A series with no siblings returns
      * either an empty list or only the current row.
+     *
+     * [currentGroup] is the current series' own `series_group_id`; the related-work cell
+     * never lists the current series, so the caller has to supply it. Leave it empty and
+     * the tag/title rules decide alone, exactly as before this field existed.
      */
     fun seasons(
         current: Series,
         rows: List<RelatedWork>,
         includeCurrent: Boolean = true,
+        currentGroup: String = "",
     ): List<RelatedWork> {
         val currentLabel = currentDisplaySeason(current, rows)
         val currentStem = SearchSuggest.searchText(currentLabel?.first ?: current.title)
@@ -153,13 +199,13 @@ object RelatedWorks {
         val currentSeason = currentLabel?.second ?: 1
         val grouped = linkedMapOf<Int, MutableList<Pair<RelatedWork, Boolean>>>()
         if (includeCurrent) {
-            val own = RelatedWork(current, "第${currentSeason}季", false, currentSeason)
+            val own = RelatedWork(current, "第${currentSeason}季", false, currentSeason, group = currentGroup)
             grouped.getOrPut(currentSeason) { mutableListOf() } += own to true
         }
         rows.forEach { row ->
             if (row.series.id == current.id) return@forEach
             val explicit = row.validExplicitSeason()
-            if (!row.isSameSeries(currentStem)) return@forEach
+            if (!row.isSameSeries(currentStem, currentGroup)) return@forEach
             val season = explicit ?: row.displayLabel()?.second ?: row.seasonIndex.takeIf { it > 0 } ?: 1
             grouped.getOrPut(season) { mutableListOf() } += row to false
         }
@@ -187,7 +233,7 @@ object RelatedWorks {
     }
 
     /** Conservative: identical title stem or explicit official tag, consecutive, unique playable. */
-    fun nextSeason(current: Series, rows: List<RelatedWork>): RelatedWork? {
+    fun nextSeason(current: Series, rows: List<RelatedWork>, currentGroup: String = ""): RelatedWork? {
         val currentLabel = currentDisplaySeason(current, rows)
         val number = currentLabel?.second ?: 1
         val currentStem = SearchSuggest.searchText(currentLabel?.first ?: current.title)
@@ -197,7 +243,7 @@ object RelatedWorks {
             val rawOfficial = seasonFromTag(row.season) ?: row.seasonIndex.takeIf { it > 0 }
             val index = rawOfficial ?: row.titleSeason()
             val indexConsistent = row.seasonIndex <= 0 || index == row.seasonIndex
-            val sameSeries = row.isSameSeries(currentStem)
+            val sameSeries = row.isSameSeries(currentStem, currentGroup)
             indexConsistent && !row.upcoming && row.series.id != current.id &&
                 index == number + 1 && sameSeries
         }

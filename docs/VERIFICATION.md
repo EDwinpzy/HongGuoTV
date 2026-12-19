@@ -2022,3 +2022,50 @@ Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。�
 
 - APK：`app-release.apk`，3,048,120 字节，SHA-256 `6920C663D69E7ACF4497286BD9F2A3E1747E774F8A2C16525B393EAB966D2088`
 - AAB：`app-release.aab`，4,543,129 字节，SHA-256 `0D256204564EDEFFFF631B36C2C7102A945CB323FCB48F5ACF658502D9DA714E`
+
+## 2026-12-20 官方系列 ID（series_group_id）分季判定（v1.1.65，10165）
+
+### 逆向结论
+
+| 通道 | 结果 |
+| --- | --- |
+| App 详情 `POST /novel/player/multi_video_detail/preload/v1`（v5 签名，两个 host） | 4 部剧全部 HTTP 200 + 0 字节；`is_multi_season` / `season_index` / `related_album_id` / `video_detail_list` 实测拿不到 |
+| 相关作品 cell（`show_type=547` / `cell_name=相关作品`） | 正常；含 `series_id`、`season_index`、`tag_info.text`（`第N季` / `同IP`）、`content_type`、`episode_cnt`；整包无任何 group 字段 |
+| 网站 `/detail?series_id=` 的 `_ROUTER_DATA` | `loaderData.detail_page.seriesDetail.season_info.series_group_id` —— 唯一可用的官方系列级 ID |
+
+`series_group_id` 特性：gzip 后约 64 KB/页，CDN 忽略 Range；待上线季（`content_type=1007`）该页 404，拿不到 group。
+
+### 判定规则
+
+- 两边都有 group → 以 group 为唯一权威（覆盖标题词干与官方季标签）。
+- 任一边缺 group（待上线 404、超时、未探测）→ 完全沿用原有标签/标题规则，不因缺 group 多显示或少显示。
+- 只对「标签与标题判定不一致」的行探测（改名季、`同IP` 但词干相同），最多 4 页/次、并发、8 秒总预算、进程内缓存；无歧义剧零额外请求。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 改名季同 group 纳入 | PASS（实机）：《化身黄毛，冰川校花赖上我第四季》详情页「已上线 4 季 · 1 季待上线」，日志第 1–4 季 group 均为 `7704165302354856985` |
+| 待上线季无 group 不被误删 | PASS（实机）：第 5 季 group 为空（网站 404），仍由官方 `第5季` 标签纳入 |
+| 同 IP 异 group 排除 | PASS（单测）：词干相同但 group 不同的 `同IP` 行被剔除 |
+| 无歧义剧零额外请求 | PASS（单测 + 实机）：《这个穿越有点不正经第一季》6 季全部 group 为 `-`，未发任何 `/detail` 探测 |
+| 探测失败回退 | PASS（单测）：`/detail` 超时/无 group 时结果与改动前完全一致，单次预算 < 20 秒 |
+| 自动连播口径一致 | PASS（单测）：`nextSeason` 与选季列表共用同一 group 权威 |
+| 真实接口探针 | PASS：`SeriesGroupLiveProbeTest` 4 部剧，改名季 5 季、持械入宋 13 季均正确，耗时 1.0–5.0 秒 |
+| core 单测 | 374 项中 1 项失败、14 项跳过；唯一失败为既有 `Ep46DiagTest.probe` 外部内容接口 HTTP 444，与本次改动无关 |
+| 客户端单测 / lint / Release | PASS：`:app:testDebugUnitTest`、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` |
+| 签名 | PASS：APK v2 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致 |
+| S621 覆盖安装 | PASS：`install -r` 成功，`versionCode=10165`、`versionName=1.1.65`，`firstInstallTime=2026-11-22 15:03:54`，应用数据与登录态保留；冷启动 753 ms，历史进度续播正常 |
+
+### 未验证 / 风险
+
+- S621 输入全部为 ADB 注入，未使用物理遥控器。
+- 搜索页在 ADB 注入下联想项点击/确认不响应（收起软键盘后点击有效），疑为既有交互问题，与本次改动无关，未进一步排查。
+- `series_group_id` 与官方 App 的 `related_album_id` 是否等价无法确认（App 详情空体）。
+- 样本仅 3 个系列 + 约 12 部同 IP 剧，未做大规模统计。
+- 待上线季无 group，其归组仍完全依赖官方 `第N季` 标签。
+
+产物：
+
+- APK：`app-release.apk`，3,049,686 字节，SHA-256 `BE87EB83AE9451998CEEE20E1DFFC07693EDED36BFAB6BD5E01BB90DB884CCFD`
+- AAB：`app-release.aab`，4,547,134 字节，SHA-256 `A54920C2DA1292BA80CB9EB27963A28CF3EED27338C113C15F919630D8BB832D`
