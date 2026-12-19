@@ -1988,3 +1988,37 @@ Android TV API 30 x86 模拟器使用 ADB 注入按键，索引从 0 开始。�
 | S621 覆盖安装 | PASS：`install -r` 成功，`versionCode=10163`、`versionName=1.1.63`，`firstInstallTime=2026-11-22 15:03:54`，应用数据与登录态保留 |
 | 正式包切换复测 | PASS：6 次向下切换全部 `cached=true`、`hot=true`，首帧 450/515/594/618/500/527 ms；2 次向上回切均命中缓存并成功显示首帧；无重复 series/video、无吞键、无 `FATAL` / `UninitializedPropertyAccessException` |
 | 投影仪 | 用户明确要求不关机；发布后保持设备开机 |
+
+## 2026-12-19 历史多端同步与推荐页排除历史（v1.1.64，10164）
+
+### 合并范围
+
+- v1.1.63 从 `codex/instant-episode-switch` 发布后从未合入 main，且与 main 自 v1.1.51 分叉；直接 `git merge` 会在 `MainActivity.kt` 报 20 处冲突。
+- 两侧其实都源自 `97e7afc` 且改动文件互不相交（main 侧：系列分季；v1.1.63 侧：推荐页换片），因此用 `--merge-base=97e7afc` 做三方合并：代码全部自动合并，只有本文件需要同时保留两侧记录。
+- 合并后同时具备四组功能：main 的官方季标签分季归组、v1.1.63 的推荐页换片与 standby 复用、本分支的推荐页历史排除兜底与云端历史删除。
+
+### 功能与验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 推荐页排除历史 | PASS（实机）：`Recommendation page=1..5` 每页 `raw=72` 且 `watchedDropped=26-32`、`fresh=0`，连续翻页 `dryPages` 递增；第 6 页出现未看剧后 `fresh=5`、`dryPages=0` |
+| 「除非没视频了」兜底 | PASS（单测）：`historyGateReleasesWatchedRowsOnlyAfterTheCatalogRanDry`、`historyGateNeverReleasesTheSameDramaTwiceInOneVisit` 等 4 项覆盖扣押、仅在目录耗尽时回填、每剧每次访问最多回填一次 |
+| 历史删除同步云端 | PASS（实机）：删除《穿书炮灰遇上黏人末世大佬》后本机立即消失，跨多个 5 秒同步周期与一次冷启动重启后均未复活，说明云端历史行已删除且回读不再返回 |
+| 分季归组未回退 | PASS（实机）：《公路求生榜一第四季》详情页显示「已上线 4 季 · 1 季待上线」，第 1–5 季齐全 |
+| 推荐页换片未回退 | PASS（实机）：连续向下换片正常出画，日志 `Cached prepared stream`、`Warmed recommendation` 生效 |
+| 冷启动与云同步 | PASS（实机）：`Status: ok / TotalTime: 931 ms`，`auto sync history=499 favorites=23` |
+| 客户端单测 / lint / Release | PASS：`:app:testDebugUnitTest` 62 项、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` |
+| core 单测 | 365 项中 1 项失败、12 项跳过；唯一失败为既有 `Ep46DiagTest.probe` 外部内容接口 HTTP 444，与本次改动无关 |
+| 签名 | PASS：APK v2 证书 SHA-256 `403bddbe570501bb7b1081df340d92f4750f8cda69231c563b1d1bd07a3f13a5`，与历史版本一致 |
+| S621 覆盖安装 | PASS：`install -r` 成功，`versionCode=10164`、`versionName=1.1.64`，`firstInstallTime=2026-11-22 15:03:54`，应用数据与登录态保留 |
+
+### 未验证 / 风险
+
+- S621 输入全部为 ADB 注入，未使用物理遥控器。
+- 手机端红果 App 的历史页面未人工核对；已确认云端历史行删除且 TV 重启后回读不再返回该剧。
+- 云端「播放进度」侧无删除接口，已删除的剧可能仍有进度残留；本机墓碑会拦截，仅当云端出现比删除更新的记录时才放行同步。
+
+产物：
+
+- APK：`app-release.apk`，3,048,120 字节，SHA-256 `6920C663D69E7ACF4497286BD9F2A3E1747E774F8A2C16525B393EAB966D2088`
+- AAB：`app-release.aab`，4,543,129 字节，SHA-256 `0D256204564EDEFFFF631B36C2C7102A945CB323FCB48F5ACF658502D9DA714E`
