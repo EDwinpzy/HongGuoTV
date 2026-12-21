@@ -327,6 +327,19 @@ class MainActivity: Activity() {
     private var recommendationPagesWithoutUnseen=0
     private var recommendationPagesWithoutFresh=0
     private val recommendationFeedDetails=linkedMapOf<String,Detail>()
+    /**
+     * Season counts proven for recommendation rows, by series id.
+     *
+     * The recommendation payload carries no season field, so the count comes from one
+     * signed 相关作品 read per row. Only the row currently on screen is probed: a
+     * per-row probe across the whole window would spend up to twenty signed reads on
+     * one visit. Kept apart from [Detail] and [Series.seasons] on purpose — rewriting
+     * those would invalidate every cached detail and force a refetch on each switch.
+     */
+    private val recommendationSeasonCounts=linkedMapOf<String,Int>()
+    /** Probe in flight for the on-screen row; a new row cancels the previous one. */
+    private var recommendationSeasonJob: java.util.concurrent.Future<*>?=null
+    private var recommendationSeasonScope: RequestScope?=null
     // 2026-12-18: one in-flight stream read used to block every other background
     // read, so rapid presses outran a single-slot queue. Track the keys in flight
     // instead of a single job so two items can resolve at once.
@@ -363,6 +376,7 @@ class MainActivity: Activity() {
     private var recommendationInfo: LinearLayout?=null
     private var recommendationInfoTitle: TextView?=null
     private var recommendationInfoSynopsis: TextView?=null
+    private var recommendationInfoCounts: TextView?=null
     /** Settings row showing the live account label after QR login/profile sync. */
     private var accountButton: TextView?=null
     /** Theme sub-category bar for the short/comic tabs: "" = 全部 (default feed). */
@@ -1235,9 +1249,15 @@ class MainActivity: Activity() {
         recommendationFeedDetailJobs.values.forEach { it.cancel(true) }
         recommendationFeedDetailJobs.clear(); recommendationFeedDetailTokens.clear()
         recommendationFeedDetailToken++
+        cancelRecommendationSeasonProbe()
+        recommendationSeasonCounts.clear()
         cancelRecommendationStreamPrefetch()
         cancelRecommendationForeground()
         recommendationRetries.clear(); detailRetries.clear()
+    }
+    private fun cancelRecommendationSeasonProbe() {
+        recommendationSeasonScope?.cancel(); recommendationSeasonScope=null
+        recommendationSeasonJob?.cancel(true); recommendationSeasonJob=null
     }
     private fun rememberRecommendationFeedDetail(data: Detail) {
         recommendationFeedDetails.remove(data.series.id)
@@ -1542,10 +1562,19 @@ class MainActivity: Activity() {
         val type=item.contentType ?: ContentType.SHORT
         val data=library.cachedDetail(item.id)?.takeIf { it.contentType==type } ?: repository.detail(item,type)
         if(data.episodes.isEmpty()) throw java.io.IOException("推荐没有可播放的集数")
-        return data.copy(series=data.series.copy(contentType=type))
+        // The season count was proven by the series catalog on the feed row; the detail
+        // fetch builds a fresh Series and would drop it, so carry it across.
+        return data.copy(series=data.series.copy(contentType=type, seasons=item.seasons))
     }
+    /**
+     * A cached snapshot only counts when it still matches the feed row: the series
+     * channel's season count rides the row, so a snapshot cached before this row
+     * carried it must not answer with the old (zero) count.
+     */
     private fun cachedRecommendationDetail(item: Series): Detail? =
-        recommendationFeedDetails[item.id]?.takeIf { it.contentType==(item.contentType ?: ContentType.SHORT) }
+        recommendationFeedDetails[item.id]?.takeIf {
+            it.contentType==(item.contentType ?: ContentType.SHORT) && it.series.seasons==item.seasons
+        }
 
     private fun recommendationResumeTarget(data: Detail): ResumeTarget {
         val progress=library.progress(data.series.id)
@@ -1821,6 +1850,9 @@ class MainActivity: Activity() {
         recommendationKeyTime=keyTime
         recommendationFrontier=maxOf(recommendationFrontier,index)
         playEpisode(target.index,target.position,autoplay=true,saveCurrent=false)
+        // After playEpisode: the panel is built by then, and the probe must never sit
+        // in front of the first frame.
+        startRecommendationSeasonProbe(data)
         maybeLoadNextRecommendationFeedPage(index)
         main.post {
             prefetchRecommendationFeedWindow()
@@ -1850,6 +1882,7 @@ class MainActivity: Activity() {
         val ahead=recommendationAhead()
         val ids=window.mapTo(mutableSetOf()) { recommendationFeedItems[it].id }
         recommendationFeedDetails.keys.retainAll(ids)
+        recommendationSeasonCounts.keys.retainAll(ids)
         detailRetries.keys.retainAll(ids)
         // Keep BOTH directions cached: playEpisode parks the stream we just left so an
         // UP press is a hot handoff too. Only NEW background reads are forward-only.
@@ -2601,10 +2634,14 @@ class MainActivity: Activity() {
         if(tab==0 && page==1 && collection==null) { renderHome(body,focusNav,focusType,loading); return }
         catalogCards.clear(); cardImages.clear()
         if(collection!=null) {
+            // A horizontal row() measures its own height as WRAP_CONTENT, so a title laid
+            // out with lp(0,-2) and no weight had zero width: every glyph wrapped onto its
+            // own line and the row grew to ~245px of invisible text between the nav bar
+            // and the cards. WRAP_CONTENT width keeps the title on one line.
             val heading=row().apply { setPadding(0,0,0,dp(4)) }
-            heading.addView(text(when(collection) { "later" -> "稍后看"; "updates" -> "收藏有更新"; else -> "接着看" },26f).apply {
+            heading.addView(text(when(collection) { "later" -> "稍后观看"; "updates" -> "收藏有更新"; else -> "接着看" },26f).apply {
                 typeface=TvStyle.titleTypeface(); letterSpacing=(-.02f)
-            },lp(0,-2))
+            },lp().apply { width=LinearLayout.LayoutParams.WRAP_CONTENT })
             body.addView(heading)
         }
         // Infinite grids append pages in place, so their scroll key ignores the page number.
@@ -2946,11 +2983,18 @@ class MainActivity: Activity() {
         val short=homeShort.filterNot { it.id in hidden }
         val comic=homeComic.filterNot { it.id in hidden }
         val ai=homeAi.filterNot { it.id in hidden }
+        // Second row: the watch-later queue. It is the one shelf that must always
+        // render, otherwise an empty queue has nowhere to say so and the entry point
+        // into it disappears the moment the user removes the last row.
+        val later=library.later()
         return listOf(
             HomeScreen.Shelf("resume","接着看",recent.take(8).map { p -> HomeScreen.Entry(p.series,
                 "第 ${p.episodeIndex+1} 集 · ${if(p.completed) "接着看下一集" else formatTime(p.position)}",true,
                 if(p.duration>0) (p.position*100/p.duration).toInt().coerceIn(0,100) else null) },
                 if(recent.size>8) { { showCollection("resume") } } else null),
+            HomeScreen.Shelf("later","稍后观看",later.take(8).map { HomeScreen.Entry(it,it.badge) },
+                if(later.size>8) { { showCollection("later") } } else null,
+                "还没有稍后观看的剧，长按任意剧集或播放时按菜单键可加入"),
             HomeScreen.Shelf("short","短剧",short.take(10).map { HomeScreen.Entry(it,it.badge) },
                 if(short.size>10) { { switchTab(1) } } else null),
             HomeScreen.Shelf("comic","漫剧",comic.take(10).map { HomeScreen.Entry(it,it.badge) },
@@ -3021,14 +3065,14 @@ class MainActivity: Activity() {
     private fun quickActions(series: Series,anchor: View) {
         val labels=mutableListOf(if(library.progress(series.id)!=null) "继续观看" else "直接播放",
             if(library.favorite(series.id)) "取消收藏" else "收藏这部剧",
-            if(library.queued(series.id)) "移出稍后看" else "加入稍后看","查看剧集详情")
-        if(tab==0 || tab==1 || tab==2 || tab==3 || tab==TAB_RECOMMEND) labels+="不在推荐中显示"
+            if(library.queued(series.id)) "移出稍后观看" else "加入稍后观看","查看剧集详情")
+        if(tab==0 || tab==1 || tab==2 || tab==3 || tab==TAB_RECOMMEND || tab==TAB_AI_SERIES) labels+="不在推荐中显示"
         if(tab==7) labels+="管理观看记录"
         tvTools.choose(series.title,labels,anchor,{ choice ->
             when(choice) {
                 0 -> openDetail(series,true)
                 1 -> { val added=library.toggle(series); cloudAccount.pushFavorite(series,added); Toast.makeText(this,if(added) "已收藏" else "已取消收藏",Toast.LENGTH_SHORT).show(); refreshLibraryCards(series.id,!added && (tab==6 || collection=="updates")); if(added) favoriteMonitor.check() }
-                2 -> { val added=library.toggleLater(series); Toast.makeText(this,if(added) "已加入稍后看" else "已移出稍后看",Toast.LENGTH_SHORT).show(); refreshLibraryCards(series.id,!added && collection=="later") }
+            2 -> { val added=library.toggleLater(series); Toast.makeText(this,if(added) "已加入稍后观看" else "已移出稍后观看",Toast.LENGTH_SHORT).show(); refreshLibraryCards(series.id,!added && collection=="later") }
                 3 -> openDetail(series)
                 4 -> if(tab==7) manageHistory(series,anchor) else { library.hide(series.id); Toast.makeText(this,"已隐藏热门推荐，可在设置中恢复",Toast.LENGTH_SHORT).show(); refreshLibraryCards(series.id,true) }
             }
@@ -5289,9 +5333,14 @@ class MainActivity: Activity() {
     private fun showRecommendationInfo(data: Detail) {
         setPlayerChannelFocusable(false)
         val synopsis=data.series.description.trim().ifBlank { data.series.tags.trim() }
+        val counts=feedCountsLine(data)
         val existing=recommendationInfo
         if(existing!=null && existing.parent===root) {
             recommendationInfoTitle?.text=data.series.title
+            recommendationInfoCounts?.apply {
+                text=counts
+                visibility=if(counts.isBlank()) View.GONE else View.VISIBLE
+            }
             recommendationInfoSynopsis?.apply {
                 text=synopsis
                 visibility=if(synopsis.isNotBlank()) View.VISIBLE else View.GONE
@@ -5307,28 +5356,103 @@ class MainActivity: Activity() {
             isFocusable=false
             isClickable=false
         }
+        // Title and counts share one line: the title takes the remaining width and
+        // ellipsizes, the counts stay pinned to the right edge.
+        val titleRow=row()
         val titleView=text(data.series.title,24f,Color.WHITE).apply {
             typeface=TvStyle.titleTypeface(); letterSpacing=(-.015f)
             maxLines=1; ellipsize=TextUtils.TruncateAt.END
             setShadowLayer(dp(12).toFloat(),0f,dp(3).toFloat(),Color.argb(220,0,0,0))
         }
+        val countsView=text(counts,15f,Color.argb(238,255,255,255)).apply {
+            maxLines=1; ellipsize=TextUtils.TruncateAt.END
+            typeface=TvStyle.typeface(true); letterSpacing=.01f
+            setShadowLayer(dp(8).toFloat(),0f,dp(2).toFloat(),Color.argb(190,0,0,0))
+            visibility=if(counts.isBlank()) View.GONE else View.VISIBLE
+        }
         val synopsisView=text(synopsis,13.5f,Color.argb(232,255,255,255)).apply {
-                setPadding(0,dp(7),0,0)
+                setPadding(0,dp(6),0,0)
                 maxLines=1; ellipsize=TextUtils.TruncateAt.END
                 setShadowLayer(dp(8).toFloat(),0f,dp(2).toFloat(),Color.argb(190,0,0,0))
                 visibility=if(synopsis.isNotBlank()) View.VISIBLE else View.GONE
         }
-        info.addView(titleView)
+        titleRow.addView(titleView,lp(0,-2).apply { weight=1f })
+        titleRow.addView(countsView,lp().apply { width=LinearLayout.LayoutParams.WRAP_CONTENT; leftMargin=dp(16) })
+        info.addView(titleRow)
         info.addView(synopsisView)
         root.addView(info,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
         recommendationInfo=info
         recommendationInfoTitle=titleView
+        recommendationInfoCounts=countsView
         recommendationInfoSynopsis=synopsisView
+    }
+    /**
+     * Episode and season counts for the feed's info panel.
+     *
+     * The series channel proves the season count on the feed row and carries it here
+     * through [Series.seasons]; the recommendation channel has no such proof, so it
+     * shows the episode count alone rather than a guessed season number.
+     */
+    private fun feedCountsLine(data: Detail): String {
+        val episodes=data.episodes.size
+        val episodeText=if(episodes>0) "共 $episodes 集" else ""
+        // The series channel proves the count on its feed row and carries it here through
+        // Series.seasons; the recommendation channel has no such field, so its count
+        // comes from the row's own probe. Both are proven numbers, never a guess.
+        val seasons=if(data.series.seasons>0) data.series.seasons else recommendationSeasonCounts[data.series.id] ?: 0
+        val seasonText=if(seasons>1) "共 $seasons 季" else ""
+        return listOf(episodeText,seasonText).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+    /**
+     * Prove the season count of the row now on screen.
+     *
+     * One signed 相关作品 read, the same verdict the series channel uses: the cell never
+     * lists the current series, so an officially tagged 第N季 sibling means this row is
+     * one season of a series. A failed read proves nothing, so the count stays unknown
+     * and the panel keeps showing the episode count alone.
+     */
+    private fun startRecommendationSeasonProbe(data: Detail) {
+        val id=data.series.id
+        if(data.series.seasons>0) return
+        if(recommendationSeasonCounts.containsKey(id)) { refreshRecommendationCounts(data); return }
+        cancelRecommendationSeasonProbe()
+        val session=recommendationFeedSession
+        val scope=RequestScope(); recommendationSeasonScope=scope
+        recommendationSeasonJob=io.submit {
+            val seasons=try {
+                val rows=scope.run { repository.related(id) }
+                val siblings=rows.count { it.officialSeason && it.series.id!=id }
+                if(siblings>0) siblings+1 else 0
+            } catch(problem: Exception) {
+                android.util.Log.w("HongguoTV","Recommendation season probe failed for $id",problem)
+                0
+            }
+            main.post {
+                if(isDestroyed || session!=recommendationFeedSession || !recommendationFeedMode || screen!="player") return@post
+                if(detail?.series?.id!=id) return@post
+                recommendationSeasonJob=null; recommendationSeasonScope=null
+                if(seasons>0) {
+                    recommendationSeasonCounts[id]=seasons
+                    while(recommendationSeasonCounts.size>VIDEO_CACHE_LIMIT) recommendationSeasonCounts.remove(recommendationSeasonCounts.keys.first())
+                    android.util.Log.i("HongguoTV","Recommendation seasons proven id=$id seasons=$seasons")
+                }
+                refreshRecommendationCounts(data)
+            }
+        }
+    }
+    /** Repaint the counts line from what is proven right now; a no-op once the panel is gone. */
+    private fun refreshRecommendationCounts(data: Detail) {
+        val counts=feedCountsLine(data)
+        recommendationInfoCounts?.apply {
+            text=counts
+            visibility=if(counts.isBlank()) View.GONE else View.VISIBLE
+        }
     }
     private fun hideRecommendationInfo() {
         recommendationInfo?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
         recommendationInfo=null
         recommendationInfoTitle=null
+        recommendationInfoCounts=null
         recommendationInfoSynopsis=null
     }
     private fun showHud() {
@@ -6058,6 +6182,7 @@ class MainActivity: Activity() {
             library.playbackSpeed,library.maxQuality,actualQualityText(),library.frameMode,
             library.danmaku,library.danmakuSize,library.danmakuSpeed,library.danmakuRows,library.danmakuAlpha,
             sleepTimer.label(),library.skipSettings(data.series.id),data.series.id,
+            favorite=library.favorite(data.series.id),queued=library.queued(data.series.id),
         ),::loadCover,
             { current,view,located -> tvTools.episodePicker(data.episodes.size,current,view,located) },
             { selected ->
@@ -6078,6 +6203,22 @@ class MainActivity: Activity() {
                         openDetail(work.series,resume=true,autoplay=requestedAutoplay)
                     }
                 }
+            },
+            // The sidebar's library actions return the new state so the panel can
+            // repaint its own label without a re-render (which would move focus).
+            {
+                favoriteMonitor.stop()
+                val saved=library.toggle(data.series)
+                cloudAccount.pushFavorite(data.series,saved)
+                if(saved) library.observeFavorite(data.series.id,data.episodes.size,System.currentTimeMillis(),acknowledge=true)
+                Toast.makeText(this,if(saved) "已收藏" else "已取消收藏",Toast.LENGTH_SHORT).show()
+                if(saved) favoriteMonitor.check()
+                saved
+            },
+            {
+                val added=library.toggleLater(data.series)
+                Toast.makeText(this,if(added) "已加入稍后观看" else "已移出稍后观看",Toast.LENGTH_SHORT).show()
+                added
             },
             { value ->
                 library.playbackSpeed=value; player?.setPlaybackSpeed(value); updatePlaybackText()

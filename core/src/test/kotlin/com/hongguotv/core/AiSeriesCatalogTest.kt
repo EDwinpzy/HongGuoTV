@@ -42,6 +42,9 @@ class AiSeriesCatalogTest {
         assertTrue(page.hasMore)
         // Two seasons in total: the sibling plus the row itself.
         assertEquals("共 2 季 · 共 10 集".substringBefore(" · "), page.items.first().badge.substringBefore(" · "))
+        // The count also rides its own field, so the feed's info panel can read it
+        // after the queue and the detail fetch rebuilt the Series.
+        assertEquals(2, page.items.first().seasons)
         assertEquals(ContentType.AI, page.items.first().contentType)
     }
 

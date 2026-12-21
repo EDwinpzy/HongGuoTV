@@ -182,10 +182,12 @@ class AiSeriesCatalog(
 
     /**
      * Season count first: it is the reason the row is on this page, and the card
-     * badge has room for one line only.
+     * badge has room for one line only. The count also rides [Series.seasons], which
+     * survives the queue and the detail fetch, so the feed's info panel can show it.
      */
     private fun withSeasonBadge(series: Series, seasons: Int): Series = series.copy(
         contentType = ContentType.AI,
+        seasons = seasons,
         badge = listOf("共 $seasons 季", series.badge).filter { it.isNotBlank() }.joinToString(" · "),
     )
 

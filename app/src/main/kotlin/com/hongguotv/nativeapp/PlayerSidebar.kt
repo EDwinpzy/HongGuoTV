@@ -3,6 +3,7 @@ package com.hongguotv.nativeapp
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -44,6 +45,8 @@ data class PlayerSidebarState(
     val skip: SkipSettings = SkipSettings(),
     val seriesId: String = "",
     val series: List<RelatedWork> = emptyList(),
+    val favorite: Boolean = false,
+    val queued: Boolean = false,
 )
 
 /**
@@ -57,6 +60,8 @@ class PlayerSidebar(
     private val locate: (Int, View, (Int) -> Unit) -> Unit,
     private val selectEpisode: (Int) -> Unit,
     private val selectSeries: (RelatedWork, View) -> Unit,
+    private val toggleFavorite: () -> Boolean,
+    private val toggleQueued: () -> Boolean,
     private val setSpeed: (Float) -> Unit,
     private val setQuality: (Int) -> Unit,
     private val setFrameMode: (VideoFrameMode) -> Unit,
@@ -85,6 +90,9 @@ class PlayerSidebar(
     private var focusEpisode: Int? = null
     private var contentScroll: ScrollView? = null
     private var lastFocusTag: String? = null
+    private var favoriteChip: ImageView? = null
+    private var queuedChip: ImageView? = null
+    private var libraryActions: LinearLayout? = null
 
     private fun dp(n: Number) = (n.toFloat() * activity.resources.displayMetrics.density).toInt()
 
@@ -219,6 +227,9 @@ class PlayerSidebar(
 
     private fun render() {
         firstFocus = null
+        favoriteChip = null
+        queuedChip = null
+        libraryActions = null
         val panel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(28), dp(22), dp(28), dp(22))
@@ -237,6 +248,7 @@ class PlayerSidebar(
         content.addView(body, LinearLayout.LayoutParams(-1, -2))
         val rows = if (tab == PlayerSidebarTab.EPISODES) buildEpisodes(body) else buildSettings(body)
         wireNavigation(tabs, rows)
+        wireLibraryActions(tabs, rows)
         dialog.setContentView(panel)
     }
 
@@ -255,15 +267,27 @@ class PlayerSidebar(
         }
         header.addView(art, LinearLayout.LayoutParams(dp(84), dp(112)).apply { rightMargin = dp(16) })
         val copy = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        copy.addView(
+        // Title and the two library actions share one row: the title takes whatever
+        // width is left and ellipsizes, the actions keep their natural width on the
+        // right so a long series name can never push them off the panel.
+        val titleRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(
             label(state.title, 24f).apply {
                 typeface = TvStyle.titleTypeface()
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 letterSpacing = -.02f
             },
-            LinearLayout.LayoutParams(-1, -2),
+            LinearLayout.LayoutParams(0, -2, 1f),
         )
+        titleRow.addView(
+            buildLibraryActions(),
+            LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) },
+        )
+        copy.addView(titleRow, LinearLayout.LayoutParams(-1, -2))
         copy.addView(
             label(
                 state.synopsis.trim().ifBlank { "暂无简介" },
@@ -311,6 +335,130 @@ class PlayerSidebar(
             view.nextFocusUpId = view.id
         }
         return bar
+    }
+
+    /**
+     * The library actions are a focus row of their own, above the tab bar and in the
+     * same order the panel draws them: 收藏 / 加入稍后观看 → 选集 / 播放设置 → content.
+     * They are reachable from both tabs because a user who opened 播放设置 to change
+     * the speed should not have to leave it to save a series for later.
+     */
+    private fun wireLibraryActions(tabs: LinearLayout, rows: List<MutableList<View>>) {
+        val actions = libraryActions ?: return
+        val favorite = favoriteChip ?: return
+        val queued = queuedChip ?: return
+        val tabViews = (0 until tabs.childCount).map { tabs.getChildAt(it) }
+        val selectedTab = tabViews.firstOrNull { it.isSelected }?.id ?: tabViews.firstOrNull()?.id ?: favorite.id
+        favorite.nextFocusLeftId = favorite.id
+        favorite.nextFocusRightId = queued.id
+        favorite.nextFocusUpId = favorite.id
+        favorite.nextFocusDownId = selectedTab
+        queued.nextFocusLeftId = favorite.id
+        queued.nextFocusRightId = queued.id
+        queued.nextFocusUpId = queued.id
+        queued.nextFocusDownId = selectedTab
+        // UP from the tab bar now lands on the actions instead of dead-ending, and
+        // the content rows keep pointing at the tab bar exactly as before.
+        tabViews.forEach { it.nextFocusUpId = favorite.id }
+    }
+
+    /**
+     * The two library actions sit on the title row, right-aligned.
+     *
+     * They are icon-only: the header has one line and it belongs to the series title, so
+     * the actions carry no label. They toggle in place — the icon swaps between its
+     * outline and filled shape and the sidebar keeps its focus, so a user never loses
+     * their place in the episode grid by saving a series.
+     */
+    private fun buildLibraryActions(): LinearLayout {
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val favorite = iconButton(
+            R.drawable.ic_favorite_border,
+            R.drawable.ic_favorite,
+            state.favorite,
+            "action:favorite",
+            "收藏这部剧",
+            "已收藏，按下取消收藏",
+        ) {
+            state = state.copy(favorite = toggleFavorite())
+            repaintLibraryActions()
+        }
+        val queued = iconButton(
+            R.drawable.ic_watch_later_border,
+            R.drawable.ic_watch_later,
+            state.queued,
+            "action:queued",
+            "加入稍后观看",
+            "已加入稍后观看，按下移出",
+        ) {
+            state = state.copy(queued = toggleQueued())
+            repaintLibraryActions()
+        }
+        bar.addView(favorite, LinearLayout.LayoutParams(dp(34), dp(34)))
+        bar.addView(queued, LinearLayout.LayoutParams(dp(34), dp(34)).apply { leftMargin = dp(6) })
+        favoriteChip = favorite
+        queuedChip = queued
+        libraryActions = bar
+        return bar
+    }
+
+    /**
+     * A square icon control in the header: outline while off, filled while on.
+     *
+     * The label stays off the panel — the header has one line for the series title —
+     * so the state reads from the icon's fill and the focus ring, and the spoken
+     * state lives in the content description.
+     */
+    private fun iconButton(
+        offIcon: Int,
+        onIcon: Int,
+        active: Boolean,
+        focusKey: String,
+        offDescription: String,
+        onDescription: String,
+        action: () -> Unit,
+    ) = ImageView(activity).apply {
+        id = View.generateViewId()
+        tag = focusKey
+        isFocusable = true
+        isFocusableInTouchMode = true
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setPadding(dp(7), dp(7), dp(7), dp(7))
+        fun paint(focused: Boolean, on: Boolean) {
+            setImageResource(if (on) onIcon else offIcon)
+            background = chipBackground(focused, on)
+            imageTintList = ColorStateList.valueOf(chipTextColor(focused, on))
+            contentDescription = if (on) onDescription else offDescription
+        }
+        paint(false, active)
+        setOnFocusChangeListener { view, focused ->
+            paint(focused, active)
+            if (focused) lastFocusTag = focusKey
+        }
+        setOnClickListener { action() }
+    }
+
+    private fun repaintLibraryActions() {
+        favoriteChip?.apply { paintIcon(this, R.drawable.ic_favorite_border, R.drawable.ic_favorite, state.favorite, "收藏这部剧", "已收藏，按下取消收藏") }
+        queuedChip?.apply { paintIcon(this, R.drawable.ic_watch_later_border, R.drawable.ic_watch_later, state.queued, "加入稍后观看", "已加入稍后观看，按下移出") }
+    }
+
+    private fun paintIcon(
+        view: ImageView,
+        offIcon: Int,
+        onIcon: Int,
+        active: Boolean,
+        offDescription: String,
+        onDescription: String,
+    ) {
+        val focused = view.isFocused
+        view.setImageResource(if (active) onIcon else offIcon)
+        view.background = chipBackground(focused, active)
+        view.imageTintList = ColorStateList.valueOf(chipTextColor(focused, active))
+        view.contentDescription = if (active) onDescription else offDescription
     }
 
     private fun buildEpisodes(body: LinearLayout): List<MutableList<View>> {
