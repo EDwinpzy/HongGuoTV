@@ -393,21 +393,10 @@ class MainActivity: Activity() {
         val top=row().apply {
             setPadding(dp(5),dp(5),dp(5),dp(5)); background=TvStyle.glassBar(this@MainActivity)
         }
-        val brand=row()
-        brand.addView(
-            ImageView(this).apply {
-                setImageResource(com.hongguotv.nativeapp.R.drawable.hongguo_logo)
-            },
-            lp(dp(24),dp(24)).apply { rightMargin=dp(7) },
-        )
-        brand.addView(text("红果短剧",17f).apply {
-            typeface=TvStyle.typeface(true); letterSpacing=(-.01f)
-        })
-        top.addView(brand,lp(dp(112),dp(32)))
         listOf(
             0 to "首页",
-            TAB_RECOMMEND to "推荐",
             TAB_AI_SERIES to "系列剧",
+            TAB_RECOMMEND to "推荐",
             1 to "短剧",
             2 to "漫剧",
             3 to "AI剧",
@@ -871,7 +860,7 @@ class MainActivity: Activity() {
     private fun base(title: String?=null): LinearLayout {
         root.removeAllViews(); root.background=TvStyle.backdrop()
         loadingOverlay=null
-        val container=column(); val horizontal=dp(widthDp()*.035f); val vertical=(resources.displayMetrics.heightPixels*.022f).toInt()
+        val container=column(); val horizontal=navInsetHorizontal(); val vertical=navInsetTop()
         container.setPadding(horizontal,vertical,horizontal,vertical); root.addView(container,FrameLayout.LayoutParams(-1,-1))
         if(title!=null) {
             val heading=row().apply { setPadding(0,0,0,dp(9)) }
@@ -881,6 +870,18 @@ class MainActivity: Activity() {
             container.addView(heading)
         }
         return container
+    }
+    /**
+     * The channel bar's insets, shared by the catalog page and the feed/player overlay
+     * bar. The overlay used to hard-code 24dp/16dp while the catalog page used these
+     * screen-relative insets, so the whole tab row jumped ~19px left, ~9px down and
+     * stretched wider the moment a feed channel (推荐 / 系列剧) took over the screen.
+     */
+    private fun navInsetHorizontal(): Int = dp(widthDp()*.035f)
+    private fun navInsetTop(): Int = (resources.displayMetrics.heightPixels*.022f).toInt()
+    private fun overlayChannelNavLayout(): FrameLayout.LayoutParams {
+        val side=navInsetHorizontal()
+        return FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply { setMargins(side,navInsetTop(),side,0) }
     }
     private fun loadCover(view: ImageView,url: String) {
         var ancestor: View?=view
@@ -1062,7 +1063,7 @@ class MainActivity: Activity() {
     }
     /** Preview uses a deliberately non-standard D-pad map: left/right cycles the top tabs. */
     private fun switchPreviewChannel(direction: Int) {
-        val tabs=listOf(0,TAB_RECOMMEND,TAB_AI_SERIES,1,2,3,4,5,6,7,8,9)
+        val tabs=listOf(0,TAB_AI_SERIES,TAB_RECOMMEND,1,2,3,4,5,6,7,8,9)
         val current=tabs.indexOf(tab)
         if(current<0) return
         val target=(current+direction).coerceIn(0,tabs.lastIndex)
@@ -1250,9 +1251,7 @@ class MainActivity: Activity() {
         root.removeAllViews(); root.setBackgroundColor(Color.BLACK)
         nav.clear()
         val bar=buildOverlayChannelNav(feedTab,nav,switchOnFocus=true,onSelect=::openChannelTab)
-        root.addView(bar,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
-            setMargins(dp(24),dp(16),dp(24),0)
-        })
+        root.addView(bar,overlayChannelNavLayout())
         nav.firstOrNull { it.tag=="channel:$feedTab" }?.requestFocus()
     }
     private fun showRecommendationFeedError(problem: Throwable) {
@@ -1261,9 +1260,7 @@ class MainActivity: Activity() {
         root.removeAllViews(); root.background=TvStyle.backdrop()
         nav.clear()
         val bar=buildOverlayChannelNav(feedTab,nav,switchOnFocus=true,onSelect=::openChannelTab)
-        root.addView(bar,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
-            setMargins(dp(24),dp(16),dp(24),0)
-        })
+        root.addView(bar,overlayChannelNavLayout())
         val panel=column().apply {
             setPadding(dp(28),dp(24),dp(28),dp(22)); background=TvStyle.panel(this@MainActivity,22)
             gravity=Gravity.CENTER_HORIZONTAL
@@ -2314,14 +2311,10 @@ class MainActivity: Activity() {
         val top=row().apply {
             setPadding(dp(5),dp(5),dp(5),dp(5)); background=TvStyle.glassBar(this@MainActivity)
         }
-        val brand=row()
-        brand.addView(ImageView(this).apply { setImageResource(com.hongguotv.nativeapp.R.drawable.hongguo_logo) },lp(dp(24),dp(24)).apply { rightMargin=dp(7) })
-        brand.addView(text("红果短剧",17f).apply { typeface=TvStyle.typeface(true); letterSpacing=(-.01f) })
-        top.addView(brand,lp(dp(112),dp(32)))
         listOf(
             0 to "首页",
-            TAB_RECOMMEND to "推荐",
             TAB_AI_SERIES to "系列剧",
+            TAB_RECOMMEND to "推荐",
             1 to "短剧",
             2 to "漫剧",
             3 to "AI剧",
@@ -4062,9 +4055,7 @@ class MainActivity: Activity() {
             playerChannelNav=buildOverlayChannelNav(tab,playerChannelButtons,onSelect=::openChannelTab).apply {
                 visibility=View.GONE
             }
-            root.addView(playerChannelNav,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
-                setMargins(dp(24),dp(16),dp(24),0)
-            })
+            root.addView(playerChannelNav,overlayChannelNavLayout())
             // Added last so the fast-forward hint floats above video, danmaku and HUD.
             speedHint=text("",15f,Color.argb(245,255,255,255)).apply {
                 gravity=Gravity.CENTER
