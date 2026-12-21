@@ -50,16 +50,24 @@ data class Series(
     val tags: String = "",
     val landscape: Boolean? = null,
     val contentType: ContentType? = null,
+    /**
+     * Season count proven by the official 相关作品 cell, or 0 when nothing proved it.
+     * The card badge carries the same number as text, but a badge is one line that a
+     * later fetch can replace; the feed's info panel needs the number itself.
+     */
+    val seasons: Int = 0,
 ) {
     fun toJson() = JSONObject().put("id",id).put("title",title).put("cover",cover)
         .put("description",description).put("badge",badge).put("tags",tags)
         .put("landscape",landscape ?: JSONObject.NULL).put("contentType",contentType?.storedValue)
+        .put("seasons",seasons)
 
     companion object {
         fun fromJson(o: JSONObject) = Series(
             o.str("id"),o.str("title"),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags"),
             if(o.has("landscape") && !o.isNull("landscape")) o.optBoolean("landscape") else null,
             ContentType.entries.firstOrNull { it.storedValue == o.str("contentType") },
+            o.optInt("seasons", 0),
         )
     }
 }

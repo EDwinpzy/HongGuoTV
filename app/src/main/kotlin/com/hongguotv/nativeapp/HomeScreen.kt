@@ -67,7 +67,10 @@ class HomeScreen(
     private val deselected: (() -> Unit)?=null
 ): LinearLayout(context) {
     data class Entry(val series: Series,val label: String,val resume: Boolean=false,val progress: Int?=null)
-    data class Shelf(val key: String,val title: String,val entries: List<Entry>,val more: (() -> Unit)?=null)
+    data class Shelf(val key: String,val title: String,val entries: List<Entry>,val more: (() -> Unit)?=null,
+        /** Kept on screen while the shelf holds nothing, so a section the user expects
+         *  to find stays findable and can explain itself instead of vanishing. */
+        val emptyHint: String?=null)
     data class Position(val focus: String,val shelf: String?,val column: Int,val row: Int,val vertical: Int,val horizontal: Map<String,Int>)
     private data class Card(val key: String,val view: LinearLayout,val image: ImageView?,val title: TextView,val label: TextView,val progress: ProgressBar?,var entry: Entry?,var pending: Boolean=false)
     private data class Row(val key: String,val block: LinearLayout,val horizontal: HorizontalScrollView,val cards: List<Card>)
@@ -153,12 +156,19 @@ class HomeScreen(
         val previous=position ?: if(rows.isNotEmpty()) capturePosition() else null
         this.shelves=shelves; footerMore=more; revision++; val ticket=revision; restoring=true
         contents.removeAllViews(); rows.clear(); cards.clear(); moreButton=null; lastRow=null
-        shelves.filter { it.entries.isNotEmpty() || it.more!=null }.forEach { shelf ->
+        shelves.filter { it.entries.isNotEmpty() || it.more!=null || !it.emptyHint.isNullOrBlank() }.forEach { shelf ->
             val block=LinearLayout(context).apply { orientation=VERTICAL }
             val heading=LinearLayout(context).apply { orientation=HORIZONTAL; gravity=Gravity.CENTER_VERTICAL; setPadding(dp(2),dp(3),dp(2),dp(6)) }
             heading.addView(View(context).apply { background=TvStyle.shape(context,accent,radius=3) },LayoutParams(dp(3),dp(14)).apply { rightMargin=dp(8) })
             heading.addView(label(shelf.title,18f).apply { typeface=TvStyle.titleTypeface() },LayoutParams(0,-2,1f))
             block.addView(heading)
+            if(shelf.entries.isEmpty() && shelf.more==null) {
+                // No cards means no focus row: keep the heading and a hint, and leave
+                // the shelf out of `rows` so focus navigation never points at nothing.
+                block.addView(label(shelf.emptyHint.orEmpty(),13f,TvStyle.muted).apply { setPadding(dp(2),dp(4),dp(2),dp(10)) })
+                contents.addView(block,LayoutParams(-1,-2).apply { bottomMargin=dp(10) })
+                return@forEach
+            }
             val horizontal=HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled=false; clipToPadding=false; setPadding(dp(2),dp(2),dp(2),dp(2)) }
             val line=LinearLayout(context).apply { orientation=HORIZONTAL; gravity=Gravity.TOP }
             horizontal.addView(line); block.addView(horizontal)
