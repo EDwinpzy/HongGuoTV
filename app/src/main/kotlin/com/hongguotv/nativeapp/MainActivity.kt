@@ -34,6 +34,8 @@ import java.util.concurrent.Executors
 class MainActivity: Activity() {
     private companion object {
         const val TAB_RECOMMEND=10
+        /** Immersive feed of landscape AI series (multi-season AI dramas only). */
+        const val TAB_AI_SERIES=11
         const val RECOMMENDATION_PAGE_LOOKAHEAD=3
         /**
          * 2026-12-19: how many consecutive server pages may come back with NOTHING new
@@ -291,6 +293,12 @@ class MainActivity: Activity() {
     private var tabRefresh: View?=null
     /** Immersive recommendation feed: one series episode at a time, D-pad up/down switches items. */
     private var recommendationFeedMode=false
+    /**
+     * Which channel the immersive feed is currently serving. The feed state machine
+     * (queue, prefetch, playback, keys) is a single session shared by both channels;
+     * this is what tells the page loader and the channel bar which one owns it.
+     */
+    private var feedTab: Int = TAB_RECOMMEND
     /** Formal playback was entered from the preview; BACK restores that same feed item. */
     private var recommendationReturnToPreview=false
     private var recommendationFeedLoading=false
@@ -372,7 +380,7 @@ class MainActivity: Activity() {
     private var homeShort=emptyList<Series>()
     private var homeComic=emptyList<Series>()
     private var homeAi=emptyList<Series>()
-    private fun tabContentType(): ContentType = when(tab) { 1 -> ContentType.SHORT; 2 -> ContentType.COMIC; 3 -> ContentType.AI; else -> library.contentType }
+    private fun tabContentType(): ContentType = when(tab) { 1 -> ContentType.SHORT; 2 -> ContentType.COMIC; 3 -> ContentType.AI; TAB_AI_SERIES -> ContentType.AI; else -> library.contentType }
     private fun navFor(index: Int): View =
         nav.firstOrNull { it.tag?.toString()=="nav:$index" } ?: error("导航项不存在：$index")
     /** Channel tabs used outside the catalog (feed launch surface and player menu). */
@@ -385,19 +393,9 @@ class MainActivity: Activity() {
         val top=row().apply {
             setPadding(dp(5),dp(5),dp(5),dp(5)); background=TvStyle.glassBar(this@MainActivity)
         }
-        val brand=row()
-        brand.addView(
-            ImageView(this).apply {
-                setImageResource(com.hongguotv.nativeapp.R.drawable.hongguo_logo)
-            },
-            lp(dp(24),dp(24)).apply { rightMargin=dp(7) },
-        )
-        brand.addView(text("红果短剧",17f).apply {
-            typeface=TvStyle.typeface(true); letterSpacing=(-.01f)
-        })
-        top.addView(brand,lp(dp(112),dp(32)))
         listOf(
             0 to "首页",
+            TAB_AI_SERIES to "系列剧",
             TAB_RECOMMEND to "推荐",
             1 to "短剧",
             2 to "漫剧",
@@ -460,6 +458,18 @@ class MainActivity: Activity() {
     private lateinit var tvTools: TvTools
     private lateinit var updater: AppUpdater
     private lateinit var cloudAccount: AccountController
+    /**
+     * Landscape AI series page. Built lazily on first visit so the feed session and
+     * its account cookie are taken from the account state at that moment; the
+     * recommendation feed serves anonymous identities as well, so a missing cookie
+     * is not an error.
+     */
+    private val aiSeriesCatalog by lazy {
+        AiSeriesCatalog(
+            RecommendationAiSeriesSource(repository.http, { cloudAccount.recommendationCredentials() ?: AccountCredentials("") }),
+            { id -> repository.related(id) },
+        )
+    }
     private lateinit var mediaSession: TvMediaSession
     private val sleepTimer=SleepTimer { android.os.SystemClock.elapsedRealtime() }
     private var sleepStopped=false
@@ -850,7 +860,7 @@ class MainActivity: Activity() {
     private fun base(title: String?=null): LinearLayout {
         root.removeAllViews(); root.background=TvStyle.backdrop()
         loadingOverlay=null
-        val container=column(); val horizontal=dp(widthDp()*.035f); val vertical=(resources.displayMetrics.heightPixels*.022f).toInt()
+        val container=column(); val horizontal=navInsetHorizontal(); val vertical=navInsetTop()
         container.setPadding(horizontal,vertical,horizontal,vertical); root.addView(container,FrameLayout.LayoutParams(-1,-1))
         if(title!=null) {
             val heading=row().apply { setPadding(0,0,0,dp(9)) }
@@ -860,6 +870,18 @@ class MainActivity: Activity() {
             container.addView(heading)
         }
         return container
+    }
+    /**
+     * The channel bar's insets, shared by the catalog page and the feed/player overlay
+     * bar. The overlay used to hard-code 24dp/16dp while the catalog page used these
+     * screen-relative insets, so the whole tab row jumped ~19px left, ~9px down and
+     * stretched wider the moment a feed channel (推荐 / 系列剧) took over the screen.
+     */
+    private fun navInsetHorizontal(): Int = dp(widthDp()*.035f)
+    private fun navInsetTop(): Int = (resources.displayMetrics.heightPixels*.022f).toInt()
+    private fun overlayChannelNavLayout(): FrameLayout.LayoutParams {
+        val side=navInsetHorizontal()
+        return FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply { setMargins(side,navInsetTop(),side,0) }
     }
     private fun loadCover(view: ImageView,url: String) {
         var ancestor: View?=view
@@ -1024,7 +1046,7 @@ class MainActivity: Activity() {
             saveProgress(); library.flush(); invalidatePage(); releasePlayer()
             panel=false; detail=null; directPlayback=false
         }
-        if(tab==TAB_RECOMMEND || recommendationFeedMode || screen=="feed") {
+        if(tab==TAB_RECOMMEND || tab==TAB_AI_SERIES || recommendationFeedMode || screen=="feed") {
             recommendationFeedMode=false; recommendationFeedLoading=false
             recommendationReturnToPreview=false
             cancelRecommendationFeedJobs()
@@ -1041,7 +1063,7 @@ class MainActivity: Activity() {
     }
     /** Preview uses a deliberately non-standard D-pad map: left/right cycles the top tabs. */
     private fun switchPreviewChannel(direction: Int) {
-        val tabs=listOf(0,TAB_RECOMMEND,1,2,3,4,5,6,7,8,9)
+        val tabs=listOf(0,TAB_AI_SERIES,TAB_RECOMMEND,1,2,3,4,5,6,7,8,9)
         val current=tabs.indexOf(tab)
         if(current<0) return
         val target=(current+direction).coerceIn(0,tabs.lastIndex)
@@ -1056,6 +1078,11 @@ class MainActivity: Activity() {
         if(tab==1 || tab==2 || tab==3) tabTheme[tab]=themeSlug
         tab=next; val saved=tabState[next]; page=saved?.page ?: 1; catalog=filterItems(saved?.items ?: emptyList()); hasMore=saved?.hasMore ?: false; ranking=saved?.ranking; catalogFocus=tabFocus[next].orEmpty()
         if(next==1 || next==2 || next==3) themeSlug=tabTheme[next].orEmpty()
+        // Theme selection belongs to tabs 1/2/3 only. Leaving them used to keep the old
+        // slug alive, so another tab whose content type matches (the AI series page
+        // answers ContentType.AI) rendered the previous theme's snapshot as its own
+        // placeholder — and kept it on screen when its own fetch failed.
+        else themeSlug=""
         // Entering the search tab always starts fresh: keep history, drop query and results.
         if(next==4) { tvQuery=""; tvSuggests=emptyList(); tvResultQuery=""; catalog=emptyList(); hasMore=false; query="" }
         // Focus arrived on another nav button (D-pad left/right): the page switches under
@@ -1077,7 +1104,7 @@ class MainActivity: Activity() {
         // playing would swap the grid in underneath a live player. Tear the player down
         // first, exactly like switching channels does. The feed branch needs no extra
         // teardown: enterRecommendationFeed() already releases the player itself.
-        if(screen=="player" && tab!=TAB_RECOMMEND && !recommendationFeedMode) {
+        if(screen=="player" && tab!=TAB_RECOMMEND && tab!=TAB_AI_SERIES && !recommendationFeedMode) {
             sleepTimer.cancel(); sleepStopped=false
             saveProgress(); library.flush(); invalidatePage(); releasePlayer()
             panel=false; detail=null; directPlayback=false
@@ -1085,10 +1112,11 @@ class MainActivity: Activity() {
         when {
             // The feed rebuilds its queue and refetches page 1; the persisted shown-list
             // keeps the rows the user already saw out of the new batch.
-            tab==TAB_RECOMMEND || recommendationFeedMode || screen=="feed" -> {
+            tab==TAB_RECOMMEND || tab==TAB_AI_SERIES || recommendationFeedMode || screen=="feed" -> {
                 android.util.Log.i("HongguoTV","Channel refreshed tab=$tab screen=$screen feed=true")
                 enterRecommendationFeed()
             }
+            // (the series channel is a feed now, so it is handled above)
             // Settings has no fetched content: nothing to refresh.
             tab==9 -> return
             // Search: a refresh clears the query and its results, same as re-entering it.
@@ -1187,6 +1215,17 @@ class MainActivity: Activity() {
         "resume" -> library.history().filterNot { library.watched(it.series.id) }.map { it.series }
         else -> if(tab==6) library.favorites() else if(tab==8) cloudAccount.reservationsAllSeries() else library.history().map { it.series }
     })
+    /** Channel name for the feed's user-facing copy. */
+    private fun feedLabel(): String = if(feedTab==TAB_AI_SERIES) "系列剧" else "推荐"
+    /**
+     * One page of the channel that owns the current feed session.
+     *
+     * The series channel proves every row itself (AI + landscape + an official season
+     * sibling), so its page already carries the de-duplication and the badge; the
+     * recommendation channel is the interleaved public catalog.
+     */
+    private fun loadFeedPage(page: Int): CatalogPage =
+        if(feedTab==TAB_AI_SERIES) aiSeriesCatalog.page(page) else repository.recommendations(page)
     private fun cancelRecommendationFeedJobs() {
         recommendationFeedSession++
         recommendationNavigation=RecommendationNavigation()
@@ -1211,26 +1250,22 @@ class MainActivity: Activity() {
         recommendationFeedLoading=true
         root.removeAllViews(); root.setBackgroundColor(Color.BLACK)
         nav.clear()
-        val bar=buildOverlayChannelNav(TAB_RECOMMEND,nav,switchOnFocus=true,onSelect=::openChannelTab)
-        root.addView(bar,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
-            setMargins(dp(24),dp(16),dp(24),0)
-        })
-        nav.firstOrNull { it.tag=="channel:$TAB_RECOMMEND" }?.requestFocus()
+        val bar=buildOverlayChannelNav(feedTab,nav,switchOnFocus=true,onSelect=::openChannelTab)
+        root.addView(bar,overlayChannelNavLayout())
+        nav.firstOrNull { it.tag=="channel:$feedTab" }?.requestFocus()
     }
     private fun showRecommendationFeedError(problem: Throwable) {
         screen="feed"
         recommendationFeedLoading=false
         root.removeAllViews(); root.background=TvStyle.backdrop()
         nav.clear()
-        val bar=buildOverlayChannelNav(TAB_RECOMMEND,nav,switchOnFocus=true,onSelect=::openChannelTab)
-        root.addView(bar,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
-            setMargins(dp(24),dp(16),dp(24),0)
-        })
+        val bar=buildOverlayChannelNav(feedTab,nav,switchOnFocus=true,onSelect=::openChannelTab)
+        root.addView(bar,overlayChannelNavLayout())
         val panel=column().apply {
             setPadding(dp(28),dp(24),dp(28),dp(22)); background=TvStyle.panel(this@MainActivity,22)
             gravity=Gravity.CENTER_HORIZONTAL
         }
-        panel.addView(text("推荐视频加载失败",22f).apply { typeface=TvStyle.titleTypeface() })
+        panel.addView(text("${feedLabel()}视频加载失败",22f).apply { typeface=TvStyle.titleTypeface() })
         val detail=problem.message.orEmpty().replace(Regex("https?://\\S+"),"[地址]").take(160)
         panel.addView(text(detail.ifBlank { "请检查网络后重试。" },13f,muted).apply {
             setPadding(0,dp(8),0,dp(14)); gravity=Gravity.CENTER
@@ -1249,6 +1284,9 @@ class MainActivity: Activity() {
         retry.requestFocus()
     }
     private fun enterRecommendationFeed() {
+        // The feed session is shared by both channels, so it must learn which one owns
+        // it from the tab — never from a stale value left by the other channel.
+        feedTab=tab
         recommendationFeedMode=false
         recommendationReturnToPreview=false
         cancelRecommendationFeedJobs()
@@ -1264,7 +1302,11 @@ class MainActivity: Activity() {
         saveProgress(); invalidatePage(); releasePlayer(); releaseCatalogViews()
         // 2026-12-19: the history exclusion is per visit and falls back to the watched
         // rows once the catalog is exhausted, so the tab can never be starved empty.
-        recommendationQueue=RecommendationQueue(library.shownRecommendations)
+        // The series channel must NOT read or write the recommendation channel's
+        // persisted window: its rows are already de-duplicated per batch by the
+        // catalog, and sharing the window would hide a series from the other channel
+        // (and vice versa) for seven days.
+        recommendationQueue=if(feedTab==TAB_AI_SERIES) RecommendationQueue() else RecommendationQueue(library.shownRecommendations)
         recommendationFeedMode=true
         // 2026-12-18: a new feed session must not inherit the long prefetch cooldown
         // a previous session earned (up to 300s), which left the first switches cold.
@@ -1288,7 +1330,7 @@ class MainActivity: Activity() {
         val nextPage=recommendationFeedPage+1
         recommendationFeedPageJob=io.submit {
             try {
-                val page=repository.recommendations(nextPage)
+                val page=loadFeedPage(nextPage)
                 main.post {
                     if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return@post
                     recommendationFeedPageJob=null
@@ -1352,7 +1394,7 @@ class MainActivity: Activity() {
                     if(waiting) recommendationPagesWithoutFresh=0
                     when {
                         starting && recommendationFeedItems.isNotEmpty() -> playRecommendationFeedItem(0)
-                        starting -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐，请稍后刷新"))
+                        starting -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的${feedLabel()}，请稍后刷新"))
                         direction!=0 && fresh.isNotEmpty() -> {
                             // 2026-12-18: carry the queued key press through this page-load
                             // hop too - playRecommendationFeedItem clears the queue, so a
@@ -1367,7 +1409,7 @@ class MainActivity: Activity() {
                         direction!=0 -> {
                             recommendationNavigation.clear()
                             playbackSpinner?.visibility=View.GONE
-                            val message=if(recommendationFeedHasMore) "暂时没有新的推荐，再按下键继续查找" else "没有更多推荐了"
+                            val message=if(recommendationFeedHasMore) "暂时没有新的${feedLabel()}，再按下键继续查找" else "没有更多${feedLabel()}了"
                             Toast.makeText(this@MainActivity,message,Toast.LENGTH_SHORT).show()
                         }
                         fresh.isNotEmpty() -> prefetchRecommendationFeedWindow()
@@ -1384,7 +1426,7 @@ class MainActivity: Activity() {
                         showRecommendationFeedError(problem)
                     } else if(recommendationFeedMode) {
                         playbackSpinner?.visibility=View.GONE
-                        Toast.makeText(this@MainActivity,"加载更多推荐失败，请稍后重试",Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity,"加载更多${feedLabel()}失败，请稍后重试",Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -1571,7 +1613,10 @@ class MainActivity: Activity() {
         // The blacklist was lost in the list rewrite and the same drama reappeared.
         // 2026-12-18: persist the exclusion, otherwise it only lived in memory and the
         // same drama was offered again after re-entering the tab.
-        library.saveShownRecommendations(recommendationQueue.markUnavailable(row))
+        // The persisted exclusion belongs to the recommendation channel only; the
+        // series channel's own batch de-duplication already keeps a dropped row out.
+        if(feedTab!=TAB_AI_SERIES) library.saveShownRecommendations(recommendationQueue.markUnavailable(row))
+        else recommendationQueue.markUnavailable(row)
         recommendationFeedDetails.remove(row.id)
         detailRetries.remove(row.id)
         val backwards=index<recommendationFeedIndex
@@ -1607,7 +1652,7 @@ class MainActivity: Activity() {
         val next=if(backwards) index-1 else index
         when {
             next in recommendationFeedItems.indices -> playRecommendationFeedItem(next)
-            backwards -> Toast.makeText(this,"已经是第一条推荐",Toast.LENGTH_SHORT).show()
+            backwards -> Toast.makeText(this,"已经是第一条${feedLabel()}",Toast.LENGTH_SHORT).show()
             recommendationFeedHasMore -> {
                 if(recommendationFeedIndex>=0) {
                     recommendationNavigation.select(recommendationFeedItems.size)
@@ -1615,8 +1660,8 @@ class MainActivity: Activity() {
                 }
                 loadNextRecommendationFeedPage()
             }
-            recommendationFeedIndex<0 -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的推荐"))
-            else -> Toast.makeText(this,"没有更多可播放的推荐了",Toast.LENGTH_SHORT).show()
+            recommendationFeedIndex<0 -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的${feedLabel()}"))
+            else -> Toast.makeText(this,"没有更多可播放的${feedLabel()}了",Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2180,7 +2225,7 @@ class MainActivity: Activity() {
             }
             Toast.makeText(
                 this,
-                if(direction<0) "已经是第一条推荐" else "已经是最后一条推荐",
+                if(direction<0) "已经是第一条${feedLabel()}" else "已经是最后一条${feedLabel()}",
                 Toast.LENGTH_SHORT,
             ).show()
             return false
@@ -2197,6 +2242,9 @@ class MainActivity: Activity() {
         recommendationFeedItems=emptyList(); recommendationFeedIndex=-1
         recommendationFeedPage=0; recommendationFeedHasMore=false
         recommendationFeedDetails.clear()
+        // Back on a catalog tab: the next feed session must start from its own tab
+        // again (enterRecommendationFeed re-reads it) instead of inheriting this one.
+        feedTab=TAB_RECOMMEND
         sleepTimer.cancel(); sleepStopped=false
         saveProgress(); library.flush(); invalidatePage(); releasePlayer()
         detail=null; directPlayback=false
@@ -2208,7 +2256,7 @@ class MainActivity: Activity() {
         navFor(0).requestFocus()
     }
     private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false) {
-        if(tab==TAB_RECOMMEND) { enterRecommendationFeed(); return }
+        if(tab==TAB_RECOMMEND || tab==TAB_AI_SERIES) { enterRecommendationFeed(); return }
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         // A playback probe can settle a row's orientation while the catalog is off
         // screen (the player block writes it back). Re-apply the filter to the rows
@@ -2239,7 +2287,7 @@ class MainActivity: Activity() {
             // list — showing it while loading would look like the filter is not applied.
             // The theme's own persistent snapshot (7-day TTL) is fine to show, though:
             // switching themes renders it instantly while the refresh runs, same as 全部.
-            val cached=if(page==1 && themeSlug.isNotBlank()) library.cachedTheme(tabContentType(),themeSlug)
+            val cached=if(page==1 && themeSlug.isNotBlank() && (tab==1 || tab==2 || tab==3)) library.cachedTheme(tabContentType(),themeSlug)
                 else if((tab==0 || tab==1 || tab==2 || tab==3) && page==1 && themeSlug.isBlank()) library.cachedHome(tabContentType()) else null
             catalog=filterItems(cached?.items ?: emptyList()); hasMore=cached?.hasMore ?: false; ranking=null; homeFromCache=cached!=null
             // Theme mode: the in-memory session cache (10 min) already rendered the list
@@ -2263,12 +2311,9 @@ class MainActivity: Activity() {
         val top=row().apply {
             setPadding(dp(5),dp(5),dp(5),dp(5)); background=TvStyle.glassBar(this@MainActivity)
         }
-        val brand=row()
-        brand.addView(ImageView(this).apply { setImageResource(com.hongguotv.nativeapp.R.drawable.hongguo_logo) },lp(dp(24),dp(24)).apply { rightMargin=dp(7) })
-        brand.addView(text("红果短剧",17f).apply { typeface=TvStyle.typeface(true); letterSpacing=(-.01f) })
-        top.addView(brand,lp(dp(112),dp(32)))
         listOf(
             0 to "首页",
+            TAB_AI_SERIES to "系列剧",
             TAB_RECOMMEND to "推荐",
             1 to "短剧",
             2 to "漫剧",
@@ -2569,7 +2614,9 @@ class MainActivity: Activity() {
         val scroll=ScrollView(this).apply { isFillViewport=false; isVerticalScrollBarEnabled=false; clipToPadding=false }; catalogScroll=scroll
         val list=column(); scroll.addView(list); body.addView(scroll,lp(-1,0).apply { weight=1f })
         var restoringScroll=true
-        val displayed=if(localCatalog()) catalog.take(page*pageSize) else if(tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND) catalog else if(tab==0) catalog.filterNot { it.id in library.hidden() } else catalog.take(30)
+        val displayed=if(localCatalog()) catalog.take(page*pageSize)
+            else if(tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND) catalog
+            else if(tab==0) catalog.filterNot { it.id in library.hidden() } else catalog.take(30)
         if(displayed.isEmpty()) {
             if(!loading) {
                 message(list,when(tab) { 4 -> if(query.isBlank()) "输入关键词，用遥控器确认搜索" else "没有找到相关${library.contentType.label}，换个关键词试试"; 6 -> "在剧集详情中选择收藏，喜欢的剧就会出现在这里"; 7 -> "播放过的剧集会自动保存在这里"; 8 -> if(cloudAccount.signedIn) "手机端暂无预约，在手机红果 App 里预约的剧会出现在这里" else "登录红果账号后，这里会显示手机端的预约"; else -> "本页没有更多内容" })
@@ -2804,7 +2851,7 @@ class MainActivity: Activity() {
             appendRows(fresh)
         }, { problem ->
             loadingMore=false
-            if(requestTab==TAB_RECOMMEND && tab==TAB_RECOMMEND) {
+            if(requestTab==TAB_RECOMMEND && tab==requestTab) {
                 hasMore=false
                 gridLoadingRow?.let { gridList?.removeView(it) }
                 gridLoadingRow=null
@@ -3531,7 +3578,7 @@ class MainActivity: Activity() {
         // Detail is the last surface that can still surface a blocked row (deep links,
         // cached cards, related-series taps). Block it here so no path reaches a
         // filtered drama; the list surfaces already dropped it.
-        if(tab!=TAB_RECOMMEND && ContentFilter.blocked(series,library.filterPortrait,library.filterThemes)) {
+        if(tab!=TAB_RECOMMEND && tab!=TAB_AI_SERIES && ContentFilter.blocked(series,library.filterPortrait,library.filterThemes)) {
             tvTools.info("已过滤","《${series.title}》命中内容过滤设置（竖屏或题材），已在设置中关闭过滤后可查看。",catalogCards[series.id])
             return
         }
@@ -4008,9 +4055,7 @@ class MainActivity: Activity() {
             playerChannelNav=buildOverlayChannelNav(tab,playerChannelButtons,onSelect=::openChannelTab).apply {
                 visibility=View.GONE
             }
-            root.addView(playerChannelNav,FrameLayout.LayoutParams(-1,dp(42),Gravity.TOP).apply {
-                setMargins(dp(24),dp(16),dp(24),0)
-            })
+            root.addView(playerChannelNav,overlayChannelNavLayout())
             // Added last so the fast-forward hint floats above video, danmaku and HUD.
             speedHint=text("",15f,Color.argb(245,255,255,255)).apply {
                 gravity=Gravity.CENTER
@@ -6401,7 +6446,7 @@ class MainActivity: Activity() {
                             // A recommendation confirmed into the normal player keeps the
                             // feed's episode context: UP/DOWN switch episodes immediately.
                             // Other players retain UP as the channel-bar entry.
-                            if(panel && tab!=TAB_RECOMMEND) return super.dispatchKeyEvent(event)
+                            if(panel && tab!=TAB_RECOMMEND && tab!=TAB_AI_SERIES) return super.dispatchKeyEvent(event)
                             hidePlaybackOverlay(); skipEpisode(-1,event.eventTime)
                         }
                         KeyEvent.KEYCODE_DPAD_DOWN -> if(event.repeatCount==0 && !focusInside(playerChannelNav)) {
