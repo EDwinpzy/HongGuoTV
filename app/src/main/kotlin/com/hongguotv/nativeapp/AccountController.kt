@@ -215,6 +215,13 @@ class AccountController(
     val signedIn
         get() = credentials != null
 
+    /**
+     * Current account session for the official recommendation feed, or null when not
+     * signed in. The feed serves anonymous identities too, so callers must not treat
+     * null as a failure.
+     */
+    fun recommendationCredentials(): AccountCredentials? = credentials
+
     val accountLabel
         get() = profile?.nickname ?: if (signedIn) "红果账号" else "未登录"
 

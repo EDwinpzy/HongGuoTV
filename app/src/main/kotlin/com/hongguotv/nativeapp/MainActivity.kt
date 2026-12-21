@@ -34,6 +34,8 @@ import java.util.concurrent.Executors
 class MainActivity: Activity() {
     private companion object {
         const val TAB_RECOMMEND=10
+        /** Grid page of landscape AI series (multi-season AI dramas only). */
+        const val TAB_AI_SERIES=11
         const val RECOMMENDATION_PAGE_LOOKAHEAD=3
         /**
          * 2026-12-19: how many consecutive server pages may come back with NOTHING new
@@ -372,7 +374,7 @@ class MainActivity: Activity() {
     private var homeShort=emptyList<Series>()
     private var homeComic=emptyList<Series>()
     private var homeAi=emptyList<Series>()
-    private fun tabContentType(): ContentType = when(tab) { 1 -> ContentType.SHORT; 2 -> ContentType.COMIC; 3 -> ContentType.AI; else -> library.contentType }
+    private fun tabContentType(): ContentType = when(tab) { 1 -> ContentType.SHORT; 2 -> ContentType.COMIC; 3 -> ContentType.AI; TAB_AI_SERIES -> ContentType.AI; else -> library.contentType }
     private fun navFor(index: Int): View =
         nav.firstOrNull { it.tag?.toString()=="nav:$index" } ?: error("导航项不存在：$index")
     /** Channel tabs used outside the catalog (feed launch surface and player menu). */
@@ -399,6 +401,7 @@ class MainActivity: Activity() {
         listOf(
             0 to "首页",
             TAB_RECOMMEND to "推荐",
+            TAB_AI_SERIES to "AI系列",
             1 to "短剧",
             2 to "漫剧",
             3 to "AI剧",
@@ -460,6 +463,18 @@ class MainActivity: Activity() {
     private lateinit var tvTools: TvTools
     private lateinit var updater: AppUpdater
     private lateinit var cloudAccount: AccountController
+    /**
+     * Landscape AI series page. Built lazily on first visit so the feed session and
+     * its account cookie are taken from the account state at that moment; the
+     * recommendation feed serves anonymous identities as well, so a missing cookie
+     * is not an error.
+     */
+    private val aiSeriesCatalog by lazy {
+        AiSeriesCatalog(
+            RecommendationAiSeriesSource(repository.http, { cloudAccount.recommendationCredentials() ?: AccountCredentials("") }),
+            { id -> repository.related(id) },
+        )
+    }
     private lateinit var mediaSession: TvMediaSession
     private val sleepTimer=SleepTimer { android.os.SystemClock.elapsedRealtime() }
     private var sleepStopped=false
@@ -1041,7 +1056,7 @@ class MainActivity: Activity() {
     }
     /** Preview uses a deliberately non-standard D-pad map: left/right cycles the top tabs. */
     private fun switchPreviewChannel(direction: Int) {
-        val tabs=listOf(0,TAB_RECOMMEND,1,2,3,4,5,6,7,8,9)
+        val tabs=listOf(0,TAB_RECOMMEND,TAB_AI_SERIES,1,2,3,4,5,6,7,8,9)
         val current=tabs.indexOf(tab)
         if(current<0) return
         val target=(current+direction).coerceIn(0,tabs.lastIndex)
@@ -1056,6 +1071,11 @@ class MainActivity: Activity() {
         if(tab==1 || tab==2 || tab==3) tabTheme[tab]=themeSlug
         tab=next; val saved=tabState[next]; page=saved?.page ?: 1; catalog=filterItems(saved?.items ?: emptyList()); hasMore=saved?.hasMore ?: false; ranking=saved?.ranking; catalogFocus=tabFocus[next].orEmpty()
         if(next==1 || next==2 || next==3) themeSlug=tabTheme[next].orEmpty()
+        // Theme selection belongs to tabs 1/2/3 only. Leaving them used to keep the old
+        // slug alive, so another tab whose content type matches (the AI series page
+        // answers ContentType.AI) rendered the previous theme's snapshot as its own
+        // placeholder — and kept it on screen when its own fetch failed.
+        else themeSlug=""
         // Entering the search tab always starts fresh: keep history, drop query and results.
         if(next==4) { tvQuery=""; tvSuggests=emptyList(); tvResultQuery=""; catalog=emptyList(); hasMore=false; query="" }
         // Focus arrived on another nav button (D-pad left/right): the page switches under
@@ -1088,6 +1108,14 @@ class MainActivity: Activity() {
             tab==TAB_RECOMMEND || recommendationFeedMode || screen=="feed" -> {
                 android.util.Log.i("HongguoTV","Channel refreshed tab=$tab screen=$screen feed=true")
                 enterRecommendationFeed()
+            }
+            // AI series: a new server batch, so the refreshed page really differs.
+            tab==TAB_AI_SERIES -> {
+                android.util.Log.i("HongguoTV","Channel refreshed tab=$tab screen=$screen aiSeries=true")
+                aiSeriesCatalog.reset()
+                page=1; catalog=emptyList(); hasMore=false; ranking=null; catalogFocus=""
+                tabState.remove(tab); tabFocus.remove(tab)
+                showCatalog(load=true,focusNav=true)
             }
             // Settings has no fetched content: nothing to refresh.
             tab==9 -> return
@@ -2239,7 +2267,7 @@ class MainActivity: Activity() {
             // list — showing it while loading would look like the filter is not applied.
             // The theme's own persistent snapshot (7-day TTL) is fine to show, though:
             // switching themes renders it instantly while the refresh runs, same as 全部.
-            val cached=if(page==1 && themeSlug.isNotBlank()) library.cachedTheme(tabContentType(),themeSlug)
+            val cached=if(page==1 && themeSlug.isNotBlank() && (tab==1 || tab==2 || tab==3)) library.cachedTheme(tabContentType(),themeSlug)
                 else if((tab==0 || tab==1 || tab==2 || tab==3) && page==1 && themeSlug.isBlank()) library.cachedHome(tabContentType()) else null
             catalog=filterItems(cached?.items ?: emptyList()); hasMore=cached?.hasMore ?: false; ranking=null; homeFromCache=cached!=null
             // Theme mode: the in-memory session cache (10 min) already rendered the list
@@ -2270,6 +2298,7 @@ class MainActivity: Activity() {
         listOf(
             0 to "首页",
             TAB_RECOMMEND to "推荐",
+            TAB_AI_SERIES to "AI系列",
             1 to "短剧",
             2 to "漫剧",
             3 to "AI剧",
@@ -2428,7 +2457,7 @@ class MainActivity: Activity() {
             hasMore=catalog.size>page*pageSize
         }
         if(fetch) {
-            if(tab==0 || tab==1 || tab==2 || tab==3 || tab==TAB_RECOMMEND) catalogGrid(body,focusNav,focusType,loading=true)
+            if(tab==0 || tab==1 || tab==2 || tab==3 || tab==TAB_RECOMMEND || tab==TAB_AI_SERIES) catalogGrid(body,focusNav,focusType,loading=true)
             else {
                 // Board switch: focus the freshly selected board button while loading.
                 if(focusType) rankButtons[rankFocusBoard ?: library.rankBoard]?.requestFocus() ?: navFor(tab).requestFocus()
@@ -2443,6 +2472,11 @@ class MainActivity: Activity() {
                     0 -> Triple(repository.home(requestPage,ContentType.SHORT), repository.home(requestPage,ContentType.COMIC), repository.home(requestPage,ContentType.AI))
                     TAB_RECOMMEND -> Triple(
                         repository.recommendations(requestPage),
+                        CatalogPage(emptyList(),false),
+                        CatalogPage(emptyList(),false),
+                    )
+                    TAB_AI_SERIES -> Triple(
+                        aiSeriesCatalog.page(requestPage),
                         CatalogPage(emptyList(),false),
                         CatalogPage(emptyList(),false),
                     )
@@ -2511,6 +2545,9 @@ class MainActivity: Activity() {
                 } else {
                     val result=if(requestTab==1) shortResult else if(requestTab==2) comicResult else if(requestTab==3) aiResult else if(requestTab==5) aiResult else shortResult
                     catalog=result.items; hasMore=result.hasMore; ranking=result.ranking
+                    // AI series is a recommendation surface: a drama the user hid must
+                    // not come back here either.
+                    if(requestTab==TAB_AI_SERIES) catalog=catalog.filterNot { it.id in library.hidden() }
                     val keepNav=nav.any { it.hasFocus() }; val keepType=rankButtons.values.any { it.hasFocus() } || rankFocusBoard!=null
                     // Theme switch: focus is sitting on a theme button (the bar lives above
                     // the body, so it survives this rebuild) — keep it there, never push
@@ -2532,7 +2569,7 @@ class MainActivity: Activity() {
                     page=1; catalogFocus=""
                     Toast.makeText(this,"搜索结果已过期，已回到第 1 页刷新",Toast.LENGTH_LONG).show()
                     showCatalog(true)
-                } else if((requestTab in 1..5 || requestTab==TAB_RECOMMEND) && catalog.isNotEmpty()) {
+                } else if((requestTab in 1..5 || requestTab==TAB_RECOMMEND || requestTab==TAB_AI_SERIES) && catalog.isNotEmpty()) {
                     // Keep the cached grid on screen: a failed background refresh must
                     // not erase content that is already usable.
                     val keepNav=nav.any { it.hasFocus() }
@@ -2563,16 +2600,19 @@ class MainActivity: Activity() {
             body.addView(heading)
         }
         // Infinite grids append pages in place, so their scroll key ignores the page number.
-        catalogPageKey=if(tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND || localCatalog()) "$tab:${collection.orEmpty()}:$themeSlug:$query" else "$tab:${collection.orEmpty()}:$page:$query"
+        catalogPageKey=if(tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND || tab==TAB_AI_SERIES || localCatalog()) "$tab:${collection.orEmpty()}:$themeSlug:$query" else "$tab:${collection.orEmpty()}:$page:$query"
         val preview=SeriesPreview(this); selectionPreview=preview
         preview.visibility=View.GONE
         val scroll=ScrollView(this).apply { isFillViewport=false; isVerticalScrollBarEnabled=false; clipToPadding=false }; catalogScroll=scroll
         val list=column(); scroll.addView(list); body.addView(scroll,lp(-1,0).apply { weight=1f })
         var restoringScroll=true
-        val displayed=if(localCatalog()) catalog.take(page*pageSize) else if(tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND) catalog else if(tab==0) catalog.filterNot { it.id in library.hidden() } else catalog.take(30)
+        val displayed=if(localCatalog()) catalog.take(page*pageSize)
+            else if(tab==TAB_AI_SERIES) catalog.filterNot { it.id in library.hidden() }
+            else if(tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND) catalog
+            else if(tab==0) catalog.filterNot { it.id in library.hidden() } else catalog.take(30)
         if(displayed.isEmpty()) {
             if(!loading) {
-                message(list,when(tab) { 4 -> if(query.isBlank()) "输入关键词，用遥控器确认搜索" else "没有找到相关${library.contentType.label}，换个关键词试试"; 6 -> "在剧集详情中选择收藏，喜欢的剧就会出现在这里"; 7 -> "播放过的剧集会自动保存在这里"; 8 -> if(cloudAccount.signedIn) "手机端暂无预约，在手机红果 App 里预约的剧会出现在这里" else "登录红果账号后，这里会显示手机端的预约"; else -> "本页没有更多内容" })
+                message(list,when(tab) { 4 -> if(query.isBlank()) "输入关键词，用遥控器确认搜索" else "没有找到相关${library.contentType.label}，换个关键词试试"; 6 -> "在剧集详情中选择收藏，喜欢的剧就会出现在这里"; 7 -> "播放过的剧集会自动保存在这里"; 8 -> if(cloudAccount.signedIn) "手机端暂无预约，在手机红果 App 里预约的剧会出现在这里" else "登录红果账号后，这里会显示手机端的预约"; TAB_AI_SERIES -> "这一批没有横屏的 AI 系列剧 · 按确认刷新换一批"; else -> "本页没有更多内容" })
                 if(tab==0 && page>1) addButton(list,"上一页") { page--; showCatalog(!localCatalog()) }
                 if(tab==0 && hasMore) addButton(list,"下一页") { page++; showCatalog(!localCatalog()) }
             }
@@ -2584,7 +2624,7 @@ class MainActivity: Activity() {
         }
         val cards=mutableListOf<View>(); val count=7; val gap=dp(14); val width=((resources.displayMetrics.widthPixels*.92f-gap*(count-1))/count).toInt()
         // Infinite grids (short/comic/ai/ranking tabs + local lists) append pages as focus reaches the last row.
-        val infiniteScroll=tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND || localCatalog()
+        val infiniteScroll=tab==1 || tab==2 || tab==3 || tab==5 || tab==TAB_RECOMMEND || tab==TAB_AI_SERIES || localCatalog()
         val flatIndex=mutableMapOf<View,Int>()
         // Register the grid geometry so loadMore can append rows incrementally (no rebuild).
         if(infiniteScroll) {
@@ -2716,7 +2756,11 @@ class MainActivity: Activity() {
             if(focused) { catalogFocus=item.id; loadCover(image,item.cover); preview.show(item,selectionStatus(item));
                 // Prefetch trigger: fire one row early (when focus enters the second-to-last
                 // row), so the next page is usually in hand before focus reaches the bottom.
-                if(infiniteScroll && hasMore && (flatIndex[card] ?: 0)+count*2>=cards.size) loadMore()
+                // The AI series page is the exception: one page costs a 10-12s server walk
+                // and yields only a handful of rows, so the early trigger would fire on the
+                // very first focus. It waits until focus actually reaches the last row.
+                if(infiniteScroll && hasMore &&
+                    (flatIndex[card] ?: 0)+(if(tab==TAB_AI_SERIES) count else count*2)>=cards.size) loadMore()
                 // Row-aligned scrolling: the focused row lands at the top of the viewport
                 // (same view as the first row on entry), so the previous row never peeks
                 // partially under the preview bar. Rows already fully visible stay put.
@@ -2770,6 +2814,7 @@ class MainActivity: Activity() {
         work({
             val loaded=when(requestTab) {
                 TAB_RECOMMEND -> repository.recommendations(nextPage)
+                TAB_AI_SERIES -> aiSeriesCatalog.page(nextPage)
                 1 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.SHORT,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.SHORT)
                 2 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.COMIC,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.COMIC)
                 3 -> if(requestThemeObj!=null) repository.themeCatalog(ContentType.AI,requestThemeObj,nextPage) else repository.home(nextPage,ContentType.AI)
@@ -2797,14 +2842,14 @@ class MainActivity: Activity() {
             }
             // Deduplicate against what is already on screen, then append.
             val known=catalog.map { it.id }.toHashSet()
-            val fresh=result.items.filterNot { it.id in known }
+            val fresh=result.items.filterNot { it.id in known || (requestTab==TAB_AI_SERIES && it.id in library.hidden()) }
             // A page that adds nothing new must end the scroll: appending nothing re-triggers
             // focus-driven loading and the grid jitters forever.
             catalog=catalog+fresh; hasMore=result.hasMore && fresh.isNotEmpty(); page=nextPage
             appendRows(fresh)
         }, { problem ->
             loadingMore=false
-            if(requestTab==TAB_RECOMMEND && tab==TAB_RECOMMEND) {
+            if((requestTab==TAB_RECOMMEND || requestTab==TAB_AI_SERIES) && tab==requestTab) {
                 hasMore=false
                 gridLoadingRow?.let { gridList?.removeView(it) }
                 gridLoadingRow=null
@@ -2915,7 +2960,7 @@ class MainActivity: Activity() {
         if(screen!="catalog") return
         val home=homeScreen
         if(home!=null) { home.updateShelves(homeShelves(),requestFocus=true); home.refreshSelection(); return }
-        if(removed && (localCatalog() || tab==0 || tab==TAB_RECOMMEND)) {
+        if(removed && (localCatalog() || tab==0 || tab==TAB_RECOMMEND || tab==TAB_AI_SERIES)) {
             val oldIds=catalogCards.keys.toList(); val index=oldIds.indexOf(changedId).coerceAtLeast(0)
             if(localCatalog()) {
                 // Local lists are one infinite grid now: reload the in-memory list and
@@ -2975,7 +3020,7 @@ class MainActivity: Activity() {
         val labels=mutableListOf(if(library.progress(series.id)!=null) "继续观看" else "直接播放",
             if(library.favorite(series.id)) "取消收藏" else "收藏这部剧",
             if(library.queued(series.id)) "移出稍后看" else "加入稍后看","查看剧集详情")
-        if(tab==0 || tab==1 || tab==2 || tab==3 || tab==TAB_RECOMMEND) labels+="不在推荐中显示"
+        if(tab==0 || tab==1 || tab==2 || tab==3 || tab==TAB_RECOMMEND || tab==TAB_AI_SERIES) labels+="不在推荐中显示"
         if(tab==7) labels+="管理观看记录"
         tvTools.choose(series.title,labels,anchor,{ choice ->
             when(choice) {
@@ -6272,12 +6317,14 @@ class MainActivity: Activity() {
                     themeButtons[themeSlug]?.requestFocus() ?: navFor(tab).requestFocus()
                 } else navFor(tab).requestFocus()
             }
-            else if(tab==6 || tab==7 || tab==8 || tab==9) {
+            else if(tab==6 || tab==7 || tab==8 || tab==9 || tab==TAB_AI_SERIES) {
                 // Card/settings pages: one back press does both — snap the page back to
                 // the top and move focus up to the nav bar tab. scrollTo (not smooth)
                 // so long lists jump instantly; the saved scroll position is cleared so
                 // a later grid rebuild (tab switch / loadMore) does not restore the
-                // deep scroll offset again.
+                // deep scroll offset again. The AI series page belongs here too: one
+                // page costs a 10-12s server walk, so a stray back press on a card
+                // must park focus on the nav instead of dropping the whole page.
                 catalogScroll?.scrollTo(0,0); settingsScroll?.scrollTo(0,0)
                 scrollPositions.remove(catalogPageKey)
                 catalogFocus=catalog.firstOrNull()?.id.orEmpty()
@@ -6437,7 +6484,7 @@ class MainActivity: Activity() {
                     "feed" -> enterRecommendationFeed()
                     "player" -> playEpisode(episodeIndex,startPosition,autoplay=false)
                     "detail" -> if(detail!=null) showDetail(false) else pendingDetail?.let { openDetail(it,resume=false,autoplay=false) } ?: showCatalog()
-                    else -> showCatalog(load=!localCatalog() && catalog.isEmpty() && (tab<=3 || tab==5 || tab==TAB_RECOMMEND))
+                    else -> showCatalog(load=!localCatalog() && catalog.isEmpty() && (tab<=3 || tab==5 || tab==TAB_RECOMMEND || tab==TAB_AI_SERIES))
                 }
             } else {
                 val waiting=deferredWork; deferredWork=null; waiting?.apply?.invoke()
