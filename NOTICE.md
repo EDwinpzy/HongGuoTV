@@ -7,6 +7,7 @@
 1. **fyworld/hongguoTV**（GPL-3.0-only）
    - https://github.com/fyworld/hongguoTV
    - 本仓库以 `kotlin-v1.0.47` 标签（提交 `8430550`）的 `app/`、`core/` 和 Gradle 工程为基础，保留其 GPL 许可与上游归属。
+   - v1.1.68 参考提交 `9a54bbbe` 更新播放请求配置，并参考 `2dd5d761` 适配网页搜索 HTTP 444 时的应用搜索、分季卡片和翻页。沿用本项目的请求与卡片解析实现。
 2. **N3urda/hongguoTV**（GPL-3.0）
    - https://github.com/N3urda/hongguoTV
    - 为上述上游提供 TV 工程骨架、焦点导航、卡片布局和内容接口基础。
