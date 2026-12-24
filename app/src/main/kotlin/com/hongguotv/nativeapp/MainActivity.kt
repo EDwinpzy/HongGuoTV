@@ -51,6 +51,7 @@ class MainActivity: Activity() {
         const val PREFETCH_RECOMMEND_BUFFER_MS=4_000L
         const val PREFETCH_BUFFER_PAUSE_MS=15_000L
         const val PLAYER_CONTROLS_AUTO_HIDE_MS=4_000L
+        const val HANDOFF_FRAME_TIMEOUT_MS=4_000L
         const val SPEED_HINT_RESTORE_MS=1_400L
         const val DANMAKU_EMPTY_PAGE_RETRIES=3
         const val SILENT_RECOVERY_COOLDOWN_MS=15_000L
@@ -493,6 +494,9 @@ class MainActivity: Activity() {
     private var skipIntroSuppressed=false
     private var playerView: PlayerView?=null
     private var playbackPoster: ImageView?=null
+    private var handoffFrame: PlayerView?=null
+    private var handoffFrameTimeout: Runnable?=null
+    private var handoffFrameHeldAt=0L
     private var danmakuOverlay: DanmakuOverlay?=null
     private var danmakuJob: java.util.concurrent.Future<*>?=null
     @Volatile private var danmakuDurationMs=0L
@@ -1498,7 +1502,6 @@ class MainActivity: Activity() {
         // null to every pending handoff, so the press that needed the prefetch most
         // destroyed it (keyMs 2926-4328). A press only ever drops its OWN stale read.
         if(key!=null && key !in preparedEpisodes && key !in pendingRecommendations) cancelRecommendationStreamForKey(key)
-        if(key !in preparedEpisodes) playbackSpinner?.visibility=View.VISIBLE
         android.util.Log.i("HongguoTV","Recommendation requested index=$index cached=${key in preparedEpisodes}")
         if(cached!=null) {
             checkRecommendationStream(cached,index)
@@ -2252,7 +2255,6 @@ class MainActivity: Activity() {
                 // key time, otherwise the measured switch latency reports -1.
                 recommendationNavigation.select(target,keyTime)
                 recommendationFeedPendingDirection=direction
-                playbackSpinner?.visibility=View.VISIBLE
                 loadNextRecommendationFeedPage()
                 return true
             }
@@ -4135,7 +4137,7 @@ class MainActivity: Activity() {
         val fastHotPreview=(hot!=null || adopt!=null) && hotPreview
         if(reuse) {
             hidePlaybackOverlay()
-            playbackSpinner?.visibility=if(prefetched==null) View.VISIBLE else View.GONE
+            playbackSpinner?.visibility=View.GONE
         }
         else { hidePlaybackOverlay(); playbackSpinner?.visibility=View.VISIBLE }
         if(fastHotPreview) {
@@ -4224,27 +4226,68 @@ class MainActivity: Activity() {
                         oldStandby?.let(::releasePreview)
                     }
                 }
-                if(recommendationFeedMode && previewReuseEnabled && previousStream!=null &&
-                    oldPlayer!=null && oldView!=null &&
-                    oldPlayer.playbackState!=Player.STATE_IDLE &&
-                    oldView.tag==PlaybackSurfaceKind.TEXTURE_VIEW) {
-                    val ready=oldPlayer.playbackState==Player.STATE_READY
-                    val parked=EpisodeStandby(
-                        previousStream.opened.video,
-                        oldView,
-                        oldPlayer,
-                        oldPlayer.currentPosition,
-                        ready,
+                // The adopted decoder has not rendered yet and its view sits below the
+                // active one, so hiding the active view now would expose a black frame.
+                // Keep it on top until the new frame is committed (showFirstFrame()).
+                val held=oldView?.takeIf {
+                    adopt!=null && handoffFrame==null && root.indexOfChild(it)>root.indexOfChild(target.view)
+                }
+                if(adopt!=null) {
+                    // 2026-12-25: name the reason whenever an adopted standby does NOT keep the
+                    // outgoing frame on top; that is exactly the case that shows black.
+                    android.util.Log.i(
+                        "HongguoTV",
+                        "Handoff frame ${if(held!=null) "held" else "skipped"} episode=${episodeIndex+1} " +
+                            "oldIndex=${oldView?.let { root.indexOfChild(it) } ?: -1} " +
+                            "newIndex=${root.indexOfChild(target.view)} holding=${handoffFrame!=null}",
                     )
-                    if(ready) {
-                        oldView.visibility=View.GONE
-                        previousPreview=parked
-                        oldPlayer.addListener(parked)
-                    } else {
-                        parkRecyclableStandby(parked)
+                }
+                if(held!=null) {
+                    oldPlayer?.playWhenReady=false
+                    retiringPlayers.add(held to oldPlayer)
+                    handoffFrame=held
+                    handoffFrameHeldAt=android.os.SystemClock.elapsedRealtime()
+                }
+                // 2026-12-25: a rapid second press keeps the frame the previous switch was
+                // already holding, so the safety timeout must restart for EVERY switch that
+                // runs while a frame is held - not only an adopt. Otherwise an earlier
+                // press's timeout expires while the newest source is still resolving and
+                // exposes black again.
+                if(handoffFrame!=null) {
+                    val frame=handoffFrame!!
+                    handoffFrameTimeout?.let { main.removeCallbacks(it) }
+                    val timeout=Runnable {
+                        if(handoffFrame===frame) {
+                            clearHandoffFrame()
+                            drainRetiringPlayers()
+                        }
                     }
-                } else {
-                    retirePlayer(oldView,oldPlayer)
+                    handoffFrameTimeout=timeout
+                    main.postDelayed(timeout,HANDOFF_FRAME_TIMEOUT_MS)
+                }
+                when {
+                    held!=null -> Unit
+                    recommendationFeedMode && previewReuseEnabled && previousStream!=null &&
+                        oldPlayer!=null && oldView!=null &&
+                        oldPlayer.playbackState!=Player.STATE_IDLE &&
+                        oldView.tag==PlaybackSurfaceKind.TEXTURE_VIEW -> {
+                        val ready=oldPlayer.playbackState==Player.STATE_READY
+                        val parked=EpisodeStandby(
+                            previousStream.opened.video,
+                            oldView,
+                            oldPlayer,
+                            oldPlayer.currentPosition,
+                            ready,
+                        )
+                        if(ready) {
+                            oldView.visibility=View.GONE
+                            previousPreview=parked
+                            oldPlayer.addListener(parked)
+                        } else {
+                            parkRecyclableStandby(parked)
+                        }
+                    }
+                    else -> retirePlayer(oldView,oldPlayer)
                 }
                 target.activate(frameResizeMode())
                 player=target.player
@@ -4480,6 +4523,10 @@ class MainActivity: Activity() {
                                 // A stale callback (the user already pressed again) must
                                 // not touch the newer switch's state.
                                 if(!released) return@Runnable
+                                // 2026-12-25: a newer press may still be waiting for its own
+                                // first frame. Clearing the frame it is holding on top would
+                                // expose black again, so only the newest switch may release it.
+                                if(request==playbackRequest) clearHandoffFrame()
                                 main.post {
                                     if(active() && recommendationFeedMode) {
                                         prefetchRecommendationFeedStream()
@@ -4508,10 +4555,16 @@ class MainActivity: Activity() {
                                 root.viewTreeObserver.registerFrameCommitCallback(report)
                                 root.invalidate()
                             } else root.postOnAnimation(report)
-                        } else if(hot!=null || adopt!=null) {
-                            (hot ?: adopt)!!.view.postOnAnimation {
+                        } else if(hot!=null || adopt!=null || handoffFrame!=null) {
+                            root.postOnAnimation {
                                 main.post {
-                                    drainRetiringPlayers()
+                                    // 2026-12-25: same guard as the feed branch. A rapid second
+                                    // press must keep the frame it is holding until ITS source
+                                    // has rendered; this older callback must not drop it.
+                                    if(request==playbackRequest) {
+                                        clearHandoffFrame()
+                                        drainRetiringPlayers()
+                                    }
                                     if(screen=="player" && !recommendationFeedMode) prefetchAhead()
                                 }
                             }
@@ -4758,10 +4811,23 @@ class MainActivity: Activity() {
         old?.playWhenReady=false
         if(view!=null || old!=null) retiringPlayers.add(view to old)
     }
+    private fun clearHandoffFrame() {
+        val view=handoffFrame ?: return
+        handoffFrame=null
+        handoffFrameTimeout?.let { main.removeCallbacks(it) }
+        handoffFrameTimeout=null
+        view.visibility=View.GONE
+        android.util.Log.i(
+            "HongguoTV",
+            "Handoff frame released heldMs=${android.os.SystemClock.elapsedRealtime()-handoffFrameHeldAt}",
+        )
+    }
     private fun drainRetiringPlayers() {
         if(retiringPlayers.isEmpty()) return
-        val batch=retiringPlayers.toList()
-        retiringPlayers.clear()
+        val held=handoffFrame
+        val batch=retiringPlayers.filter { held==null || it.first!==held }
+        if(batch.isEmpty()) return
+        retiringPlayers.removeAll(batch)
         for((view,old) in batch) {
             view?.player=null
             view?.let { root.removeView(it) }
@@ -6360,6 +6426,7 @@ class MainActivity: Activity() {
         previewCommitFailsafe=null
         if(!keepRightHold) cancelRightHold()
         else clearSpeedHint()
+        clearHandoffFrame()
         drainRetiringPlayers()
         cancelRecovery()
         if(!keepFeedCache) cancelPrefetch()
@@ -6508,6 +6575,15 @@ class MainActivity: Activity() {
         }
         if(screen=="player") {
             val key=event.keyCode
+            // 2026-12-25: device verification must be able to tell a real remote press from an
+            // ADB-injected one (`input keyevent` reports deviceId -1).
+            if(event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0 &&
+                key in listOf(KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                android.util.Log.i(
+                    "HongguoTV",
+                    "Key ${KeyEvent.keyCodeToString(key)} deviceId=${event.deviceId} feed=$recommendationFeedMode",
+                )
+            }
             if(key==KeyEvent.KEYCODE_BACK) { if(event.action==KeyEvent.ACTION_UP) goBack(); return true }
             // A RIGHT hold must always settle on release, even when playback failed or
             // the preview feed took over while the key was down: otherwise 2x sticks.
