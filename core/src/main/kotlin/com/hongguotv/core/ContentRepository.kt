@@ -145,6 +145,7 @@ class ContentRepository(
         for (attempt in 1..5) {
             try { return textOnce(url, headers, callTimeoutMs) }
             catch (e: IOException) {
+                if (e is WebSearchUnavailable) throw e
                 lastError = e
                 val transient = e.message?.contains("HTTP 4") == true || e.message?.contains("HTTP 5") == true
                 if (!transient || attempt == 5) throw e
@@ -160,6 +161,9 @@ class ContentRepository(
         val call = http.newCall(builder.build())
         if (callTimeoutMs != null) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
         return RequestScope.execute(call) { response ->
+            if (response.code == 444 && call.request().url.encodedPath == "/api/search/result") {
+                throw WebSearchUnavailable()
+            }
             if (!response.isSuccessful) throw IOException("内容请求失败（HTTP ${response.code}）")
             val body = response.body ?: throw IOException("内容响应为空")
             if (body.contentLength() > 16*1024*1024) throw IOException("内容响应过大")
@@ -450,7 +454,7 @@ class ContentRepository(
         val searchPages = 3
         val first = (0 until searchPages).map { offset ->
             val searchPage = (page - 1) * searchPages + 1 + offset
-            runCatching { searchResult(keyword, searchPage) }
+            runCatching { searchResult(keyword, searchPage, type) }
                 .getOrNull()?.let { data ->
                     val rows = data.optJSONArray("searchList") ?: return@let null
                     rows.objects()
@@ -506,17 +510,27 @@ class ContentRepository(
      * used to embed, so card() parses rows unchanged. The endpoint serves real
      * pagination (10 rows/page, hasMore + totalPages fields).
      */
-    private fun searchResult(keyword: String, page: Int): JSONObject {
+    private class WebSearchUnavailable : IOException("网页搜索暂不可用")
+    private val appSearch by lazy { AppSearch(http, playbackSession, clock) }
+
+    private fun searchResult(keyword: String, page: Int, type: ContentType): JSONObject {
+        // Keep all subsequent pages on the same backend and its own cursor.
+        if (page > 1) appSearch.next(keyword, type, page)?.let { return it }
         val encoded = appApi.urlEscape(keyword)
-        val body = text("$site/api/search/result?query=$encoded&page=$page", mapOf(
-            "User-Agent" to webUa, "Referer" to "$site/", "Accept" to "application/json", "Accept-Language" to "zh-CN,zh;q=0.9"))
-        return JSONObject(body)
+        return try {
+            val body = text("$site/api/search/result?query=$encoded&page=$page", mapOf(
+                "User-Agent" to webUa, "Referer" to "$site/", "Accept" to "application/json", "Accept-Language" to "zh-CN,zh;q=0.9"))
+            JSONObject(body).also { if (page == 1) appSearch.clear(keyword, type) }
+        } catch (_: WebSearchUnavailable) {
+            if (page != 1) throw SearchSessionExpiredException()
+            appSearch.first(keyword, type)
+        }
     }
 
     fun search(keyword: String, page: Int = 1, type: ContentType = ContentType.SHORT): CatalogPage {
         require(keyword.isNotBlank() && keyword.length<=80 && page in 1..100)
         // The website search does not constrain content type; use it for both.
-        val data = searchResult(keyword, page)
+        val data = searchResult(keyword, page, type)
         val rows = data.optJSONArray("searchList") ?: throw IOException("搜索数据结构已变化")
         val items = valid(rows.objects().map(::card))
         return CatalogPage(items, items.isNotEmpty() && data.optBoolean("hasMore", false) && page < 100)
@@ -569,7 +583,7 @@ class ContentRepository(
             names.isFailure -> "红果名称检索暂不可用，结果可能缺少部分剧集，可重试"
             else -> ""
         }
-        return CatalogPage(sorted, sorted.isNotEmpty(), null, warning)
+        return CatalogPage(sorted, sorted.isNotEmpty() && pageResult.getOrNull()?.hasMore == true, null, warning)
     }
 
     /** Name-search dramas from the suggestion endpoint (mirrors fetchHongguoSearchNames, count=50). */

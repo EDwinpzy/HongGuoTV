@@ -39,6 +39,30 @@ class MultiVideoModelRotationTest {
             routes = PlaybackRoutes { 0L }, sleep = {})
 
     @Test
+    fun foregroundAndPrefetchUseTheCurrentPlaybackVersionWithoutChangingTheSession() {
+        val session = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }
+        val requests = mutableListOf<Request>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request
+            respond(request, tabModel())
+        }.build()
+        val original = session.profile(http).values.toMap()
+        for (speculative in listOf(false, true)) {
+            val stream = source(http, session).stream("123", 1080, ContentType.SHORT, speculative = speculative)
+            assertEquals("https://example.test/video", stream.url)
+            val url = requests.single().url
+            assertEquals(MultiVideoModelStreamSource.TAB_PATH, url.encodedPath)
+            assertEquals("7.4.7.32", url.queryParameter("version_name"))
+            for (key in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player")) {
+                assertEquals("74732", url.queryParameter(key))
+            }
+            assertEquals(original, session.profile(http).values)
+            requests.clear()
+        }
+    }
+
+    @Test
     fun twoConsecutiveEmptyRoundsRotateIdentityOnceAndTagSubsequentFailures() {
         val registrations = AtomicInteger()
         val session = PlaybackDeviceSession { registrations.incrementAndGet(); DeviceRegister.Registered("333", "444") }

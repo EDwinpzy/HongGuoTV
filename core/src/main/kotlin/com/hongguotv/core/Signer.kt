@@ -293,8 +293,8 @@ internal class Signer(
     private fun medusaV5(url: String, body: ByteArray?, ts: Int, who: Map<String, String>): String {
         val query = sm3(url.substringAfter('?').toByteArray(Charsets.UTF_8))
         val f13 = hashF13(query, body?.let { digest("MD5", it) } ?: ByteArray(16), ts)
-        val flags = hex("4480000000000000")
         val version = who.getValue("version_name")
+        val flags = V5Constants.flags(version)
         // 补齐设备信封中截至字段 38 的 36 个已观测字段。
         // 这组字段在 2026-11-25 实测中恢复了空响应；尚未逐项证明每个字段都必需。
         val brand = who["device_brand"]?.takeIf { it.isNotEmpty() } ?: "HONOR"
@@ -331,7 +331,7 @@ internal class Signer(
             f(15, proto(f(1, 305, "sint"), f(2, 4, "sint"), f(3, 694367, "sint"),
                 f(5, 1621072674, "sint"))),
             f(16, deviceToken),
-            f(17, ts, "sint"), f(20, "none"), f(21, V5Constants.field21, "sint"), f(23, env),
+            f(17, ts, "sint"), f(20, "none"), f(21, V5Constants.field21(version), "sint"), f(23, env),
             f(24, """{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}"""),
         )
         val nonce = rand()

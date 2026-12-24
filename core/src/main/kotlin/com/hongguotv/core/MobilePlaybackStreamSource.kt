@@ -16,13 +16,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Current App playback channel (upstream N3urda 0.16.14).
+ * App playback channel (N3urda 0.16.14, playback profile updated to 7.4.7.32).
  *
  * 2026-11-23: the server started answering HTTP 200 + 0 bytes to both the
  * retired `/novel/player/multi_video_model/v1` flow and the previous v5
  * `player/v1` request. The upstream same-request A/B isolated the wire
- * difference to Medusa field 21 (377 -> 312) together with the current
- * 7.4.5.32 App profile. The primary request now posts the gzip model body to
+ * difference to Medusa field 21 (377 -> 312) together with the then-current
+ * 7.4.5.32 App profile. The primary request posts the gzip model body to
  * `reading.snssdk.com/novel/player/multi_video_model/preload/v1`; an empty
  * answer falls back to the same-identity `video_tab` GET, and a model that
  * only carries ByteVC2 uses the App-provided `fallback_api` codec negotiation.
@@ -386,10 +386,10 @@ internal class MobilePlaybackStreamSource(
         linkedMapOf(
             "aid" to "8662",
             "app_name" to "novelread",
-            "version_code" to "74532",
-            "version_name" to "7.4.5.32",
-            "update_version_code" to "74532",
-            "manifest_version_code" to "74532",
+            "version_code" to V5Constants.playbackCode,
+            "version_name" to V5Constants.playbackVersion,
+            "update_version_code" to V5Constants.playbackCode,
+            "manifest_version_code" to V5Constants.playbackCode,
             "os" to "android",
             "ssmix" to "a",
             "channel" to "update_64",
