@@ -49,8 +49,12 @@ class MobilePlaybackStreamSourceTest {
         val get = requests[1]
         assertEquals("reading.snssdk.com", post.url.host)
         assertEquals("/novel/player/multi_video_model/preload/v1", post.url.encodedPath)
-        assertEquals("74532", post.url.queryParameter("version_code"))
-        assertEquals("7.4.5.32", post.url.queryParameter("version_name"))
+        for (request in requests) {
+            assertEquals("7.4.7.32", request.url.queryParameter("version_name"))
+            for (key in listOf("version_code", "update_version_code", "manifest_version_code")) {
+                assertEquals("74732", request.url.queryParameter(key))
+            }
+        }
         assertEquals("25053RT47C", post.url.queryParameter("device_type"))
         assertEquals("update_64", post.url.queryParameter("channel"))
         val gzip = Buffer().also { post.body!!.writeTo(it) }.readByteArray()

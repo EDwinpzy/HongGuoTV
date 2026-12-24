@@ -35,7 +35,7 @@ class SourceUnavailableLiveProbeTest {
         }.distinct()
         for (id in candidates) {
             try {
-                val tiers = repository.playbackTiers(id, 1080, ContentType.SHORT)
+                val tiers = repository.playbackTiers(id, 1080, ContentType.SHORT, seriesId = series)
                 println(
                     "SOURCE id=$id OK tiers=${tiers.size} " +
                         tiers.joinToString { "${it.quality}/${it.codec}" },
@@ -46,13 +46,14 @@ class SourceUnavailableLiveProbeTest {
                         .header("Range", "bytes=0-131071")
                         .build()
                     http.newCall(media).execute().use { response ->
-                        val bytes = response.body?.bytes()?.size ?: 0
+                        val head = response.peekBody(131072L).bytes()
                         println(
-                            "SOURCE media HTTP ${response.code} bytes=$bytes " +
+                            "SOURCE media HTTP ${response.code} bytes=${head.size} " +
                                 "codec=${tier.codec}",
                         )
                         assertTrue("target media failed: HTTP ${response.code}", response.isSuccessful)
-                        assertTrue("target media returned no bytes", bytes > 0)
+                        assertTrue("target did not return an MP4 header",
+                            head.size >= 12 && String(head, 4, 4, Charsets.US_ASCII) == "ftyp")
                     }
                 }
             } catch (error: Exception) {
@@ -60,6 +61,7 @@ class SourceUnavailableLiveProbeTest {
                     "SOURCE id=$id FAIL ${error.javaClass.simpleName}: " +
                         error.message?.take(180),
                 )
+                if (id == target) throw error
             }
         }
     }

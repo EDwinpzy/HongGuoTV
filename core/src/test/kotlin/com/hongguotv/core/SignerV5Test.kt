@@ -8,9 +8,11 @@ import org.junit.Test
 
 /** Vectors derived independently from the v04.10.03 SDK carrier and digest. */
 class SignerV5Test {
-    @Test fun playbackWireField21MatchesCurrentAppProtocol() {
-        // 2026-11-23 live A/B: 377 produced HTTP 200 + 0B; 312 restored the model.
-        assertEquals(312, V5Constants.field21)
+    @Test fun playbackAndDetailKeepTheirOwnWireVersions() {
+        assertEquals(369, V5Constants.field21("7.4.7.32"))
+        assertEquals("0000000000000000", V5Constants.flags("7.4.7.32").hex())
+        assertEquals(312, V5Constants.field21("7.4.5.32"))
+        assertEquals("4480000000000000", V5Constants.flags("7.4.5.32").hex())
     }
 
     @Test fun matchesCarrierVectorAtEachTimestampClass() {

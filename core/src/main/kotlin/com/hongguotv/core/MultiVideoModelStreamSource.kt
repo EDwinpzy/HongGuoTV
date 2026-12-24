@@ -353,9 +353,9 @@ internal class MultiVideoModelStreamSource(
         val values = linkedMapOf<String, String>().apply {
             putAll(identity.values)
             for (key in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player")) {
-                put(key, "73932")
+                put(key, V5Constants.playbackCode)
             }
-            put("version_name", "7.3.9.32")
+            put("version_name", V5Constants.playbackVersion)
         }
         val extra = mapOf(
             "video_id" to id, "video_id_type" to "0", "device_level" to "1",
