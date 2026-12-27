@@ -40,7 +40,7 @@ internal class DanmakuRepository(
     private val transport: AppApiTransport,
     private val signer: DanmakuSigner = DanmakuSigner(),
 ) {
-    private companion object {
+    internal companion object {
         /** Server-side campaign comments injected at offset 0 of every episode. */
         val PROMO_TEXTS = setOf(
             "参与弹幕活动，替TA发声！",
@@ -308,6 +308,11 @@ internal class DanmakuRepository(
             "[仓鼠]" to "🐹",
             "[老鼠]" to "🐭",
         )
+
+        /** 平台表情码 → Unicode emoji；无 '[' 时直接返回原文。 */
+        fun mapEmoticons(text: String): String =
+            if (!text.contains('[')) text
+            else EMOTICON_MAP.entries.fold(text) { acc, (code, emoji) -> acc.replace(code, emoji) }
     }
     /**
      * Fetch one window. [startOffsetMs] starts at 0 and follows
@@ -372,9 +377,7 @@ internal class DanmakuRepository(
                 val timeMs = comment.optJSONObject("expand")?.str("offset_time")?.toLongOrNull() ?: return@mapNotNull null
                 // 平台表情码转 Unicode emoji（官方 App 渲染为贴图，TV 端无贴图资源）。
                 // 无 '[' 的文本直接跳过（绝大多数弹幕不含表情码，省 250 次扫描）。
-                val mapped = if (textContent.contains('['))
-                    EMOTICON_MAP.entries.fold(textContent) { acc, (code, emoji) -> acc.replace(code, emoji) }
-                else textContent
+                val mapped = mapEmoticons(textContent)
                 DanmakuItem(id, timeMs, mapped)
             }
             val responseData = data.optJSONObject("data")
