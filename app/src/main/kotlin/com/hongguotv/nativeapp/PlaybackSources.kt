@@ -72,6 +72,21 @@ internal fun playbackSurfaceKind(model: String): PlaybackSurfaceKind =
     if(model.trim().equals("S621",ignoreCase=true))
         PlaybackSurfaceKind.TEXTURE_VIEW else PlaybackSurfaceKind.SURFACE_VIEW
 
+/**
+ * Normal playback keeps its live ExoPlayer/PlayerView across manual switches,
+ * silent recovery and quality-downgrade retries so no poster or fresh surface is
+ * inserted between episodes. The feed keeps its stricter handoff rule.
+ */
+internal fun shouldReusePlaybackPlayer(
+    inPlayer: Boolean,
+    hasPlayer: Boolean,
+    hasView: Boolean,
+    recommendationFeed: Boolean,
+    recovering: Boolean,
+    playError: Boolean,
+): Boolean =
+    inPlayer && hasPlayer && hasView && (!recommendationFeed || (!recovering && !playError))
+
 internal fun formatSourceBitrate(bitsPerSecond: Long): String =
     if (bitsPerSecond >= 1_000_000) {
         String.format(Locale.ROOT, "%.2f Mbps", bitsPerSecond / 1_000_000.0)

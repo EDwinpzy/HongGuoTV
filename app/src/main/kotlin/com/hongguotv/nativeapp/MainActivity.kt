@@ -4082,7 +4082,10 @@ class MainActivity: Activity() {
         val playbackStarted=android.os.SystemClock.elapsedRealtime()
         val previewKeyTime=if(recommendationFeedMode) recommendationKeyTime else 0L
         recommendationKeyTime=0L
-        val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError
+        val inPlayer=screen=="player"
+        val reuse=shouldReusePlaybackPlayer(
+            inPlayer,player!=null,playerView!=null,recommendationFeedMode,recovering,playError,
+        )
         stopDanmakuFetch()
         // 2026-12-18: a recommendation switch measures ~1 frame. Everything below that
         // does not serve the first frame is deferred to a later main-thread turn so
@@ -4167,6 +4170,7 @@ class MainActivity: Activity() {
         // Episode switches keep the current decoder and its last rendered frame alive
         // until the next source is ready. Stopping the player up-front was the source
         // of the black screen between episodes.
+        clearPlaybackPoster()
         if(reuse) {
             cancelRecovery(); tvTools.close()
             playerSidebar?.dismiss(); playerSidebar=null; speedDialog?.dismiss(); speedDialog=null
@@ -4182,7 +4186,7 @@ class MainActivity: Activity() {
         val previousTier=currentTier
         val keep=if(recommendationFeedMode) recommendationWindow().mapNotNullTo(mutableSetOf(),::recommendationStreamKey)
             else prefetchTargets(data,selectedIndex,playQuality).toSet()
-        val previousStream=if(reuse && (playbackReady || recommendationFeedMode) &&
+        val previousStream=if(reuse && !playError && (playbackReady || recommendationFeedMode) &&
             previousVideo!=null && previousTier!=null && previousKey!=null && previousKey in keep)
             PreparedEpisode(OpenedStream(previousVideo,previousTier,currentTiers,currentTrack),previousHttp)
         else null
@@ -4880,10 +4884,21 @@ class MainActivity: Activity() {
     private fun prefetchKey(id: String,quality: Int)="$id:$quality"
     private fun revealPlaybackVideo() {
         val poster=playbackPoster ?: return
+        val reveal=Runnable { if(playbackPoster===poster) clearPlaybackPoster() }
+        if(Build.VERSION.SDK_INT>=29 && root.isHardwareAccelerated) {
+            root.viewTreeObserver.registerFrameCommitCallback(reveal)
+            root.invalidate()
+        }
+        // A paused first frame may not trigger another hardware commit by itself.
+        root.postOnAnimation { root.postOnAnimation(reveal) }
+    }
+    private fun clearPlaybackPoster() {
+        val poster=playbackPoster ?: return
         playbackPoster=null
-        poster.animate().alpha(0f).setDuration(180).withEndAction {
-            (poster.parent as? android.view.ViewGroup)?.removeView(poster)
-        }.start()
+        poster.animate().cancel()
+        if(::artwork.isInitialized) artwork.cancel(poster)
+        poster.setImageDrawable(null)
+        (poster.parent as? android.view.ViewGroup)?.removeView(poster)
     }
     private fun newPlaybackView(kind: PlaybackSurfaceKind): PlayerView {
         val layout=if(kind==PlaybackSurfaceKind.TEXTURE_VIEW) R.layout.tv_player_texture_view else R.layout.tv_player_surface_view
@@ -6602,7 +6617,7 @@ class MainActivity: Activity() {
         main.removeCallbacks(seekRunnable); pendingSeek=null
         playerListener?.let { player?.removeListener(it) }; playerListener=null
         analyticsListener?.let { player?.removeAnalyticsListener(it) }; analyticsListener=null
-        playbackPoster?.animate()?.cancel(); playbackPoster=null
+        clearPlaybackPoster()
         activeEpisodeKey=null
         video?.close(); video=null; playerView?.player=null; playerView=null; stopDanmakuFetch(); danmakuOverlay?.shutdown(); danmakuOverlay=null; player?.release(); player=null; playbackReady=false; playbackSpinner=null; transportPlay=null; sleepButton=null
         playerChannelNav=null; playerChannelButtons.clear()
