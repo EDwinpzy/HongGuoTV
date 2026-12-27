@@ -181,6 +181,11 @@ class ArtworkLoader(context: Context) {
         if (clearMemory) cache.evictAll()
     }
 
+    /** Unbind one ImageView without cancelling artwork elsewhere on the page. */
+    fun cancel(view: ImageView) {
+        bindings.remove(view)?.let(::unbind)
+    }
+
     fun cancelAll(clearMemory: Boolean = false) = cancelPage(clearMemory)
 
     @Suppress("DEPRECATION") // Android 8 devices still report the running-memory pressure levels.

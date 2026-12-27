@@ -2282,3 +2282,40 @@ S621 续播《父兄血染北关，我掌八十万雄兵第一季》第 20 集�
 - 未在设备上覆盖推荐流（沉浸式推荐页）上下翻与冷启动首集，冷启动首集仍会显示加载圈。
 - 另有两轮录屏作废。当时正好停在最后一集（第 96 集），下键被「已经是最后一集」拦下，没有发生切换，因此不计入结论。
 - `:core:test` 在一次叠加 `--rerun-tasks` 的重跑里出现 1 项失败，即纯本地 mock 用例 `ContentRepositoryTest.seriesSeasonsResolvesGroupsOnlyForAmbiguousRowsAndCachesThem`，本分支未改 `core/`。该类单独重跑 70 项全过，随后按 Quick Card 原样重跑完整门禁为 395 项 0 失败。
+
+## 2026-12-28 v1.1.72（10172）普通剧集切集不再闪现封面
+
+### 根因
+
+- 普通剧集切集、静默恢复或降级重试时，旧复用条件把 `recovering` / `playError` 判为不可复用，导致播放页重建 `PlayerView` 并插入全屏封面 `playbackPoster`。
+- 首帧到达后，旧逻辑用 180 ms 淡出封面，且未解绑该 `ImageView` 的 `ArtworkLoader` 绑定；异步图片晚到可在淡出期间重新贴回封面。
+
+### 修复
+
+- 普通播放器只要仍在播放页且现有 `ExoPlayer` / `PlayerView` 存在，即使处于恢复或报错状态也复用当前播放器；推荐流继续沿用原有严格复用规则。
+- 切集前先清理封面；只有无法复用、需要重建播放器时才创建封面和加载提示。普通剧集切集直接沿用最后一帧。
+- 首帧到达后等待硬件帧提交再立即移除封面，并增加动画帧兜底；移除前取消动画、解绑单张封面的 `ArtworkLoader` 绑定、清空 drawable 并移除视图，避免异步图片晚到。
+- 报错状态下的旧流不再写入 `previousStream` 缓存。新增 2 项 JVM 单测覆盖普通播放器恢复/报错态复用与推荐流严格复用规则。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 完整门禁 | PASS：`:core:test` 402 项通过、15 项跳过、0 失败/0 错误；`:app:testDebugUnitTest` 64 项通过、0 失败/0 错误；`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 均通过 |
+| 签名 | PASS：APK v1（按 `--min-sdk-version 23`）与 v2 均验签通过，证书 SHA-256 `403bddbe…07a3f13a5` 与旧版一致；AAB `jarsigner -verify` 退出码 0，322 个非 `META-INF` 条目全部在签名清单内 |
+| 隔离模拟器 A/B | PASS：Android 15、1920×1080。基线 `1.1.71` 在报错态切集录屏中复现「上一帧 → 全屏封面」；`1.1.72` 正常切集和静默恢复均由上一帧直接进入新集，无封面/黑屏帧。首次进入与后台重建播放器仍显示封面，并在首帧后消失 |
+| S621 正式包安装 | PASS：同签名 `install -r` 覆盖安装成功，`versionName=1.1.72`、`versionCode=10172`，`userId=10062` 与 `firstInstallTime=2026-11-22 15:03:54` 未变；设备 APK SHA-256 与发布产物一致 |
+| S621 首次进入 | PASS：从首页「接着看」进入，按预期先显示封面，日志 `reused=false`、6039 ms 出首帧；逐帧确认封面直接切到视频，无黑屏 |
+| S621 正常切集 | PASS：ADB 注入 `KEYCODE_MEDIA_NEXT`，日志 `Playback first frame episode=2 ... reused=true elapsedMs=785`；逐帧确认上一集直接切到下一集，无封面或黑屏 |
+| S621 快速连续切集 | PASS：220 ms 间隔注入两次 `KEYCODE_MEDIA_NEXT`，第 1 集切到第 3 集；日志 `Playback first frame episode=3 ... reused=true elapsedMs=1372`，逐帧无封面或黑屏 |
+
+- APK SHA-256 `1794b9589bfd103d5c04ee964a72c4b75dab347410d2b8adf8bf0d0050896bfe`
+- AAB SHA-256 `adbeafb61cc135c0b0c0eb3c527673eb91979f5786006437cae5ad51c4a8de96`
+
+### 未验证 / 风险
+
+- S621 输入全部为 **ADB 注入**（含点击「接着看」和媒体键），未使用物理遥控器。
+- 为避免断开无线 ADB，未在 S621 上主动断网复现恢复路径；该路径由隔离模拟器 A/B 覆盖。
+- S621 按 HOME 后进程被系统回收，后台返回重建只在隔离模拟器验证；未在 S621 实机覆盖。
+- 未在 S621 上覆盖推荐流上下翻；推荐流规则仅由 JVM 单测覆盖。
+- 未做长时间连续播放、自动连播与更多 Android TV 型号/芯片组合回归。

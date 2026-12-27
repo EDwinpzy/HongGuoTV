@@ -191,4 +191,19 @@ class PlaybackSelectionTest {
             playbackSurfaceKind("Other TV"),
         )
     }
+
+    @Test fun normalPlayerSwitchReusesLivePlayerDuringRecoveryAndErrors() {
+        for(recovering in listOf(false,true)) for(playError in listOf(false,true)) {
+            assertTrue(shouldReusePlaybackPlayer(true,true,true,false,recovering,playError))
+        }
+        assertFalse(shouldReusePlaybackPlayer(false,true,true,false,false,false))
+        assertFalse(shouldReusePlaybackPlayer(true,false,true,false,false,false))
+        assertFalse(shouldReusePlaybackPlayer(true,true,false,false,false,false))
+    }
+
+    @Test fun recommendationFeedKeepsHandoffReuseRule() {
+        assertTrue(shouldReusePlaybackPlayer(true,true,true,true,false,false))
+        assertFalse(shouldReusePlaybackPlayer(true,true,true,true,true,false))
+        assertFalse(shouldReusePlaybackPlayer(true,true,true,true,false,true))
+    }
 }
