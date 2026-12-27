@@ -779,8 +779,18 @@ class MainActivity: Activity() {
             if(view is TextView) TvStyle.paintChip(view,focused,selected)
             else view.background=TvStyle.card(this,focused)
         }
-        paint(false); view.setOnFocusChangeListener { _,focused -> paint(focused); if(focused) selectionPreview?.blank() }
+        paint(false); view.setOnFocusChangeListener { _,focused ->
+            paint(focused)
+            if(focused) {
+                selectionPreview?.blank()
+                if(screen=="detail" && view.tag=="detail-episode-nav") {
+                    lastEpisodeNavFocusId=view.id
+                    currentReviewPanel?.upTargetId=view.id
+                }
+            }
+        }
     }
+    private var lastEpisodeNavFocusId: Int=View.NO_ID
     private fun button(label: String,selected: Boolean=false,onClick: ()->Unit): TextView = text(label,14.5f).apply {
         gravity=Gravity.CENTER; setPadding(dp(14),dp(7),dp(14),dp(7)); minHeight=dp(TvStyle.CONTROL_REGULAR)
         focusStyle(this,selected); setOnClickListener { onClick() }
@@ -3640,6 +3650,7 @@ class MainActivity: Activity() {
             tvTools.info("预约待上线","《${series.title}》\n${if(publish.isNotBlank()) publish else "上线时间待定"}\n\n上线后可在手机红果 App 观看，届时这里会显示剧集详情。",catalogCards[series.id])
             return
         }
+        cancelSeriesReviews()
         pendingDetail=series; detailAutoplay=autoplay
         invalidatePage(); releaseCatalogViews(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false; relatedSeasons=null
         // A previously loaded detail is served at once even when the upstream
@@ -3714,6 +3725,7 @@ class MainActivity: Activity() {
     }
     private fun showDetail(focusEpisode: Boolean) {
         invalidatePage(); releaseCatalogViews(); screen="detail"; val data=detail ?: return showCatalog()
+        currentReviewSeriesId=null; currentReviewPanel=null; currentLastRowEpisodes=emptyList()
         val body=base("剧集详情")
         val scroll=ScrollView(this).apply { isVerticalScrollBarEnabled=false }; val content=column(); scroll.addView(content); body.addView(scroll,lp(-1,0).apply { weight=1f })
         val hero=row().apply {
@@ -3775,7 +3787,7 @@ class MainActivity: Activity() {
         val sectionButtons=sections.mapIndexed { index,section ->
             val tab=compactButton("第 ${section.first()+1}—${section.last()+1} 集",index==episodeSection) {
                 if(index!=episodeSection) { episodeSection=index; showDetail(true) }
-            }
+            }.apply { tag="detail-episode-nav" }
             sectionRow.addView(tab,lp().apply { width=LinearLayout.LayoutParams.WRAP_CONTENT; if(index<sections.lastIndex) rightMargin=dp(6) })
             tab
         }
@@ -3799,16 +3811,20 @@ class MainActivity: Activity() {
         }
         val section=sections[episodeSection]
         val episodes=mutableListOf<View>()
+        var lastRowViews: List<View> = emptyList()
         section.chunked(10).forEach { numbers ->
             val line=row()
+            val rowItems=mutableListOf<View>()
             numbers.forEach { index ->
                 val item=button("${index+1}",index==episodeIndex) { playEpisode(index,if(progress?.episodeId==data.episodes[index] && !progress.completed) progress.position else 0) }.apply {
                     textSize=13.5f; setPadding(0,0,0,0)
+                    tag="detail-episode-nav"
                 }
-                item.contentDescription="第 ${index+1} 集"; line.addView(item,lp(0,dp(TvStyle.CONTROL_REGULAR)).apply { weight=1f; rightMargin=dp(6) }); episodes+=item
+                item.contentDescription="第 ${index+1} 集"; line.addView(item,lp(0,dp(TvStyle.CONTROL_REGULAR)).apply { weight=1f; rightMargin=dp(6) }); episodes+=item; rowItems+=item
             }
             repeat(10-numbers.size) { line.addView(Space(this),lp(0,dp(TvStyle.CONTROL_REGULAR)).apply { weight=1f; rightMargin=dp(6) }) }
             content.addView(line,lp(-1,dp(TvStyle.CONTROL_PRIMARY)).apply { bottomMargin=dp(1) })
+            lastRowViews=rowItems
         }
         episodes.forEachIndexed { i,v -> v.nextFocusLeftId=if(i%10==0) v.id else episodes[i-1].id; v.nextFocusRightId=if(i%10==9 || i==episodes.lastIndex) v.id else episodes[i+1].id; if(i>=10) v.nextFocusUpId=episodes[i-10].id; v.nextFocusDownId=if(i+10<episodes.size) episodes[i+10].id else v.id }
         sectionButtons.forEachIndexed { i,tab ->
@@ -3822,6 +3838,30 @@ class MainActivity: Activity() {
         }
         relatedSeasons?.let { renderDetailSeries?.invoke(it) }
         val localIndex=if(episodeIndex in section) episodeIndex-section.first() else 0
+        val reviewPanel=SeriesReviewPanel(
+            this,
+            loadAvatar={ image,url -> artwork.load(image,url,ArtworkLoader.PRIORITY_VISIBLE) },
+            onToggleExpand={ reviewId ->
+                reviewCache[data.series.id]?.let { state ->
+                    val expanded=if(reviewId in state.expandedIds) state.expandedIds-reviewId else state.expandedIds+reviewId
+                    reviewCache[data.series.id]=state.copy(expandedIds=expanded)
+                    renderSeriesReviewsIfVisible(data.series.id)
+                }
+            },
+            onLoadMore={ loadSeriesReviews(data.series.id) },
+            onRetry={ loadSeriesReviews(data.series.id) },
+        )
+        val initialReviews=reviewCache[data.series.id] ?: SeriesReviewPanel.State(
+            emptyList(),0L,0.0,0L,true,false,false,emptySet()
+        )
+        reviewPanel.render(initialReviews)
+        content.addView(reviewPanel,lp(-1,-2).apply { topMargin=dp(22) })
+        currentReviewSeriesId=data.series.id
+        currentReviewPanel=reviewPanel
+        currentReviewSectionAnchor=sectionButtons.getOrNull(episodeSection)?.id ?: View.NO_ID
+        currentLastRowEpisodes=lastRowViews
+        startSeriesReviewsIfNeeded(data.series.id)
+        bindEpisodeReviewNavigation()
         if(focusEpisode) episodes.getOrNull(localIndex)?.requestFocus() else play.requestFocus()
     }
     private fun fetchRelatedSeries(series: Series) {
@@ -3851,6 +3891,123 @@ class MainActivity: Activity() {
 
     private var relatedJob: java.util.concurrent.Future<*>?=null
     private var relatedSeasons: List<RelatedWork>?=null
+    private val reviewWorker=Executors.newSingleThreadExecutor()
+    private var reviewScope: RequestScope?=null
+    private var reviewFuture: java.util.concurrent.Future<*>?=null
+    private var reviewGeneration=0
+    private val reviewCache=object: LinkedHashMap<String,SeriesReviewPanel.State>(8,.75f,true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,SeriesReviewPanel.State>?)=size>16
+    }
+    private var currentReviewSeriesId: String?=null
+    private var currentReviewPanel: SeriesReviewPanel?=null
+    private var currentReviewSectionAnchor: Int=View.NO_ID
+    private var currentLastRowEpisodes: List<View> = emptyList()
+
+    private fun cancelSeriesReviews() {
+        reviewGeneration++
+        reviewScope?.cancel(); reviewScope=null
+        reviewFuture?.cancel(true); reviewFuture=null
+        val loadingIds=reviewCache.entries.filter { it.value.loading }.map { it.key }
+        loadingIds.forEach { id -> reviewCache[id]=reviewCache[id]!!.copy(loading=false) }
+    }
+
+    private fun startSeriesReviewsIfNeeded(seriesId: String) {
+        val cached=reviewCache[seriesId]
+        if(cached!=null && cached.items.isNotEmpty() && !cached.error) {
+            renderSeriesReviewsIfVisible(seriesId)
+            return
+        }
+        if(cached==null || !cached.loading) loadSeriesReviews(seriesId)
+    }
+
+    private fun loadSeriesReviews(seriesId: String) {
+        val current=reviewCache[seriesId]
+        if(current?.loading==true) return
+        val reset=current==null || current.items.isEmpty()
+        reviewScope?.cancel(); reviewFuture?.cancel(true)
+        val scope=RequestScope(); reviewScope=scope
+        val ticket=++reviewGeneration
+        val cursor=if(reset) "" else current?.cursor.orEmpty()
+        reviewCache[seriesId]=if(reset) {
+            val keepCurrent=current
+            SeriesReviewPanel.State(
+                items=emptyList(),
+                total=keepCurrent?.total ?: 0L,
+                rating=keepCurrent?.rating ?: 0.0,
+                ratingCount=keepCurrent?.ratingCount ?: 0L,
+                hasMore=true,
+                loading=true,
+                error=false,
+                expandedIds=keepCurrent?.expandedIds.orEmpty(),
+            )
+        } else current!!.copy(loading=true,error=false)
+        renderSeriesReviewsIfVisible(seriesId)
+        reviewFuture=reviewWorker.submit {
+            try {
+                val page=scope.run { repository.seriesReviews(seriesId,cursor) }
+                main.post {
+                    if(isDestroyed || ticket!=reviewGeneration) return@post
+                    val previous=reviewCache[seriesId]
+                    val existing=if(reset) emptyList() else previous?.items.orEmpty()
+                    val seen=existing.mapTo(HashSet()) { it.id }
+                    val merged=existing + page.items.filter { seen.add(it.id) }
+                    val rating=page.rating.takeIf { it>0.0 } ?: previous?.rating ?: 0.0
+                    val ratingCount=if(page.ratingCount>0L) page.ratingCount else previous?.ratingCount ?: 0L
+                    val reportedTotal=if(page.total>0L) page.total else previous?.total ?: 0L
+                    reviewCache[seriesId]=SeriesReviewPanel.State(
+                        items=merged,
+                        total=maxOf(reportedTotal,merged.size.toLong()),
+                        rating=rating,
+                        ratingCount=ratingCount,
+                        hasMore=page.hasMore,
+                        loading=false,
+                        error=false,
+                        expandedIds=previous?.expandedIds.orEmpty(),
+                        cursor=page.cursor,
+                    )
+                    renderSeriesReviewsIfVisible(seriesId)
+                }
+            } catch(problem: Exception) {
+                main.post {
+                    if(isDestroyed || ticket!=reviewGeneration || !foreground) return@post
+                    if(scope.isCancelled() || reviewScope!==scope) return@post
+                    val previous=reviewCache[seriesId]
+                    reviewCache[seriesId]=if(previous!=null && previous.items.isNotEmpty()) {
+                        previous.copy(loading=false,error=true)
+                    } else {
+                        SeriesReviewPanel.State(emptyList(),0L,0.0,0L,true,false,true,emptySet())
+                    }
+                    android.util.Log.w("HongguoTV","Series reviews failed series=$seriesId: ${problem.javaClass.simpleName} ${problem.message}")
+                    renderSeriesReviewsIfVisible(seriesId)
+                }
+            }
+        }
+    }
+
+    private fun renderSeriesReviewsIfVisible(seriesId: String) {
+        if(screen!="detail" || detail?.series?.id!=seriesId || currentReviewSeriesId!=seriesId) return
+        val panel=currentReviewPanel ?: return
+        val state=reviewCache[seriesId] ?: return
+        panel.render(state)
+        bindEpisodeReviewNavigation()
+    }
+
+    private fun bindEpisodeReviewNavigation() {
+        val lastRow=currentLastRowEpisodes
+        val panel=currentReviewPanel
+        val firstReview=panel?.firstFocusView()
+        lastRow.forEach { view ->
+            view.nextFocusDownId=if(firstReview!=null) firstReview.id else view.id
+        }
+        if(panel!=null) {
+            val previous=root.findViewById<View>(lastEpisodeNavFocusId)?.takeIf {
+                it.tag=="detail-episode-nav" && it.isFocusable
+            }
+            val anchor=previous?.id ?: lastRow.firstOrNull()?.id ?: currentReviewSectionAnchor
+            panel.upTargetId=if(anchor!=View.NO_ID) anchor else View.NO_ID
+        }
+    }
+
 
     private fun showDetailSeries(
         slot: LinearLayout,
@@ -3910,6 +4067,7 @@ class MainActivity: Activity() {
         }
     }
     private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,autoDowngrade: Boolean=false,saveCurrent: Boolean=true,qualityOverride: Int?=null) {
+        cancelSeriesReviews()
         // A RIGHT hold outlives the switch: the next episode keeps fast-forwarding
         // until the key is released.
         suspendRightHold()
@@ -6829,6 +6987,7 @@ class MainActivity: Activity() {
     }
     override fun onStop() {
         restoreStoppedPage=true; generation++; cancelWork(); cancelRecommendationFeedJobs(); cancelCatalogPrefetch()
+        cancelSeriesReviews()
         tvTools.close()
         if(screen=="player") { startPosition=currentPosition(); saveProgress(); releasePlayer() }
         artwork.cancelPage(clearMemory=true); library.flush(); super.onStop()
@@ -6850,12 +7009,13 @@ class MainActivity: Activity() {
     }
     override fun onDestroy() {
         generation++; cancelWork(); cancelRecommendationFeedJobs()
+        cancelSeriesReviews()
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
         favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(); library.close()
         if(::cloudAccount.isInitialized) cloudAccount.destroy()
         artwork.close(); releaseCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
         cancelCatalogPrefetch()
-        io.shutdownNow(); relatedWorker.shutdownNow(); prefetchWorker.shutdownNow()
+        io.shutdownNow(); relatedWorker.shutdownNow(); prefetchWorker.shutdownNow(); reviewWorker.shutdownNow()
         catalogPrefetchWorker.shutdownNow(); recommendationWorker.shutdownNow()
         recommendationForegroundWorker.shutdownNow(); recommendationWarmWorker.shutdownNow()
         networkCleanup.shutdown()

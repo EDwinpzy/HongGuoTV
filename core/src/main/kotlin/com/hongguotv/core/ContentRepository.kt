@@ -213,6 +213,12 @@ class ContentRepository(
         emptyPageRetries: Int = 0,
     ): DanmakuPage = danmakuClient.page(videoId, seriesId, startOffsetMs, durationMs, cursor, emptyPageRetries)
 
+    /** Whole-series reviews ("剧评") for the detail screen; read-only and cursor-paginated. */
+    private val seriesReviewClient = SeriesReviewRepository(http, appApi)
+
+    fun seriesReviews(seriesId: String, cursor: String = ""): SeriesReviewPage =
+        seriesReviewClient.page(seriesId, cursor)
+
     // ---------- catalog (App landpage) ----------
 
     private val catalogCursors = linkedMapOf<String, Pair<Int,String>>() // genre key -> (offset, session)
