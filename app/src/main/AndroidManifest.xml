@@ -10,6 +10,9 @@
          Without the leanback category Dangbei falls back to the ordinary icon path
          (same as D Music / NEXGIM, which display correctly), while the app still
          launches fine from TV launchers via the plain LAUNCHER intent filter. -->
+    <queries>
+        <package android:name="com.dongpiandi.voicehelper" />
+    </queries>
     <application android:label="红果短剧" android:theme="@style/AppTheme" android:icon="@mipmap/app_icon" android:banner="@drawable/tv_banner" android:allowBackup="false" android:enableOnBackInvokedCallback="false" android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/network_security_config" android:supportsRtl="true">
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.updates" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths"/>
