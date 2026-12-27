@@ -3,6 +3,7 @@ package com.hongguotv.nativeapp
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.annotation.SuppressLint
 import android.os.Bundle
 import android.os.Build
 import android.os.Handler
@@ -12,6 +13,9 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.*
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -6272,15 +6276,7 @@ class MainActivity: Activity() {
             },
             // The sidebar's library actions return the new state so the panel can
             // repaint its own label without a re-render (which would move focus).
-            {
-                favoriteMonitor.stop()
-                val saved=library.toggle(data.series)
-                cloudAccount.pushFavorite(data.series,saved)
-                if(saved) library.observeFavorite(data.series.id,data.episodes.size,System.currentTimeMillis(),acknowledge=true)
-                Toast.makeText(this,if(saved) "已收藏" else "已取消收藏",Toast.LENGTH_SHORT).show()
-                if(saved) favoriteMonitor.check()
-                saved
-            },
+            { togglePlaybackFavorite(data) },
             {
                 val added=library.toggleLater(data.series)
                 Toast.makeText(this,if(added) "已加入稍后观看" else "已移出稍后观看",Toast.LENGTH_SHORT).show()
@@ -6688,8 +6684,112 @@ class MainActivity: Activity() {
             else -> showCatalog()
         }
     }
+    private val foregroundVoiceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!isOrderedBroadcast || !hasWindowFocus() || !trustedVoicePermission()) return
+            val operation = intent.getStringExtra("operation") ?: return
+            if (foreground && library.isLoaded && applyForegroundVoice(operation, intent.getStringExtra("argument"))) {
+                resultCode = RESULT_OK
+            }
+        }
+    }
+
+    private fun applyForegroundVoice(operation: String, argument: String?): Boolean {
+        when (operation) {
+            "rank", "history" -> {
+                val target = if (operation == "rank") 5 else 7
+                if (tab != target || screen != "catalog") switchTab(target)
+                return true
+            }
+            "search" -> {
+                val title = argument?.trim()?.takeIf { it.length in 1..80 } ?: return false
+                if (tab != 4 || screen != "catalog") switchTab(4)
+                tvSubmitText(title)
+                return true
+            }
+            "favorite_on", "favorite_off", "watch_later" -> {
+                if (screen != "detail" && screen != "player") return false
+                val current = detail ?: return false
+                if (operation == "watch_later") {
+                    if (!library.queued(current.series.id)) library.toggleLater(current.series)
+                } else if (library.favorite(current.series.id) != (operation == "favorite_on")) {
+                    togglePlaybackFavorite(current)
+                }
+                return true
+            }
+        }
+        if (screen != "player") return false
+        when (operation) {
+            "play", "pause" -> requestPlayback(operation == "play")
+            "episodes" -> {
+                if (!::hud.isInitialized) return false
+                showPlayerSidebar(null, PlayerSidebarTab.EPISODES)
+            }
+            "episode", "next", "previous" -> {
+                val current = detail ?: return false
+                val index = when (operation) {
+                    "next" -> episodeIndex + 1
+                    "previous" -> episodeIndex - 1
+                    else -> (argument?.toIntOrNull()?.takeIf { it > 0 } ?: return false) - 1
+                }
+                if (index !in current.episodes.indices) return false
+                playEpisode(index)
+            }
+            "seek_absolute", "seek_relative", "restart" -> {
+                val duration = player?.duration?.takeIf { it > 0 } ?: return false
+                val offset = if (operation == "restart") 0L else
+                    argument?.toLongOrNull()?.takeIf { it in -36_000_000L..36_000_000L } ?: return false
+                val target = if (operation == "seek_relative") currentPosition() + offset else offset
+                seekTo(target.coerceIn(0, duration))
+            }
+            "speed" -> {
+                val rate = argument?.toFloatOrNull()?.takeIf { it in PlaybackSpeed.options } ?: return false
+                endRightHold()
+                library.playbackSpeed = rate
+                player?.setPlaybackSpeed(rate)
+                updatePlaybackText()
+            }
+            "danmaku_on", "danmaku_off" -> {
+                if (!::hud.isInitialized) return false
+                if (library.danmaku != (operation == "danmaku_on")) toggleDanmakuInPlayer()
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    private fun togglePlaybackFavorite(data: Detail): Boolean {
+        favoriteMonitor.stop()
+        val saved = library.toggle(data.series)
+        cloudAccount.pushFavorite(data.series, saved)
+        if (saved) {
+            library.observeFavorite(data.series.id, data.episodes.size, System.currentTimeMillis(), acknowledge = true)
+            favoriteMonitor.check()
+        }
+        Toast.makeText(this, if (saved) "已收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+        return saved
+    }
+
+    private fun trustedVoicePermission(): Boolean = runCatching {
+        val permission = packageManager.getPermissionInfo("com.dongpiandi.voicehelper.permission.FOREGROUND_CONTROL", 0)
+        permission.packageName == "com.dongpiandi.voicehelper" &&
+            permission.protectionLevel == android.content.pm.PermissionInfo.PROTECTION_SIGNATURE
+    }.getOrDefault(false)
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerForegroundVoiceReceiver() {
+        val filter = IntentFilter("com.dongpiandi.voicehelper.action.FOREGROUND_CONTROL_V1")
+        val permission = "com.dongpiandi.voicehelper.permission.FOREGROUND_CONTROL"
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(foregroundVoiceReceiver, filter, permission, null, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(foregroundVoiceReceiver, filter, permission, null)
+        }
+    }
+
     override fun onResume() {
         super.onResume(); foreground=true; main.removeCallbacks(tick); main.post(tick)
+        registerForegroundVoiceReceiver()
         updater.resume()
         if(library.isLoaded) {
             if(initialCatalogPending) showCatalog(load=true,focusNav=true)
@@ -6709,6 +6809,7 @@ class MainActivity: Activity() {
         } else libraryLoadError?.let(::showLibraryError)
     }
     override fun onPause() {
+        unregisterReceiver(foregroundVoiceReceiver)
         endRightHold()
         updater.pause()
         // A queued next-season retry cannot run while backgrounded, and the
