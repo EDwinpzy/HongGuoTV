@@ -486,6 +486,7 @@ class MainActivity: Activity() {
     private val aiSeriesCatalog by lazy {
         AiSeriesCatalog(
             RecommendationAiSeriesSource(repository.http, { cloudAccount.recommendationCredentials() ?: AccountCredentials("") }),
+            { id -> repository.seriesGroup(id) },
             { id -> repository.related(id) },
         )
     }
