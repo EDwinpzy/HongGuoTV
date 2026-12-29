@@ -2342,8 +2342,8 @@ S621 续播《父兄血染北关，我掌八十万雄兵第一季》第 20 集�
 | S621 正式包安装 | PASS：同签名 `install -r` 覆盖安装，`versionName=1.1.73`、`versionCode=10173`，`userId=10062` 与 `firstInstallTime=2026-11-22 15:03:54` 未变；设备 APK SHA-256 与发布产物一致 |
 | S621 系列剧入口 | PASS：连续三次进入「系列剧」均加载出剧集（page=1 raw=12、11、9），UI 显示「共 412 集 · 共 2 季」「共 381 集 · 共 4 季」「共 124 集 · 共 3 季」，无加载失败或重试面板 |
 
-- APK SHA-256 `962c325d5502e1741199d81bd34206b474a44b6392d19d3977ffea294feda95f`
-- AAB SHA-256 `844dd38c26cd4c6f58f903461650b95ad06ba586c358a5b9622b8d8e4b9fbeaf`
+- APK SHA-256 `c0402b003a2b3f90822977bfddad6f5e529707310bd70431dd25346722b0b983`
+- AAB SHA-256 `ae6efe0c83943e4cad0630c294346d92e88cee4376a4ceefb0bf2c726f3ecd31`
 
 ### 未验证 / 风险
 
