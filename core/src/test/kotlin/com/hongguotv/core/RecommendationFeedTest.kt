@@ -214,6 +214,40 @@ class RecommendationFeedTest {
         assertEquals(1,calls)
     }
 
+    @Test fun firstPageCanUseSmallerTargetAndRoundsLimitWhileLaterPagesStayFull() {
+        var calls=0
+        val batches=listOf(
+            listOf("301","302"),
+            listOf("303","304"),
+            listOf("305","306"),
+            listOf("307","308"),
+            listOf("309","310"),
+        )
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            val ids=batches.getOrElse(calls) { emptyList() }
+            calls++
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(feedBody(ids, session="s$calls").toResponseBody()).build()
+        }.build()
+        val feed=RecommendationFeed(
+            http,
+            AccountCredentials("session=real-account"),
+            pageTarget=6,
+            maxRounds=4,
+            playbackSession=PlaybackDeviceSession {
+                DeviceRegister.Registered("1905892595378490","1905892595382586")
+            },
+            clock={ 1_760_000_000_000L },
+        )
+
+        val first=feed.page(1, target=3, roundsLimit=2)
+        val second=feed.page(2)
+
+        assertEquals(listOf("301","302","303","304"),first.items.map { it.id })
+        assertEquals(listOf("305","306","307","308","309","310"),second.items.map { it.id })
+        assertEquals(5,calls)
+    }
+
     @Test fun resetStartsNewBatchWithoutReplayingSeenItems() {
         val requests=mutableListOf<Request>()
         var calls=0

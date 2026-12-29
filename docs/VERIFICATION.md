@@ -2349,3 +2349,32 @@ S621 续播《父兄血染北关，我掌八十万雄兵第一季》第 20 集�
 
 - S621 输入全部为 ADB 注入（`input tap` / `keyevent`），未使用物理遥控器。
 - 未做长时间连续播放、自动连播与更多 Android TV 型号回归。
+
+## 2026-12-29 v1.1.74（10174）系列剧菜单打开加速与即开即播
+
+### 根因
+
+- 打开「系列剧」前无任何后台预热，每次进入都从 0 开始清空会话、同步攒满 12 条候选并等待全部 `series_group_id` + `related()` 探测完成，再串行拉取首部剧详情与播放流，起播等待明显偏长。
+
+### 修复
+
+- `RecommendationFeed.page` 新增按页指定 `target` / `roundsLimit` 重载；`RecommendationAiSeriesSource` 对首批及立即兜底批次（`page <= 2`）使用 `FIRST_PAGE_CANDIDATES = 2`、`FIRST_PAGE_MAX_ROUNDS = 2`，首轮拿到 2–4 条候选即刻单波并发探测；后续后台翻页维持满批 12 条。
+- `MainActivity` 在首页启动后（延迟 300 ms）、后台静默预取及返回首页时静默预热系列剧第 1 页、首部可播剧详情与 1080P 播放流，解析完成即挂载并异步预读 2 MB；进入「系列剧」时直接消费预热结果或无缝衔接在途第 1 页请求，手动刷新清空预热重拉，进普通播放 / `onStop` / 低内存 / `onDestroy` 统一释放预热流。
+- 新增 `RecommendationFeedTest.firstPageCanUseSmallerTargetAndRoundsLimitWhileLaterPagesStayFull` 单测。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 完整门禁 | PASS：`:core:test`、`:app:testDebugUnitTest`、`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 均通过，0 失败/0 错误 |
+| 签名 | PASS：APK v1（按 `--min-sdk-version 23`）与 v2 验签通过，证书 SHA-256 `403bddbe…07a3f13a5` 与旧版一致；AAB `jarsigner -verify` 确认签名有效，仅因自签名证书链缺少 CA 而报 PKIX 警告 |
+| S621 正式包安装 | PASS：同签名 `install -r` 覆盖安装，`versionName=1.1.74`、`versionCode=10174`，`userId=10062` 与 `firstInstallTime=2026-11-22 15:03:54` 未变；设备 APK SHA-256 与发布产物一致 |
+| S621 系列剧预热命中 | PASS：首页启动后 8 s 完成后台预热（`AiSeries warm ready ... quality=1080P items=2`）；点击「系列剧」命中预热（`AiSeries warm hit items=2 detail=true stream=true`），740 ms 出 1080P 首帧（`Playback first frame episode=1 preloaded=true warmed=true reused=false elapsedMs=740`），后台自动续拉第 2 页（`raw=4 fresh=4`） |
+
+- APK SHA-256 `b2c17c7ca7f847df3f5880cccfbc21d3d942ec719961f7b8e7c41c93107b8050`
+- AAB SHA-256 `779117781f03a616c78185d18f4d23eda06eb17defce5a9d2c176e1c396c521f`
+
+### 未验证 / 风险
+
+- S621 输入全部为 ADB 注入（`input tap` / `keyevent`），未使用物理遥控器。
+- 未做长时间连续播放、断网恢复与更多 Android TV 型号回归。

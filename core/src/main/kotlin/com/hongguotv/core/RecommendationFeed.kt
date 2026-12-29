@@ -320,7 +320,9 @@ class RecommendationFeed(
         cursor.unsignedFallback = false
     }
 
-    fun page(page: Int): CatalogPage = synchronized(cursor) {
+    fun page(page: Int): CatalogPage = page(page, pageTarget, maxRounds)
+
+    fun page(page: Int, target: Int, roundsLimit: Int = maxRounds): CatalogPage = synchronized(cursor) {
         require(page in 1..100)
         pageCache[page]?.let { return@synchronized it }
         if (page == cursor.lastPage) return@synchronized checkNotNull(cursor.lastResult)
@@ -329,7 +331,7 @@ class RecommendationFeed(
         val watched = runCatching { history() }.getOrDefault(RecommendationSeen())
         val collected = linkedMapOf<String, Series>()
         var rounds = 0
-        while (collected.size < pageTarget && rounds < maxRounds) {
+        while (collected.size < target && rounds < roundsLimit) {
             rounds++
             var roundComplete = false
             var lastProblem: IOException? = null
@@ -408,7 +410,7 @@ class RecommendationFeed(
             // another 2s server round just to fill PAGE_TARGET. If the round only
             // produced already-watched rows, keep going so the demotion still has a
             // fresh row to put in front.
-            if (page == 1 && pageTarget <= 2 && collected.isNotEmpty() &&
+            if (page == 1 && target <= 2 && collected.isNotEmpty() &&
                 collected.values.none { it.isWatched(watched) }) break
         }
         if (collected.isEmpty()) throw NoNewRecommendationsException(cursor.seenIds().size)
