@@ -71,6 +71,8 @@ class MainActivity: Activity() {
          * device, so this is the 8 s budget). Distant rows only get a quarter of it.
          */
         const val RECOMMENDATION_WARM_BYTES=2L*1024*1024
+        const val AI_SERIES_WARM_PAGE_TTL_MS=10*60_000L
+        const val AI_SERIES_WARM_STREAM_TTL_MS=5*60_000L
         /**
          * 2026-12-18 (v1.1.58): the 接着看 shelf on 首页 and the 历史 grid re-read the watch
          * records on this cadence. Playback progress is persisted every 5 s, so a shorter
@@ -321,6 +323,23 @@ class MainActivity: Activity() {
     private val recommendationFeedDetailJobs=mutableMapOf<String,java.util.concurrent.Future<*>>()
     private val recommendationFeedDetailTokens=mutableMapOf<String,Int>()
     private var recommendationFeedDetailToken=0
+    private class AiSeriesWarmup(
+        val epoch: Int,
+        @Volatile var page: CatalogPage?=null,
+        @Volatile var pageAt: Long=0L,
+        @Volatile var firstItem: Series?=null,
+        @Volatile var firstDetail: Detail?=null,
+        @Volatile var firstKey: String?=null,
+        @Volatile var firstStream: PreparedEpisode?=null,
+        @Volatile var warmedAt: Long=0L,
+        @Volatile var done: Boolean=false,
+    )
+    private var aiSeriesWarm: AiSeriesWarmup?=null
+    private var aiSeriesWarmJob: java.util.concurrent.Future<*>?=null
+    private var aiSeriesWarmScope: RequestScope?=null
+    private var aiSeriesWarmEpoch=0
+    private var aiSeriesWarmWaitingSession=-1
+    private var aiSeriesWarmRunnable: Runnable?=null
     /** The disk snapshot is a cold-start shortcut; later entries use the live feed. */
     private var recommendationQueue=RecommendationQueue()
     /**
@@ -854,6 +873,7 @@ class MainActivity: Activity() {
             // App start: the first screen is the home tab with focus on the top nav "首页".
             if(!isDestroyed && foreground) {
                 showCatalog(load=true,focusNav=true); favoriteMonitor.check()
+                scheduleAiSeriesWarm(300L)
             }
         }
     }
@@ -863,6 +883,7 @@ class MainActivity: Activity() {
      * that a tab read consumes.
      */
     private fun prefetchCatalogSilently() {
+        scheduleAiSeriesWarm(0L)
         if(catalogPrefetchJob?.isDone==false) return
         val epoch=++catalogPrefetchEpoch
         catalogPrefetchJob=catalogPrefetchWorker.submit {
@@ -889,6 +910,159 @@ class MainActivity: Activity() {
         catalogPrefetchEpoch++
         catalogPrefetchJob?.cancel(true)
         catalogPrefetchJob=null
+    }
+    private fun scheduleAiSeriesWarm(delayMs: Long) {
+        aiSeriesWarmRunnable?.let { main.removeCallbacks(it) }
+        val task=Runnable {
+            aiSeriesWarmRunnable=null
+            warmAiSeriesSilently()
+        }
+        aiSeriesWarmRunnable=task
+        if(delayMs<=0L) main.post(task) else main.postDelayed(task,delayMs)
+    }
+    private fun clearAiSeriesWarm() {
+        aiSeriesWarmRunnable?.let { main.removeCallbacks(it) }
+        aiSeriesWarmRunnable=null
+        aiSeriesWarmEpoch++
+        aiSeriesWarmWaitingSession=-1
+        aiSeriesWarmScope?.cancel(); aiSeriesWarmScope=null
+        aiSeriesWarmJob?.cancel(true); aiSeriesWarmJob=null
+        aiSeriesWarm?.firstStream?.let { stream ->
+            stream.opened.close()
+            closeTransport(stream.http)
+        }
+        aiSeriesWarm=null
+    }
+    private fun warmAiSeriesSilently() {
+        if(isDestroyed || !foreground || screen!="catalog" || recommendationFeedMode) return
+        if(connectivity.isActiveNetworkMetered || !networkAvailable()) return
+        if(aiSeriesWarmJob?.isDone==false) return
+        val now=android.os.SystemClock.elapsedRealtime()
+        val existing=aiSeriesWarm
+        if(existing!=null && existing.page!=null && existing.firstStream!=null &&
+            now-existing.warmedAt<AI_SERIES_WARM_STREAM_TTL_MS) return
+        clearAiSeriesWarm()
+        val hiddenIds=library.hidden()
+        val portraitIds=library.portraitIds()
+        val filterPortrait=library.filterPortrait
+        val history=library.history()
+        val progressById=history.associateBy { it.series.id }
+        val historySeen=RecommendationRanking.fromHistory(history)
+        val watchedSeen=RecommendationSeen(historySeen.ids + library.watchedIds(), historySeen.families)
+        val epoch=++aiSeriesWarmEpoch
+        val warm=AiSeriesWarmup(epoch)
+        val scope=RequestScope()
+        aiSeriesWarm=warm
+        aiSeriesWarmScope=scope
+        aiSeriesWarmJob=recommendationWorker.submit {
+            var opened: OpenedStream?=null
+            var http: okhttp3.OkHttpClient?=null
+            try {
+                val page=scope.run { aiSeriesCatalog.page(1) }
+                warm.page=page
+                warm.pageAt=android.os.SystemClock.elapsedRealtime()
+                val handedOff=java.util.concurrent.CountDownLatch(1)
+                var consumed=false
+                main.post {
+                    val waiting=aiSeriesWarmWaitingSession==recommendationFeedSession &&
+                        recommendationFeedMode && feedTab==TAB_AI_SERIES && recommendationFeedPage==0
+                    if(waiting && aiSeriesWarm===warm) {
+                        consumed=true
+                        aiSeriesWarmWaitingSession=-1
+                        aiSeriesWarm=null; aiSeriesWarmJob=null; aiSeriesWarmScope=null
+                        applyRecommendationFeedPage(recommendationFeedSession,1,page)
+                    }
+                    handedOff.countDown()
+                }
+                handedOff.await(2,java.util.concurrent.TimeUnit.SECONDS)
+                if(consumed || Thread.currentThread().isInterrupted || epoch!=aiSeriesWarmEpoch) return@submit
+                val candidates=page.items.filterNot {
+                    it.id in hiddenIds || (filterPortrait && (it.landscape==false || it.id in portraitIds))
+                }
+                val gate=RecommendationHistoryGate()
+                val unseen=gate.unseen(candidates,watchedSeen)
+                val queue=RecommendationQueue()
+                val ordered=queue.offer(if(unseen.isNotEmpty()) unseen else gate.release(),watchedSeen)
+                val first=ordered.firstOrNull()
+                if(first==null) {
+                    warm.warmedAt=android.os.SystemClock.elapsedRealtime()
+                    warm.done=true
+                    return@submit
+                }
+                warm.firstItem=first
+                val data=scope.run { recommendationDetail(first) }
+                warm.firstDetail=data
+                main.post { if(!isDestroyed) library.cacheDetail(data) }
+                if(Thread.currentThread().isInterrupted || epoch!=aiSeriesWarmEpoch) return@submit
+                val saved=progressById[data.series.id]
+                val target=ResumePlayback.target(data.episodes,saved?.episodeId,saved?.position ?: 0,saved?.completed==true)
+                val episodeId=data.episodes[target.index]
+                val key=prefetchKey(episodeId,1080)
+                val client=okhttp3.OkHttpClient.Builder()
+                    .connectTimeout(5,java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(8,java.util.concurrent.TimeUnit.SECONDS)
+                    .callTimeout(18,java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                http=client
+                opened=scope.run {
+                    openStream(client,ContentRepository(client),episodeId,1080,data.contentType,
+                        supportsTier={ CodecCapabilities.supports(it) },
+                        metadataAhead=data.episodes.drop(target.index+1).take(2),
+                        speculative=true,
+                        supportsTrack={ it==null || CodecCapabilities.supports(it) },
+                        learnedFailure={ CodecCapabilities.learnedFailure(it) },
+                        seriesId=data.series.id)
+                }
+                val ready=opened
+                if(ready==null || ready.blockedByRecommendationOrientation(filterPortrait) || ready.info.isFallback) {
+                    ready?.close(); opened=null
+                    closeTransport(client); http=null
+                    warm.warmedAt=android.os.SystemClock.elapsedRealtime()
+                    warm.done=true
+                    return@submit
+                }
+                opened=null; http=null
+                val prepared=PreparedEpisode(ready,client)
+                val attached=main.post {
+                    if(!isDestroyed && foreground && screen=="catalog" && !recommendationFeedMode &&
+                        aiSeriesWarm===warm && epoch==aiSeriesWarmEpoch) {
+                        warm.firstKey=key
+                        warm.firstStream=prepared
+                        warm.warmedAt=android.os.SystemClock.elapsedRealtime()
+                        warm.done=true
+                        aiSeriesWarmJob=null; aiSeriesWarmScope=null
+                        android.util.Log.i(
+                            "HongguoTV",
+                            "AiSeries warm ready series=${first.id} key=$key quality=${ready.info.quality} " +
+                                "items=${page.items.size}",
+                        )
+                        recommendationWarmWorker.submit {
+                            if(!isDestroyed && !Thread.currentThread().isInterrupted) {
+                                runCatching { warmPrefetch(ready.video,distant=false) }
+                            }
+                        }
+                    } else {
+                        ready.close(); closeTransport(client)
+                    }
+                }
+                if(!attached) { ready.close(); closeTransport(client) }
+            } catch(problem: Exception) {
+                opened?.close(); http?.let(::closeTransport)
+                main.post {
+                    val waiting=aiSeriesWarmWaitingSession==recommendationFeedSession &&
+                        recommendationFeedMode && feedTab==TAB_AI_SERIES && recommendationFeedPage==0
+                    if(aiSeriesWarm===warm) {
+                        warm.done=true
+                        aiSeriesWarmJob=null; aiSeriesWarmScope=null
+                        if(warm.page==null) aiSeriesWarm=null
+                    }
+                    if(waiting) {
+                        aiSeriesWarmWaitingSession=-1
+                        handleRecommendationFeedPageError(recommendationFeedSession,problem)
+                    }
+                }
+            }
+        }
     }
     private fun base(title: String?=null): LinearLayout {
         root.removeAllViews(); root.background=TvStyle.backdrop()
@@ -1147,7 +1321,7 @@ class MainActivity: Activity() {
             // keeps the rows the user already saw out of the new batch.
             tab==TAB_RECOMMEND || tab==TAB_AI_SERIES || recommendationFeedMode || screen=="feed" -> {
                 android.util.Log.i("HongguoTV","Channel refreshed tab=$tab screen=$screen feed=true")
-                enterRecommendationFeed()
+                enterRecommendationFeed(fresh=true)
             }
             // (the series channel is a feed now, so it is handled above)
             // Settings has no fetched content: nothing to refresh.
@@ -1261,6 +1435,7 @@ class MainActivity: Activity() {
         if(feedTab==TAB_AI_SERIES) aiSeriesCatalog.page(page) else repository.recommendations(page)
     private fun cancelRecommendationFeedJobs() {
         recommendationFeedSession++
+        aiSeriesWarmWaitingSession=-1
         recommendationNavigation=RecommendationNavigation()
         recommendationFeedPendingDirection=0
         playbackSpinner?.visibility=View.GONE
@@ -1322,10 +1497,12 @@ class MainActivity: Activity() {
         root.addView(panel,FrameLayout.LayoutParams(dp(560),-2,Gravity.CENTER))
         retry.requestFocus()
     }
-    private fun enterRecommendationFeed() {
+    private fun enterRecommendationFeed(fresh: Boolean=false) {
         // The feed session is shared by both channels, so it must learn which one owns
         // it from the tab — never from a stale value left by the other channel.
         feedTab=tab
+        val warm=if(!fresh && feedTab==TAB_AI_SERIES) aiSeriesWarm else null
+        if(fresh && feedTab==TAB_AI_SERIES) clearAiSeriesWarm()
         recommendationFeedMode=false
         recommendationReturnToPreview=false
         cancelRecommendationFeedJobs()
@@ -1359,6 +1536,42 @@ class MainActivity: Activity() {
         previewReuseEnabled=true
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         directPlayback=false; detail=null
+        if(warm!=null) {
+            val now=android.os.SystemClock.elapsedRealtime()
+            val warmPage=warm.page
+            if(warmPage!=null && now-warm.pageAt<AI_SERIES_WARM_PAGE_TTL_MS) {
+                val warmDetail=warm.firstDetail
+                val warmItem=warm.firstItem
+                val warmKey=warm.firstKey
+                val warmStream=warm.firstStream
+                val streamFresh=warmStream!=null && now-warm.warmedAt<AI_SERIES_WARM_STREAM_TTL_MS
+                warm.firstStream=null
+                aiSeriesWarmEpoch++
+                aiSeriesWarmScope?.cancel(); aiSeriesWarmScope=null
+                aiSeriesWarmJob?.cancel(true); aiSeriesWarmJob=null
+                aiSeriesWarm=null
+                if(warmDetail!=null) rememberRecommendationFeedDetail(warmDetail)
+                if(warmStream!=null) {
+                    if(streamFresh && warmKey!=null) cachePreparedStream(warmKey,warmStream)
+                    else { warmStream.opened.close(); closeTransport(warmStream.http) }
+                }
+                showRecommendationFeedLoading()
+                android.util.Log.i(
+                    "HongguoTV",
+                    "AiSeries warm hit items=${warmPage.items.size} detail=${warmDetail!=null} " +
+                        "stream=${streamFresh && warmKey!=null} series=${warmItem?.id.orEmpty()}",
+                )
+                applyRecommendationFeedPage(recommendationFeedSession,1,warmPage)
+                return
+            }
+            if(warmPage==null && !warm.done && aiSeriesWarmJob?.isDone==false) {
+                aiSeriesWarmWaitingSession=recommendationFeedSession
+                showRecommendationFeedLoading()
+                android.util.Log.i("HongguoTV","AiSeries warm joined in-flight page=1")
+                return
+            }
+            clearAiSeriesWarm()
+        }
         showRecommendationFeedLoading()
         loadNextRecommendationFeedPage()
     }
@@ -1373,102 +1586,87 @@ class MainActivity: Activity() {
                 main.post {
                     if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return@post
                     recommendationFeedPageJob=null
-                    recommendationFeedPage=nextPage
-                    recommendationFeedHasMore=page.hasMore && nextPage<100
-                    // 2026-12-19: the exclusion set is read live from the SAME rows the
-                    // 历史 menu renders (library.history()), never snapshotted. A row the
-                    // cloud sync folds in mid-visit must take effect on the very next page,
-                    // otherwise a drama the history menu already shows would still play.
-                    // A row the user deleted from that menu is deliberately NOT excluded:
-                    // the requirement is the menu's rows, not the phone's copy.
-                    // 2026-12-18 (v1.1.58): a drama with watch history never enters the feed
-                    // while the catalog has anything else left. It used to load first and
-                    // only then auto-advance, which cost a full resolve per row and left
-                    // every switch cold: a watched row resumes at a non-zero position, the
-                    // 2 MB warm prefix never covers that byte range, so the standby missed
-                    // and the press paid a network read (S621 keyMs 1779-2858). Unseen rows
-                    // resume at 0, stay inside the warm prefix and hand off hot (keyMs 350-416).
-                    val historySeen=RecommendationRanking.fromHistory(library.history())
-                    val watchedSeen=RecommendationSeen(
-                        historySeen.ids + library.watchedIds(),
-                        historySeen.families,
-                    )
-                    val candidates=page.items.filterNot {
-                        it.id in library.hidden() ||
-                            (library.filterPortrait && (it.landscape==false || it.id in library.portraitIds()))
-                    }
-                    val unseen=recommendationHistoryGate.unseen(candidates,watchedSeen)
-                    val watchedDropped=candidates.size-unseen.size
-                    recommendationPagesWithoutUnseen=if(unseen.isEmpty()) recommendationPagesWithoutUnseen+1 else 0
-                    // "除非没视频了": the held-back dramas come back ONLY when this page has
-                    // nothing outside the watch history AND the catalog is exhausted (the
-                    // server ran out of pages, or a long run of pages kept returning only
-                    // watched rows). A page that still carries an unseen row never releases,
-                    // so the exclusion holds for as long as there is anything left to play.
-                    val catalogExhausted=!recommendationFeedHasMore ||
-                        recommendationPagesWithoutUnseen>=RECOMMENDATION_DRY_PAGE_LIMIT
-                    val fallback=if(unseen.isEmpty() && catalogExhausted)
-                        recommendationHistoryGate.release() else emptyList()
-                    // A watched row must not consume a session key either, or the same drama
-                    // would stay invisible to every later page of this visit for no reason.
-                    val fresh=recommendationQueue.offer(unseen + fallback,watchedSeen)
-                    recommendationPagesWithoutFresh=if(fresh.isEmpty()) recommendationPagesWithoutFresh+1 else 0
-                    val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
-                    val direction=recommendationFeedPendingDirection
-                    val waiting=starting || direction!=0
-                    val reachedLimit=!starting && recommendationPagesWithoutFresh>=RECOMMENDATION_PAGE_LOOKAHEAD
-                    recommendationFeedItems+=fresh
-                    android.util.Log.i(
-                        "HongguoTV",
-                        "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} " +
-                            "novel=${recommendationQueue.lastNovelCount} watchedDropped=$watchedDropped " +
-                            "historyFallback=${fallback.size} dryPages=$recommendationPagesWithoutUnseen",
-                    )
-                    if(fresh.isEmpty() && (waiting || recommendationFeedItems.lastIndex-recommendationFeedIndex<VIDEO_CACHE_LIMIT/2) &&
-                        recommendationFeedHasMore && !reachedLimit && recommendationPagesWithoutFresh<RECOMMENDATION_DRY_PAGE_LIMIT) {
-                        loadNextRecommendationFeedPage()
-                        return@post
-                    }
-                    recommendationFeedPendingDirection=0
-                    if(waiting) recommendationPagesWithoutFresh=0
-                    when {
-                        starting && recommendationFeedItems.isNotEmpty() -> playRecommendationFeedItem(0)
-                        starting -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的${feedLabel()}，请稍后刷新"))
-                        direction!=0 && fresh.isNotEmpty() -> {
-                            // 2026-12-18: carry the queued key press through this page-load
-                            // hop too - playRecommendationFeedItem clears the queue, so a
-                            // dropped keyTime turned the switch log back into keyMs=-1.
-                            val queued=recommendationNavigation.pending
-                            val target=queued?.index ?: (recommendationFeedIndex+1)
-                            playRecommendationFeedItem(
-                                target.coerceAtMost(recommendationFeedItems.lastIndex),
-                                queued?.keyTime ?: 0L,
-                            )
-                        }
-                        direction!=0 -> {
-                            recommendationNavigation.clear()
-                            playbackSpinner?.visibility=View.GONE
-                            val message=if(recommendationFeedHasMore) "暂时没有新的${feedLabel()}，再按下键继续查找" else "没有更多${feedLabel()}了"
-                            Toast.makeText(this@MainActivity,message,Toast.LENGTH_SHORT).show()
-                        }
-                        fresh.isNotEmpty() -> prefetchRecommendationFeedWindow()
-                    }
+                    applyRecommendationFeedPage(session,nextPage,page)
                 }
             } catch(problem: Exception) {
                 main.post {
                     if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return@post
                     recommendationFeedPageJob=null
-                    if(recommendationFeedPendingDirection!=0) recommendationNavigation.clear()
-                    recommendationFeedPendingDirection=0
-                    val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
-                    if(starting) {
-                        showRecommendationFeedError(problem)
-                    } else if(recommendationFeedMode) {
-                        playbackSpinner?.visibility=View.GONE
-                        Toast.makeText(this@MainActivity,"加载更多${feedLabel()}失败，请稍后重试",Toast.LENGTH_SHORT).show()
-                    }
+                    handleRecommendationFeedPageError(session,problem)
                 }
             }
+        }
+    }
+    private fun applyRecommendationFeedPage(session: Int,nextPage: Int,page: CatalogPage) {
+        if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return
+        recommendationFeedPage=nextPage
+        recommendationFeedHasMore=page.hasMore && nextPage<100
+        val historySeen=RecommendationRanking.fromHistory(library.history())
+        val watchedSeen=RecommendationSeen(
+            historySeen.ids + library.watchedIds(),
+            historySeen.families,
+        )
+        val candidates=page.items.filterNot {
+            it.id in library.hidden() ||
+                (library.filterPortrait && (it.landscape==false || it.id in library.portraitIds()))
+        }
+        val unseen=recommendationHistoryGate.unseen(candidates,watchedSeen)
+        val watchedDropped=candidates.size-unseen.size
+        recommendationPagesWithoutUnseen=if(unseen.isEmpty()) recommendationPagesWithoutUnseen+1 else 0
+        val catalogExhausted=!recommendationFeedHasMore ||
+            recommendationPagesWithoutUnseen>=RECOMMENDATION_DRY_PAGE_LIMIT
+        val fallback=if(unseen.isEmpty() && catalogExhausted)
+            recommendationHistoryGate.release() else emptyList()
+        val fresh=recommendationQueue.offer(unseen + fallback,watchedSeen)
+        recommendationPagesWithoutFresh=if(fresh.isEmpty()) recommendationPagesWithoutFresh+1 else 0
+        val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
+        val direction=recommendationFeedPendingDirection
+        val waiting=starting || direction!=0
+        val reachedLimit=!starting && recommendationPagesWithoutFresh>=RECOMMENDATION_PAGE_LOOKAHEAD
+        recommendationFeedItems+=fresh
+        android.util.Log.i(
+            "HongguoTV",
+            "Recommendation page=$nextPage raw=${page.items.size} fresh=${fresh.size} " +
+                "novel=${recommendationQueue.lastNovelCount} watchedDropped=$watchedDropped " +
+                "historyFallback=${fallback.size} dryPages=$recommendationPagesWithoutUnseen",
+        )
+        if(fresh.isEmpty() && (waiting || recommendationFeedItems.lastIndex-recommendationFeedIndex<VIDEO_CACHE_LIMIT/2) &&
+            recommendationFeedHasMore && !reachedLimit && recommendationPagesWithoutFresh<RECOMMENDATION_DRY_PAGE_LIMIT) {
+            loadNextRecommendationFeedPage()
+            return
+        }
+        recommendationFeedPendingDirection=0
+        if(waiting) recommendationPagesWithoutFresh=0
+        when {
+            starting && recommendationFeedItems.isNotEmpty() -> playRecommendationFeedItem(0)
+            starting -> showRecommendationFeedError(java.io.IOException("暂时没有可播放的${feedLabel()}，请稍后刷新"))
+            direction!=0 && fresh.isNotEmpty() -> {
+                val queued=recommendationNavigation.pending
+                val target=queued?.index ?: (recommendationFeedIndex+1)
+                playRecommendationFeedItem(
+                    target.coerceAtMost(recommendationFeedItems.lastIndex),
+                    queued?.keyTime ?: 0L,
+                )
+            }
+            direction!=0 -> {
+                recommendationNavigation.clear()
+                playbackSpinner?.visibility=View.GONE
+                val message=if(recommendationFeedHasMore) "暂时没有新的${feedLabel()}，再按下键继续查找" else "没有更多${feedLabel()}了"
+                Toast.makeText(this@MainActivity,message,Toast.LENGTH_SHORT).show()
+            }
+            fresh.isNotEmpty() -> prefetchRecommendationFeedWindow()
+        }
+    }
+    private fun handleRecommendationFeedPageError(session: Int,problem: Exception) {
+        if(session!=recommendationFeedSession || (!recommendationFeedMode && !recommendationReturnToPreview)) return
+        if(recommendationFeedPendingDirection!=0) recommendationNavigation.clear()
+        recommendationFeedPendingDirection=0
+        val starting=recommendationFeedIndex<0 && !recommendationFeedSwitching
+        if(starting) {
+            showRecommendationFeedError(problem)
+        } else if(recommendationFeedMode) {
+            playbackSpinner?.visibility=View.GONE
+            Toast.makeText(this@MainActivity,"加载更多${feedLabel()}失败，请稍后重试",Toast.LENGTH_SHORT).show()
         }
     }
     private fun maybeLoadNextRecommendationFeedPage(index: Int) {
@@ -2307,6 +2505,7 @@ class MainActivity: Activity() {
     }
     private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false) {
         if(tab==TAB_RECOMMEND || tab==TAB_AI_SERIES) { enterRecommendationFeed(); return }
+        if(tab==0 && aiSeriesWarm==null) scheduleAiSeriesWarm(800L)
         initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
         // A playback probe can settle a row's orientation while the catalog is off
         // screen (the player block writes it back). Re-apply the filter to the rows
@@ -4104,6 +4303,7 @@ class MainActivity: Activity() {
                 it.matches(selectedKey) && selectedKey !in preparedEpisodes
         }
         if(!recommendationFeedMode && handoff==null) stopPrefetch()
+        if(!recommendationFeedMode) clearAiSeriesWarm()
         if(selectedIndex!=data.episodes.lastIndex) {
             nextSeasonRetryRunnable?.let { main.removeCallbacks(it) }
             nextSeasonRetryRunnable=null
@@ -7002,7 +7202,7 @@ class MainActivity: Activity() {
         player?.pause(); saveProgress(); library.flush(); super.onPause()
     }
     override fun onStop() {
-        restoreStoppedPage=true; generation++; cancelWork(); cancelRecommendationFeedJobs(); cancelCatalogPrefetch()
+        restoreStoppedPage=true; generation++; cancelWork(); cancelRecommendationFeedJobs(); cancelCatalogPrefetch(); clearAiSeriesWarm()
         cancelSeriesReviews()
         tvTools.close()
         if(screen=="player") { startPosition=currentPosition(); saveProgress(); releasePlayer() }
@@ -7019,12 +7219,13 @@ class MainActivity: Activity() {
             // every in-flight read, so "cached=5" became "cached=0" and the next presses were
             // all cold again. In the feed only the DISTANT rows may be released: the adjacent
             // rows and the standby are exactly what makes the next press instant.
+            clearAiSeriesWarm()
             if(recommendationFeedMode && foreground && screen=="player") trimRecommendationCache()
             else cancelPrefetch()
         }
     }
     override fun onDestroy() {
-        generation++; cancelWork(); cancelRecommendationFeedJobs()
+        generation++; cancelWork(); cancelRecommendationFeedJobs(); clearAiSeriesWarm()
         cancelSeriesReviews()
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
         favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(); library.close()

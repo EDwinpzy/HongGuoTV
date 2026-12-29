@@ -38,6 +38,8 @@ class RecommendationAiSeriesSource(
     private val account: () -> AccountCredentials,
     private val pageTarget: Int = AiSeriesCatalog.CANDIDATES,
     private val maxRounds: Int = AiSeriesCatalog.MAX_ROUNDS,
+    private val firstPageTarget: Int = AiSeriesCatalog.FIRST_PAGE_CANDIDATES,
+    private val firstPageMaxRounds: Int = AiSeriesCatalog.FIRST_PAGE_MAX_ROUNDS,
 ) : AiSeriesSource {
     private var feed: RecommendationFeed? = null
 
@@ -47,14 +49,20 @@ class RecommendationAiSeriesSource(
     }
 
     @Synchronized
-    override fun page(page: Int): CatalogPage =
-        (feed ?: RecommendationFeed(
+    override fun page(page: Int): CatalogPage {
+        val current = feed ?: RecommendationFeed(
             http,
             account(),
             pageTarget = pageTarget,
             maxRounds = maxRounds,
             playbackSession = PlaybackDeviceSession.shared,
-        ).also { feed = it }).page(page)
+        ).also { feed = it }
+        return if (page <= 2) {
+            current.page(page, minOf(firstPageTarget, pageTarget), minOf(firstPageMaxRounds, maxRounds))
+        } else {
+            current.page(page)
+        }
+    }
 }
 
 /**
@@ -262,6 +270,10 @@ class AiSeriesCatalog(
          * verdict enough siblings while keeping the first page responsive on S621.
          */
         const val CANDIDATES = 12
+        /** Small first batch so cold/refresh entry proves and plays after 1-2 rounds. */
+        const val FIRST_PAGE_CANDIDATES = 2
+        /** Max server rounds for the fast first page before falling through to batch 2. */
+        const val FIRST_PAGE_MAX_ROUNDS = 2
         /** Server rounds one batch may spend collecting [CANDIDATES] rows (~2s each). */
         const val MAX_ROUNDS = 6
         /** Parallel website detail reads; measured 0.5-0.8s each. */
