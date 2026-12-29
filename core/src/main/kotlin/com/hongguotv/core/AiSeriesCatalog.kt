@@ -2,7 +2,8 @@
 package com.hongguotv.core
 
 import java.io.IOException
-import java.io.InterruptedIOException
+import java.util.concurrent.Callable
+import java.util.concurrent.Future
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
@@ -66,9 +67,13 @@ class RecommendationAiSeriesSource(
  * posters, so a cover ratio would be a guess.
  *
  * "Series" is the platform's own verdict, not a title guess: a row qualifies only
- * when its 相关作品 cell lists at least one officially tagged `第N季` sibling, so a
- * single-season AI drama and a same-IP spin-off never pass. That cell costs one
- * unsigned read per candidate, so a page probes its candidates in parallel.
+ * when its 相关作品 cell lists at least one officially tagged `第N季` sibling, or
+ * when two rows share the same official `seriesDetail.season_info.series_group_id`
+ * on the website /detail page. A single-season AI drama and a same-IP spin-off
+ * never pass. Probes run in a bounded pool (4 workers, 10s batch budget) instead
+ * of flooding the App API with 12 simultaneous requests, which starved every probe
+ * on S621. Shared groups are decided without a related call; rows with a unique
+ * or unavailable group still answer through the related cell.
  *
  * A page only returns rows it could prove. A candidate whose probe failed is left
  * out instead of being shown unverified, because an unverified row would break the
@@ -82,51 +87,68 @@ class RecommendationAiSeriesSource(
  */
 class AiSeriesCatalog(
     private val source: AiSeriesSource,
+    private val seriesGroup: (String) -> String,
     private val related: (String) -> List<RelatedWork>,
     private val probeWorkers: Int = PROBE_WORKERS,
     private val probeTimeoutMs: Long = PROBE_TIMEOUT_MS,
 ) {
     private val served = linkedSetOf<String>()
+    private val singleSeason = linkedSetOf<String>()
+    private val verifiedSeries = linkedMapOf<String, Int>()
+    private val groups = linkedMapOf<String, String>()
+    private var sourcePage = 0
 
     /** Start a new server batch; rows already offered stay out of the next page. */
     @Synchronized
     fun reset() {
         served.clear()
+        singleSeason.clear()
+        verifiedSeries.clear()
+        groups.clear()
+        sourcePage = 0
         source.reset()
     }
 
-    /**
-     * One page of landscape AI series, in feed order.
-     *
-     * A first page that proves nothing throws, so the caller can show an honest
-     * state instead of an empty grid; a later page that proves nothing returns an
-     * empty page, which is what stops the grid from paging forever.
-     */
     @Synchronized
     fun page(page: Int): CatalogPage {
         require(page in 1..MAX_PAGE)
         if (page == 1) reset()
-        val candidates = try {
-            source.page(page).items.filterNot { it.id in served || it.title.isBlank() }
+        var candidates = try {
+            source.page(sourcePage + 1).items.filterNot {
+                it.id in served || it.id in singleSeason || it.id in verifiedSeries || it.title.isBlank()
+            }
         } catch (problem: IOException) {
-            // A broken batch must not leave a half-used server session behind: the
-            // next attempt has to be able to start from page 1 again.
+            // Drop a half-used server session so a retry can start from page 1 again.
+            sourcePage = 0
             source.reset()
             if (page > 1) return CatalogPage(emptyList(), false)
             throw problem
         }
-        if (candidates.isEmpty()) {
-            if (page > 1) return CatalogPage(emptyList(), false)
-            throw NoNewRecommendationsException(served.size)
-        }
-        val verdict = probe(candidates)
-        val proven = verdict.proven
-        proven.forEach { served += it.id }
-        if (proven.isEmpty()) {
-            // Every candidate answered and none is a series: the catalog really has
-            // nothing for this page. A page where the probes could not answer at all
-            // is a different story and must not pretend the catalog ran dry.
+        sourcePage++
+        val proven = mutableListOf<Series>()
+        var batch = 0
+        while (candidates.isNotEmpty()) {
+            val verdict = probe(candidates)
+            verdict.proven.forEach { row ->
+                served += row.id
+                proven += row
+            }
+            verdict.singleSeason.forEach { singleSeason += it }
             if (verdict.answered == 0) throw AiSeriesProbeUnavailableException(candidates.size)
+            if (proven.isNotEmpty() || page > 1 || batch >= MAX_SERVER_BATCHES) break
+            val next = try {
+                source.page(sourcePage + 1).items.filterNot {
+                    it.id in served || it.id in singleSeason || it.id in verifiedSeries || it.title.isBlank()
+                }
+            } catch (_: IOException) {
+                emptyList()
+            }
+            if (next.isEmpty() || next == candidates) break
+            sourcePage++
+            batch++
+            candidates = next
+        }
+        if (proven.isEmpty()) {
             if (page > 1) return CatalogPage(emptyList(), false)
             throw NoNewRecommendationsException(served.size)
         }
@@ -134,57 +156,100 @@ class AiSeriesCatalog(
     }
 
     /**
-     * Keep the rows the platform itself tags as a season of a series.
-     *
-     * Every candidate is probed once, in parallel. A row whose probe failed is
-     * dropped rather than shown unverified, and [Verdict.answered] keeps the two
-     * reasons apart: an answered "no season" is a fact, a failed probe is not.
+     * Official same-series verdict for one batch. Shared `series_group_id` values
+     * prove seasons without a related call; candidates with a unique or missing
+     * group must prove an officially tagged `第N季` sibling in their related cell.
+     * A candidate whose group and related cell both fail is unanswered, never "empty".
      */
     private fun probe(candidates: List<Series>): Verdict {
-        if (candidates.isEmpty()) return Verdict(emptyList(), 0)
+        if (candidates.isEmpty()) return Verdict(emptyList(), emptyList(), 0)
         val pool = Executors.newFixedThreadPool(minOf(probeWorkers, candidates.size).coerceAtLeast(1))
         try {
-            // Each future carries its own verdict, so a probe that finishes after its
-            // timeout can never be counted as answered by the page that dropped it.
-            val outcomes = candidates.map { series ->
-                pool.submit<ProbeOutcome> {
-                    if (Thread.currentThread().isInterrupted) return@submit ProbeOutcome(null, false)
-                    val rows = try {
-                        related(series.id)
-                    } catch (problem: Exception) {
-                        return@submit ProbeOutcome(null, false)
-                    }
-                    // The cell never lists the current series, so an officially
-                    // tagged sibling means "this row is one season of a series".
-                    val siblings = rows.count { it.officialSeason && it.series.id != series.id }
-                    ProbeOutcome(if (siblings > 0) withSeasonBadge(series, siblings + 1) else null, true)
-                }
-            }.map { future ->
+            val start = System.nanoTime()
+            val deadline = start + TimeUnit.MILLISECONDS.toNanos(probeTimeoutMs)
+            fun <T> submit(task: () -> T): Future<T> = pool.submit(Callable {
                 try {
-                    future.get(probeTimeoutMs, TimeUnit.MILLISECONDS)
+                    task()
+                } catch (problem: Exception) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    throw problem
+                }
+            })
+            fun <T> await(future: Future<T>, cutoff: Long = deadline): T? {
+                try {
+                    return future.get((cutoff - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+                } catch (problem: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw java.io.InterruptedIOException("请求已取消")
                 } catch (problem: Exception) {
                     future.cancel(true)
-                    null
+                    return null
                 }
             }
-            if (Thread.currentThread().isInterrupted) throw InterruptedIOException("请求已取消")
-            return Verdict(
-                outcomes.mapNotNull { it?.proven },
-                outcomes.count { it?.answered == true },
-            )
+            val groupFutures = candidates.map { series ->
+                val cached = synchronized(groups) { groups[series.id] }
+                if (cached != null) null else submit { seriesGroup(series.id).ifBlank { "" } }
+            }
+            val groupNames = groupFutures.map { future ->
+                if (future == null) "" else await(future, start + (deadline - start) / 2).orEmpty()
+            }
+            val cachedGroups = synchronized(groups) { groups.toMap() }
+            val resolvedGroups = candidates.mapIndexed { index, series ->
+                val name = groupNames[index]
+                if (name.isNotBlank()) synchronized(groups) { groups[series.id] = name }
+                name.ifBlank { cachedGroups[series.id].orEmpty() }
+            }
+            val groupCounts = resolvedGroups.filter { it.isNotBlank() }.groupingBy { it }.eachCount()
+            val proven = mutableListOf<Series>()
+            val singleSeasonIds = mutableListOf<String>()
+            val relatedCandidates = mutableListOf<Series>()
+            var answered = 0
+            candidates.forEachIndexed { index, series ->
+                val cached = synchronized(verifiedSeries) { verifiedSeries[series.id] }
+                if (cached != null) {
+                    answered++
+                    proven += withSeasonBadge(series, cached)
+                    return@forEachIndexed
+                }
+                val group = resolvedGroups[index]
+                val seasons = groupCounts[group] ?: 0
+                if (group.isNotBlank() && seasons > 1) {
+                    answered++
+                    synchronized(verifiedSeries) { verifiedSeries[series.id] = seasons }
+                    proven += withSeasonBadge(series, seasons)
+                } else {
+                    relatedCandidates += series
+                }
+            }
+            val relatedOutcomes = relatedCandidates.map { series -> submit {
+                val rows = related(series.id)
+                val siblings = rows.count { it.officialSeason && it.series.id != series.id }
+                if (siblings > 0) siblings + 1 else 0
+            } }.map { future -> await(future) }
+            relatedCandidates.forEachIndexed { index, series ->
+                when (val seasons = relatedOutcomes[index]) {
+                    null -> Unit
+                    0 -> {
+                        answered++
+                        singleSeasonIds += series.id
+                    }
+                    else -> {
+                        answered++
+                        synchronized(verifiedSeries) { verifiedSeries[series.id] = seasons }
+                        proven += withSeasonBadge(series, seasons)
+                    }
+                }
+            }
+            singleSeasonIds.forEach { singleSeason += it }
+            val byId = proven.associateBy { it.id }
+            return Verdict(candidates.mapNotNull { byId[it.id] }, emptyList(), answered)
         } finally {
             pool.shutdownNow()
         }
     }
 
-    private data class ProbeOutcome(val proven: Series?, val answered: Boolean)
-    private data class Verdict(val proven: List<Series>, val answered: Int)
+    private data class Verdict(val proven: List<Series>, val singleSeason: List<String>, val answered: Int)
 
-    /**
-     * Season count first: it is the reason the row is on this page, and the card
-     * badge has room for one line only. The count also rides [Series.seasons], which
-     * survives the queue and the detail fetch, so the feed's info panel can show it.
-     */
     private fun withSeasonBadge(series: Series, seasons: Int): Series = series.copy(
         contentType = ContentType.AI,
         seasons = seasons,
@@ -193,17 +258,18 @@ class AiSeriesCatalog(
 
     companion object {
         /**
-         * Rows asked from the feed per page. The series verdict keeps most landscape
-         * AI rows (2026-12-21 live probe: 25 of 32), so 12 candidates fill a 7-column
-         * grid row and a half.
+         * Rows asked from the feed per batch. A batch of 12 gives the shared-group
+         * verdict enough siblings while keeping the first page responsive on S621.
          */
         const val CANDIDATES = 12
-        /** Server rounds one page may spend collecting [CANDIDATES] rows (~2s each). */
+        /** Server rounds one batch may spend collecting [CANDIDATES] rows (~2s each). */
         const val MAX_ROUNDS = 6
-        /** Parallel related-cell probes; measured 0.6-1.7s each, so 4 keeps a page near 3s. */
+        /** Parallel website detail reads; measured 0.5-0.8s each. */
         const val PROBE_WORKERS = 4
-        /** Budget for one probe; a stalled host must not hold the page forever. */
-        const val PROBE_TIMEOUT_MS = 20_000L
+        /** Budget for all group and related probes in one batch. */
+        const val PROBE_TIMEOUT_MS = 10_000L
+        /** Extra server batches to inspect when the first batch proves no series. */
+        const val MAX_SERVER_BATCHES = 2
         const val MAX_PAGE = 100
     }
 }

@@ -2319,3 +2319,33 @@ S621 续播《父兄血染北关，我掌八十万雄兵第一季》第 20 集�
 - S621 按 HOME 后进程被系统回收，后台返回重建只在隔离模拟器验证；未在 S621 实机覆盖。
 - 未在 S621 上覆盖推荐流上下翻；推荐流规则仅由 JVM 单测覆盖。
 - 未做长时间连续播放、自动连播与更多 Android TV 型号/芯片组合回归。
+
+## 2026-12-29 v1.1.73（10173）系列剧加载失败修复
+
+### 根因
+
+- 系列剧页首批候选同时发出 12 路 `related()` 探测，在 S621 上相互挤占签名接口，全部超时后抛出 `NoNewRecommendationsException`，界面显示「暂时没有新的推荐，请稍后再试」。
+- 首批没有已证实系列剧时，续批逻辑会把 `sourcePage` 回退并与当前页号混用，导致重试时重复请求同一批候选。
+
+### 修复
+
+- `AiSeriesCatalog` 改为两组有界并发探测，共用 4 个 worker 和 10 秒总预算。先读官网 `series_group_id`，同一批共享官方剧组 ID 的候选直接判定为系列剧；其余候选再读 `related()`，以官方 `第N季` 兄弟集判定。
+- 探测超时或失败时抛 `AiSeriesProbeUnavailableException`，提示重试，不再误报「没有新的推荐」；首批无已证实系列剧时明确请求下一批并推进 `sourcePage`。
+- `MainActivity` 装配 `repository.seriesGroup(id)`；新增共享剧组、唯一剧组回退、失败不误报、续批翻页与总预算超时单测。
+
+### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 完整门禁 | PASS：`:core:test` 与 `:app:testDebugUnitTest` 0 失败/0 错误；`:app:lintVitalRelease`、`:app:assembleRelease`、`:app:bundleRelease` 均通过 |
+| 签名 | PASS：APK v1（按 `--min-sdk-version 23`）与 v2 验签通过，证书 SHA-256 `403bddbe…07a3f13a5` 与旧版一致；AAB `jarsigner -verify` 确认签名有效，仅因自签名证书链缺少 CA 而报 PKIX 警告 |
+| S621 正式包安装 | PASS：同签名 `install -r` 覆盖安装，`versionName=1.1.73`、`versionCode=10173`，`userId=10062` 与 `firstInstallTime=2026-11-22 15:03:54` 未变；设备 APK SHA-256 与发布产物一致 |
+| S621 系列剧入口 | PASS：连续三次进入「系列剧」均加载出剧集（page=1 raw=12、11、9），UI 显示「共 412 集 · 共 2 季」「共 381 集 · 共 4 季」「共 124 集 · 共 3 季」，无加载失败或重试面板 |
+
+- APK SHA-256 `962c325d5502e1741199d81bd34206b474a44b6392d19d3977ffea294feda95f`
+- AAB SHA-256 `844dd38c26cd4c6f58f903461650b95ad06ba586c358a5b9622b8d8e4b9fbeaf`
+
+### 未验证 / 风险
+
+- S621 输入全部为 ADB 注入（`input tap` / `keyevent`），未使用物理遥控器。
+- 未做长时间连续播放、自动连播与更多 Android TV 型号回归。
